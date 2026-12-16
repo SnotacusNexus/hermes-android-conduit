@@ -22,7 +22,15 @@ import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.text.font.FontFamily
+import app.hermesconduit.ApprovalRequest
+import app.hermesconduit.ClarifyRequest
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -208,6 +216,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.size - 1)
     }
+    state.approval?.let { a ->
+        ApprovalDialog(a) { choice -> vm.respondApproval(choice) }
+    }
+    state.clarify?.let { c ->
+        ClarifyDialog(c) { answers -> vm.respondClarify(answers) }
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -295,12 +309,69 @@ private fun MessageBubble(m: ChatMessage) {
                 )
             }
             Surface(color = bg, shape = MaterialTheme.shapes.medium) {
+                val shown = renderMarkdown(
+                    m.text.ifBlank { if (m.streaming) "…" else "" },
+                    codeBg = MaterialTheme.colorScheme.surface,
+                    linkColor = MaterialTheme.colorScheme.primary,
+                )
                 Text(
-                    text = m.text.ifBlank { if (m.streaming) "…" else "" },
+                    text = shown,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
         }
     }
+}
+
+
+@Composable
+private fun ApprovalDialog(a: ApprovalRequest, onChoice: (String) -> Unit) {
+    AlertDialog(
+        onDismissRequest = { },
+        title = { Text("Approval needed") },
+        text = {
+            Column {
+                if (a.description.isNotBlank()) Text(a.description)
+                if (a.command.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(a.command, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                }
+                Spacer(Modifier.height(12.dp))
+                for (choice in a.choices) {
+                    TextButton(
+                        onClick = { onChoice(choice) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) { Text(choice) }
+                }
+            }
+        },
+        confirmButton = { },
+    )
+}
+
+@Composable
+private fun ClarifyDialog(c: ClarifyRequest, onDone: (Map<String, String>) -> Unit) {
+    val answers = remember(c.requestId) { mutableStateMapOf<String, String>() }
+    AlertDialog(
+        onDismissRequest = { },
+        title = { Text("Hermes asks") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                for (q in c.questions) {
+                    Text(q.question, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(4.dp))
+                    for (choice in q.choices) {
+                        val selected = answers[q.qid] == choice
+                        TextButton(onClick = { answers[q.qid] = choice }, modifier = Modifier.fillMaxWidth()) {
+                            Text((if (selected) "✓ " else "") + choice)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onDone(answers.toMap()) }) { Text("Send") } },
+        dismissButton = { TextButton(onClick = { onDone(emptyMap()) }) { Text("Skip") } },
+    )
 }

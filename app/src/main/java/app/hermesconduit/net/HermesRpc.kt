@@ -16,6 +16,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.putJsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import okhttp3.Request
@@ -31,12 +32,18 @@ import java.util.concurrent.atomic.AtomicLong
  *         {"jsonrpc":"2.0","id":n,"result":{...}} or {"error":{...}}
  * Events: {"jsonrpc":"2.0","method":"event","params":{"type":"message.delta",...}}
  */
+data class ServerRequest(val id: String, val method: String, val params: JsonObject)
+
 class HermesRpc(private val api: HermesApi) {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     private val nextId = AtomicLong(1)
     private val pending = ConcurrentHashMap<Long, CompletableDeferred<JsonElement>>()
     private val _events = MutableSharedFlow<StreamEvent>(extraBufferCapacity = 512)
     val events: SharedFlow<StreamEvent> = _events
+    /** Server→client JSON-RPC requests (approval, clarify, sudo, ...): a frame with a string id and a
+     *  method other than "event". Answer them with [respond]. */
+    private val _requests = MutableSharedFlow<ServerRequest>(extraBufferCapacity = 32)
+    val requests: SharedFlow<ServerRequest> = _requests
     private val _closed = MutableStateFlow<String?>(null)
     val closed: StateFlow<String?> = _closed
     /** From the `gateway.ready` event's `session_authority` flag (webapp sessions). */
@@ -90,11 +97,19 @@ class HermesRpc(private val api: HermesApi) {
             else waiter.complete(obj["result"] ?: JsonNull)
             return
         }
-        if (obj.str("method") == "event") {
+        val method = obj.str("method")
+        if (method == "event") {
             val params = obj["params"] as? JsonObject ?: return
             val ev = parseStreamEvent(params)
             if (ev.type == "gateway.ready") _sessionAuthority.value = ev.authority == true
             _events.tryEmit(ev)
+            return
+        }
+        if (method != null) {
+            // Server→client request: {"jsonrpc":"2.0","id":"srq-…","method":"approval","params":{...}}
+            val rawId = obj["id"] as? JsonPrimitive ?: return
+            val params = obj["params"] as? JsonObject ?: JsonObject(emptyMap())
+            _requests.tryEmit(ServerRequest(rawId.content, method, params))
         }
     }
 
@@ -122,6 +137,29 @@ class HermesRpc(private val api: HermesApi) {
         } finally {
             pending.remove(id)
         }
+    }
+
+    /** Reply to a server→client request with a result object (fire-and-forget). */
+    fun respond(id: String, result: JsonObject) {
+        val frame = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("result", result)
+        }
+        socket?.send(frame.toString())
+    }
+
+    /** Reply with a JSON-RPC error (e.g. -32601 method not found for prompts we don't handle). */
+    fun respondError(id: String, code: Int, message: String) {
+        val frame = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            putJsonObject("error") {
+                put("code", code)
+                put("message", message)
+            }
+        }
+        socket?.send(frame.toString())
     }
 
     fun close() {

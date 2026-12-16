@@ -96,3 +96,36 @@ requests), attachments/images, folders/projects, model picker (`model.options`,
   filters some sources out of chat lists.
 - Token is stored in plain SharedPreferences (TODO: EncryptedSharedPreferences).
 - Fields arrive camelCase or snake_case in places; prefer tolerating both (`str()` helpers).
+
+
+## Session-authority shaping (learned the hard way)
+
+`gateway.ready.payload.session_authority == true` on the webapp gateway. When true:
+- `session.create` rejects `cols` and wants `{"source": "gui", "request_id": "<uuid>"}` (4001
+  invalid_params otherwise).
+- `prompt.submit` rejects `surface` and wants `{"session_id", "text", "submission_id": "<uuid>"}`.
+- `session.resume` accepts `{session_id, cols: 96, source: "desktop"}` but rejects `inline_images`.
+
+The iOS client tolerates older gateways by catching `refusesUnknownParam(field)` and retrying without;
+our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
+
+## Server→client requests (approval / clarify)
+
+Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response
+frame: `{"jsonrpc":"2.0","id":"srq-…","result":{…}}`.
+- `approval`: params session_id, request_id, command, description, choices[] → `{"choice": <choice>}`
+- `clarify`: params session_id, questions[{qid, question, choices[], multi_select}] →
+  `{"answers": {qid: answer}}` (empty map = skip)
+- `request.cancel` event carries the withdrawn id in payload.id (`StreamEvent.messageId`).
+- Unknown methods get `-32601` so the gateway stops waiting.
+
+## Waydroid testing notes
+
+- The guest needs a default route in the `eth0` table + DNS when its connectivity service has no
+  network: `ip route add 192.168.240.0/24 dev eth0 table eth0; ip route add default via 192.168.240.1 dev eth0 table eth0; setprop net.dns1 192.168.240.1`.
+- Its floating taskbar overlaps the composer (container overlay, same as candledesk) — on a real
+  phone the composer sits above the nav bar.
+- `sudo waydroid shell -- sh -c 'screencap -p /sdcard/s.png; base64 /sdcard/s.png' | base64 -d > out.png`
+  is the reliable screenshot path; `uiautomator dump` returns nothing there.
+- Phone (wireless debugging, port changes): `adb connect 192.168.10.159:<port>` (found via
+  `adb mdns services` / nmap on 30000-45000); wireless debugging dies on reboot.

@@ -9,8 +9,8 @@ Checked boxes are in the code today.
 - [x] Session list, refresh, new chat
 - [x] Open a chat with history (`session.resume`)
 - [x] Send prompt, stream deltas, complete message, interrupt
-- [ ] Markdown rendering (code blocks, lists, tables, LaTeX)
-- [ ] Tool-call rows + reasoning fold
+- [x] Markdown subset (fenced code, inline code, bold, italic, headings, bullets, links)
+- [ ] Tool-call rows + reasoning fold (reasoning shows as a Thinking… label today)
 - [ ] Settings screen (server, token, theme)
 - [ ] Persist last-open chat
 
@@ -30,8 +30,8 @@ Checked boxes are in the code today.
 
 ## Interaction
 
-- [ ] Approvals (server→client request), approve once/always, deny
-- [ ] Clarify questions (choices + forms) via `clarify.respond` / `clarify.lock`
+- [x] Approvals (server→client `approval` request → choice back as the JSON-RPC response)
+- [x] Clarify questions (server→client `clarify` request, single/multiple questions, choice buttons)
 - [ ] Slash commands (`slash.exec`, `command.dispatch`)
 
 ## Voice

@@ -7,11 +7,13 @@ import app.hermesconduit.data.ConnectionStore
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.StreamEvent
+import app.hermesconduit.model.bool
 import app.hermesconduit.model.messageFromRow
 import app.hermesconduit.model.parseSessionRow
 import app.hermesconduit.model.str
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
+import app.hermesconduit.net.ServerRequest
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,10 +22,29 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 import java.util.UUID
+
+data class ApprovalRequest(
+    val requestId: String,
+    val sessionId: String,
+    val command: String,
+    val description: String,
+    val choices: List<String>,
+)
+
+data class ClarifyQuestion(
+    val qid: String,
+    val question: String,
+    val choices: List<String>,
+    val multiSelect: Boolean,
+)
+
+data class ClarifyRequest(val requestId: String, val sessionId: String, val questions: List<ClarifyQuestion>)
 
 data class ConduitUiState(
     val baseUrl: String = "",
@@ -38,6 +59,8 @@ data class ConduitUiState(
     val current: SessionRow? = null,
     val messages: List<ChatMessage> = emptyList(),
     val busy: Boolean = false,
+    val approval: ApprovalRequest? = null,
+    val clarify: ClarifyRequest? = null,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -56,6 +79,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var rpc: HermesRpc? = null
     private var eventJob: Job? = null
     private var closedJob: Job? = null
+    private var requestJob: Job? = null
 
     fun setBaseUrl(v: String) {
         store.baseUrl = v.trim()
@@ -97,6 +121,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 eventJob = launch {
                     client.events.collect { onEvent(it) }
                 }
+                requestJob?.cancel()
+                requestJob = launch {
+                    client.requests.collect { onServerRequest(it) }
+                }
                 closedJob?.cancel()
                 closedJob = launch {
                     client.closed.collect { reason ->
@@ -125,6 +153,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         rpc = null
         eventJob?.cancel()
         closedJob?.cancel()
+        requestJob?.cancel()
         _state.update { it.copy(connected = false, current = null, messages = emptyList()) }
     }
 
@@ -223,6 +252,59 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------------- server->client requests
+
+    private fun onServerRequest(req: ServerRequest) {
+        when (req.method) {
+            "approval" -> {
+                val p = req.params
+                val choices = (p["choices"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
+                    ?: listOf("approve", "deny")
+                _state.update {
+                    it.copy(
+                        approval = ApprovalRequest(
+                            requestId = req.id,
+                            sessionId = p.str("session_id") ?: "",
+                            command = p.str("command") ?: "",
+                            description = p.str("description") ?: "",
+                            choices = choices,
+                        )
+                    )
+                }
+            }
+            "clarify" -> {
+                val p = req.params
+                val qs = (p["questions"] as? JsonArray)?.mapNotNull { el ->
+                    val q = el as? JsonObject ?: return@mapNotNull null
+                    ClarifyQuestion(
+                        qid = q.str("qid") ?: "",
+                        question = q.str("question") ?: "",
+                        choices = (q["choices"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content } ?: emptyList(),
+                        multiSelect = q.bool("multi_select") ?: false,
+                    )
+                } ?: emptyList()
+                _state.update {
+                    it.copy(clarify = ClarifyRequest(req.id, p.str("session_id") ?: "", qs))
+                }
+            }
+            else -> rpc?.respondError(req.id, -32601, "not supported by this client")
+        }
+    }
+
+    fun respondApproval(choice: String) {
+        val a = _state.value.approval ?: return
+        rpc?.respond(a.requestId, buildJsonObject { put("choice", choice) })
+        _state.update { it.copy(approval = null) }
+    }
+
+    fun respondClarify(answers: Map<String, String>) {
+        val c = _state.value.clarify ?: return
+        rpc?.respond(c.requestId, buildJsonObject {
+            putJsonObject("answers") { for ((k, v) in answers) put(k, v) }
+        })
+        _state.update { it.copy(clarify = null) }
+    }
+
     // ------------------------------------------------------------------ events
 
     private fun onEvent(e: StreamEvent) {
@@ -241,6 +323,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             "message.interrupted", "session.interrupted" -> if (mine) _state.update { it.copy(busy = false) }
+            "request.cancel" -> _state.update { st ->
+                val rid = e.messageId
+                st.copy(
+                    approval = if (st.approval?.requestId == rid) null else st.approval,
+                    clarify = if (st.clarify?.requestId == rid) null else st.clarify,
+                )
+            }
             "session.busy" -> if (mine) _state.update { it.copy(busy = e.busy == true) }
             "session.title" -> if (e.sessionId.isNotEmpty() && e.title != null) {
                 _state.update { st ->
