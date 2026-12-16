@@ -27,6 +27,8 @@ import java.util.UUID
 
 data class ConduitUiState(
     val baseUrl: String = "",
+    val username: String = "",
+    val password: String = "",
     val token: String = "",
     val connected: Boolean = false,
     val connecting: Boolean = false,
@@ -42,7 +44,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private val store = ConnectionStore(app)
 
     private val _state = MutableStateFlow(
-        ConduitUiState(baseUrl = store.baseUrl, token = store.token)
+        ConduitUiState(
+            baseUrl = store.baseUrl,
+            username = store.username,
+            password = store.password,
+            token = store.token,
+        )
     )
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
 
@@ -53,6 +60,16 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun setBaseUrl(v: String) {
         store.baseUrl = v.trim()
         _state.update { it.copy(baseUrl = v.trim()) }
+    }
+
+    fun setUsername(v: String) {
+        store.username = v.trim()
+        _state.update { it.copy(username = v.trim()) }
+    }
+
+    fun setPassword(v: String) {
+        store.password = v
+        _state.update { it.copy(password = v) }
     }
 
     fun setToken(v: String) {
@@ -69,6 +86,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             _state.update { it.copy(connecting = true, error = null) }
             try {
                 val api = HermesApi(s.baseUrl, s.token)
+                if (s.username.isNotBlank() && s.password.isNotEmpty()) {
+                    api.loginPassword(s.username, s.password)
+                }
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client

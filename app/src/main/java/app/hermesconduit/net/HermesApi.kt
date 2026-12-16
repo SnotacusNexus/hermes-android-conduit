@@ -5,12 +5,17 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.Cookie
+import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 class ApiException(val status: Int, message: String) : Exception("HTTP $status: $message")
@@ -20,15 +25,28 @@ class RpcException(message: String) : Exception(message)
 /**
  * REST + WebSocket transport for a Hermes dashboard/gateway.
  *
- * Auth: an optional bearer token (the dashboard API key). Every socket upgrade mints a
- * single-use ticket with POST /api/auth/ws-ticket and dials /api/ws?ticket=... The socket
- * speaks newline-delimited JSON-RPC 2.0 (tui_gateway/ws.py) and pushes `event`
+ * Auth: either dashboard username/password (POST /auth/password-login, provider "basic") that
+ * sets a session cookie, or a bearer API token. Every socket upgrade mints a single-use ticket
+ * with POST /api/auth/ws-ticket and dials /api/ws?ticket=... The socket speaks
+ * newline-delimited JSON-RPC 2.0 (hermes-agent tui_gateway/ws.py) and pushes `event`
  * notifications (type / session_id / payload).
  */
 class HermesApi(baseUrl: String, private val token: String) {
     val baseUrl: String = baseUrl.trim().trimEnd('/')
 
+    private val cookieJar = object : CookieJar {
+        private val store = ConcurrentHashMap<String, Cookie>()
+        private fun key(c: Cookie) = "${c.name}@${c.domain}@${c.path}"
+        override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
+            for (c in cookies) store[key(c)] = c
+        }
+
+        override fun loadForRequest(url: HttpUrl): List<Cookie> =
+            store.values.filter { it.matches(url) }
+    }
+
     val client: OkHttpClient = OkHttpClient.Builder()
+        .cookieJar(cookieJar)
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
         .pingInterval(25, TimeUnit.SECONDS)
@@ -52,6 +70,25 @@ class HermesApi(baseUrl: String, private val token: String) {
         if (token.isNotBlank()) header("Authorization", "Bearer $token")
         header("X-Conduit-Client", "android")
     }
+
+    /** Dashboard sign-in. Provider "basic" is the built-in username/password provider. */
+    suspend fun loginPassword(username: String, password: String, provider: String = "basic") =
+        withContext(Dispatchers.IO) {
+            val body = buildJsonObject {
+                put("provider", provider)
+                put("username", username)
+                put("password", password)
+            }.toString()
+            val req = Request.Builder()
+                .url(httpUrl("/auth/password-login"))
+                .post(body.toRequestBody(JSON_MEDIA))
+                .header("X-Conduit-Client", "android")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) throw ApiException(resp.code, text.take(300))
+            }
+        }
 
     suspend fun mintTicket(): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
