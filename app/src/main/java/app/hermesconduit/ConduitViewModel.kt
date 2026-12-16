@@ -1,0 +1,286 @@
+package app.hermesconduit
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import app.hermesconduit.data.ConnectionStore
+import app.hermesconduit.model.ChatMessage
+import app.hermesconduit.model.SessionRow
+import app.hermesconduit.model.StreamEvent
+import app.hermesconduit.model.messageFromRow
+import app.hermesconduit.model.parseSessionRow
+import app.hermesconduit.model.str
+import app.hermesconduit.net.HermesApi
+import app.hermesconduit.net.HermesRpc
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.util.UUID
+
+data class ConduitUiState(
+    val baseUrl: String = "",
+    val token: String = "",
+    val connected: Boolean = false,
+    val connecting: Boolean = false,
+    val error: String? = null,
+    val sessions: List<SessionRow> = emptyList(),
+    val loadingSessions: Boolean = false,
+    val current: SessionRow? = null,
+    val messages: List<ChatMessage> = emptyList(),
+    val busy: Boolean = false,
+)
+
+class ConduitViewModel(app: Application) : AndroidViewModel(app) {
+    private val store = ConnectionStore(app)
+
+    private val _state = MutableStateFlow(
+        ConduitUiState(baseUrl = store.baseUrl, token = store.token)
+    )
+    val state: StateFlow<ConduitUiState> = _state.asStateFlow()
+
+    private var rpc: HermesRpc? = null
+    private var eventJob: Job? = null
+    private var closedJob: Job? = null
+
+    fun setBaseUrl(v: String) {
+        store.baseUrl = v.trim()
+        _state.update { it.copy(baseUrl = v.trim()) }
+    }
+
+    fun setToken(v: String) {
+        store.token = v.trim()
+        _state.update { it.copy(token = v.trim()) }
+    }
+
+    fun clearError() = _state.update { it.copy(error = null) }
+
+    fun connect() {
+        val s = _state.value
+        if (s.connecting) return
+        viewModelScope.launch {
+            _state.update { it.copy(connecting = true, error = null) }
+            try {
+                val api = HermesApi(s.baseUrl, s.token)
+                val client = HermesRpc(api)
+                client.connect()
+                rpc = client
+
+                eventJob?.cancel()
+                eventJob = launch {
+                    client.events.collect { onEvent(it) }
+                }
+                closedJob?.cancel()
+                closedJob = launch {
+                    client.closed.collect { reason ->
+                        if (reason != null && rpc === client) {
+                            rpc = null
+                            _state.update { it.copy(connected = false, error = reason) }
+                        }
+                    }
+                }
+                _state.update { it.copy(connected = true, connecting = false) }
+                launch {
+                    try {
+                        client.call("client.capabilities", buildJsonObject { put("server_requests", true) })
+                    } catch (_: Exception) {
+                    }
+                }
+                loadSessions()
+            } catch (e: Exception) {
+                _state.update { it.copy(connecting = false, error = e.message ?: "Connection failed") }
+            }
+        }
+    }
+
+    fun disconnect() {
+        rpc?.close()
+        rpc = null
+        eventJob?.cancel()
+        closedJob?.cancel()
+        _state.update { it.copy(connected = false, current = null, messages = emptyList()) }
+    }
+
+    fun loadSessions() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingSessions = true) }
+            try {
+                val res = client.call("session.list", buildJsonObject { put("limit", 200) })
+                val arr = (res.jsonObject as? JsonObject)?.get("sessions") as? JsonArray
+                val rows = arr?.mapNotNull { (it as? JsonObject)?.let(::parseSessionRow) } ?: emptyList()
+                _state.update { it.copy(sessions = rows, loadingSessions = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingSessions = false, error = e.message) }
+            }
+        }
+    }
+
+    fun newSession() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                val res = client.call("session.create", buildJsonObject {
+                    put("cols", 96)
+                    put("source", "desktop")
+                })
+                val sid = res.jsonObject.str("session_id") ?: return@launch
+                val row = SessionRow(id = sid, title = "New chat")
+                _state.update { it.copy(current = row, messages = emptyList(), busy = false) }
+                loadSessions()
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    fun openSession(row: SessionRow) {
+        val client = rpc ?: return
+        _state.update { it.copy(current = row, messages = emptyList(), busy = false, error = null) }
+        viewModelScope.launch {
+            try {
+                val res = client.call("session.resume", buildJsonObject {
+                    put("session_id", row.id)
+                    put("cols", 96)
+                    put("source", "desktop")
+                    put("inline_images", false)
+                }, timeoutMs = 120_000)
+                val msgs = (res.jsonObject["messages"] as? JsonArray)
+                    ?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) }
+                    ?: emptyList()
+                _state.update { it.copy(messages = msgs) }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    fun closeSession() {
+        _state.update { it.copy(current = null, messages = emptyList()) }
+        loadSessions()
+    }
+
+    fun sendPrompt(text: String) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        if (text.isBlank()) return
+        val userMsg = ChatMessage(key = "u-" + UUID.randomUUID(), role = "user", text = text)
+        _state.update { it.copy(messages = it.messages + userMsg, error = null) }
+        viewModelScope.launch {
+            try {
+                client.call("prompt.submit", buildJsonObject {
+                    put("session_id", cur.id)
+                    put("text", text)
+                    put("surface", "conduit-android")
+                })
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    fun interrupt() {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                client.call("session.interrupt", buildJsonObject { put("session_id", cur.id) })
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ events
+
+    private fun onEvent(e: StreamEvent) {
+        val cur = _state.value.current
+        val mine = cur != null && e.sessionId == cur.id
+        when (e.type) {
+            "message.start" -> if (mine) appendStreaming()
+            "message.delta", "thinking.delta" -> if (mine) appendText(e.text)
+            "reasoning.delta", "message.reasoning", "message.reasoning.delta" ->
+                if (mine) appendReasoning(e.reasoning ?: e.text)
+            "message.complete" -> if (mine) completeMessage(e)
+            "message.interim" -> if (mine) appendStreaming()
+            "message.error", "error" -> if (mine || e.sessionId.isEmpty()) {
+                _state.update {
+                    it.copy(messages = it.messages + ChatMessage("e-" + UUID.randomUUID(), "system", e.message ?: "Hermes reported an error.", error = true))
+                }
+            }
+            "message.interrupted", "session.interrupted" -> if (mine) _state.update { it.copy(busy = false) }
+            "session.busy" -> if (mine) _state.update { it.copy(busy = e.busy == true) }
+            "session.title" -> if (e.sessionId.isNotEmpty() && e.title != null) {
+                _state.update { st ->
+                    val updated = st.sessions.map { if (it.id == e.sessionId) it.copy(title = e.title) else it }
+                    st.copy(
+                        sessions = updated,
+                        current = st.current?.let { c -> if (c.id == e.sessionId) c.copy(title = e.title) else c },
+                    )
+                }
+            }
+            "sessions.changed" -> loadSessions()
+        }
+    }
+
+    private fun appendStreaming() {
+        _state.update { st ->
+            val existing = st.messages.lastOrNull()
+            if (existing != null && existing.streaming) st
+            else st.copy(messages = st.messages + ChatMessage("s-" + UUID.randomUUID(), "assistant", "", streaming = true))
+        }
+    }
+
+    private fun appendText(text: String) {
+        if (text.isEmpty()) return
+        _state.update { st ->
+            val msgs = st.messages.toMutableList()
+            val idx = msgs.indexOfLast { it.streaming }
+            if (idx < 0) {
+                msgs.add(ChatMessage("s-" + UUID.randomUUID(), "assistant", text, streaming = true))
+            } else {
+                msgs[idx] = msgs[idx].copy(text = msgs[idx].text + text)
+            }
+            st.copy(messages = msgs)
+        }
+    }
+
+    private fun appendReasoning(text: String?) {
+        if (text.isNullOrEmpty()) return
+        _state.update { st ->
+            val msgs = st.messages.toMutableList()
+            val idx = msgs.indexOfLast { it.streaming }
+            if (idx < 0) {
+                msgs.add(ChatMessage("s-" + UUID.randomUUID(), "assistant", "", reasoning = text, streaming = true))
+            } else {
+                val m = msgs[idx]
+                msgs[idx] = m.copy(reasoning = ((m.reasoning ?: "") + text))
+            }
+            st.copy(messages = msgs)
+        }
+    }
+
+    private fun completeMessage(e: StreamEvent) {
+        _state.update { st ->
+            val msgs = st.messages.toMutableList()
+            val idx = msgs.indexOfLast { it.streaming }
+            val text = e.content ?: e.text
+            if (idx < 0) {
+                if (!text.isNullOrEmpty()) msgs.add(ChatMessage(e.messageId ?: ("c-" + UUID.randomUUID()), "assistant", text))
+            } else {
+                val m = msgs[idx]
+                msgs[idx] = m.copy(
+                    text = text ?: m.text,
+                    streaming = false,
+                )
+            }
+            st.copy(messages = msgs, busy = false)
+        }
+    }
+}

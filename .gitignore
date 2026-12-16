@@ -1,0 +1,27 @@
+# Gradle / builds
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+.kotlin/
+
+# Secrets — never commit keystores, env files, tokens
+.env*
+*.keystore
+*.jks
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+.netrc
+.npmrc
+.pypirc
+credentials*.json
+service-account*.json
+secrets/
+*.apk
+*.aab
+*.ipa

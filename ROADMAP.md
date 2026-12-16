@@ -1,0 +1,58 @@
+# Roadmap — Hermes Conduit for Android
+
+Port of the iOS feature set (see `~/src/hermes-conduit/README.md` and `docs/FEATURE_MAP.md`).
+Checked boxes are in the code today.
+
+## v0.1 — shell (this week)
+
+- [x] Connect to Hermes dashboard (base URL + bearer token), ws-ticket + `/api/ws`
+- [x] Session list, refresh, new chat
+- [x] Open a chat with history (`session.resume`)
+- [x] Send prompt, stream deltas, complete message, interrupt
+- [ ] Markdown rendering (code blocks, lists, tables, LaTeX)
+- [ ] Tool-call rows + reasoning fold
+- [ ] Settings screen (server, token, theme)
+- [ ] Persist last-open chat
+
+## Chat
+
+- [ ] Markdown, syntax highlighting, math, Mermaid, task lists
+- [ ] Thinking / tool calls / steps live and folded
+- [ ] Rich cards (maps, places, media, diff, review)
+- [ ] HTML `::preview` pages inline (WebView)
+- [ ] Attachments: photos, camera, files, audio, paste-to-attachment
+- [ ] Image mosaic, viewer, swipe, save/share
+- [ ] Steer / queue / stop; context meter, Compress Now, cost
+- [ ] Branch, pin, archive, delete sessions; Done marks; categories
+- [ ] Projects + project chats
+- [ ] Artifacts browser, file browser/editor
+- [ ] Live Pages
+
+## Interaction
+
+- [ ] Approvals (server→client request), approve once/always, deny
+- [ ] Clarify questions (choices + forms) via `clarify.respond` / `clarify.lock`
+- [ ] Slash commands (`slash.exec`, `command.dispatch`)
+
+## Voice
+
+- [ ] Classic voice mode (speech server), live voice providers (Gemini/Qwen/Grok/Live)
+- [ ] Voice call screen, minimise bar, background audio
+
+## Host surfaces
+
+- [ ] Profiles (multi-dashboard, combined dashboards)
+- [ ] Model picker (`model.options`, `model.set`), providers, plan limits
+- [ ] Cron jobs, Kanban, terminals (Code tab), skills, MCP servers
+- [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
+
+## Device features
+
+- [ ] Android home-screen widgets (chats, jobs)
+- [ ] Notifications + quick reply
+- [ ] Share sheet intent
+- [ ] App shortcuts / intent actions (Ask Hermes, New chat)
+- [ ] Foreground service for live calls
+
+iOS-only by nature (not applicable): Apple Watch, CarPlay, Live Activities, HealthKit,
+iCloud, App Clips, Shortcuts app, SF Symbols.

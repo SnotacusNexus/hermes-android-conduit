@@ -1,0 +1,284 @@
+package app.hermesconduit.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Divider
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FloatingActionButton
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.hermesconduit.ConduitUiState
+import app.hermesconduit.ConduitViewModel
+import app.hermesconduit.model.ChatMessage
+import app.hermesconduit.model.SessionRow
+
+@Composable
+fun ConduitApp(vm: ConduitViewModel) {
+    val state by vm.state.collectAsStateWithLifecycle()
+    MaterialTheme(
+        colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+    ) {
+        Surface(modifier = Modifier.fillMaxSize()) {
+            when {
+                !state.connected -> ConnectionScreen(state, vm)
+                state.current != null -> ChatScreen(state, vm)
+                else -> SessionsScreen(state, vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ConnectionScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(24.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text("Hermes Conduit", style = MaterialTheme.typography.headlineMedium)
+        Spacer(Modifier.height(4.dp))
+        Text("Connect to your Hermes dashboard", style = MaterialTheme.typography.bodyMedium)
+        Spacer(Modifier.height(24.dp))
+        OutlinedTextField(
+            value = state.baseUrl,
+            onValueChange = vm::setBaseUrl,
+            label = { Text("Dashboard URL") },
+            placeholder = { Text("https://hermes.example.com") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(
+            value = state.token,
+            onValueChange = vm::setToken,
+            label = { Text("API token (optional)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Spacer(Modifier.height(20.dp))
+        Button(
+            onClick = { vm.connect() },
+            enabled = !state.connecting && state.baseUrl.isNotBlank(),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            if (state.connecting) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                )
+                Spacer(Modifier.size(8.dp))
+            }
+            Text(if (state.connecting) "Connecting…" else "Connect")
+        }
+        state.error?.let { err ->
+            Spacer(Modifier.height(16.dp))
+            Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Chats") },
+                actions = {
+                    IconButton(onClick = { vm.loadSessions() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+        floatingActionButton = {
+            FloatingActionButton(onClick = { vm.newSession() }) {
+                Icon(Icons.Filled.Add, contentDescription = "New chat")
+            }
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingSessions && state.sessions.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(state.sessions, key = { it.id }) { row ->
+                    SessionItem(row) { vm.openSession(row) }
+                    Divider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SessionItem(row: SessionRow, onClick: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+    ) {
+        Text(
+            row.title.ifBlank { "(untitled)" },
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Medium,
+        )
+        if (row.preview.isNotBlank()) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                row.preview,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    var draft by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.messages.size) {
+        if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.size - 1)
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text(state.current?.title?.ifBlank { "Chat" } ?: "Chat", maxLines = 1) },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeSession() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    if (state.busy) {
+                        IconButton(onClick = { vm.interrupt() }) {
+                            Icon(Icons.Filled.Stop, contentDescription = "Stop")
+                        }
+                    }
+                },
+            )
+        },
+        bottomBar = {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("Message Hermes") },
+                    maxLines = 5,
+                )
+                IconButton(
+                    onClick = {
+                        val t = draft.trim()
+                        if (t.isNotEmpty()) {
+                            vm.sendPrompt(t)
+                            draft = ""
+                        }
+                    },
+                ) {
+                    Icon(Icons.Filled.Send, contentDescription = "Send")
+                }
+            }
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
+                state = listState,
+            ) {
+                items(state.messages, key = { it.key }) { m -> MessageBubble(m) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MessageBubble(m: ChatMessage) {
+    val isUser = m.role == "user"
+    val bg = when {
+        m.error -> MaterialTheme.colorScheme.errorContainer
+        isUser -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceVariant
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .padding(start = if (isUser) 32.dp else 0.dp, end = if (isUser) 0.dp else 32.dp),
+        ) {
+            if (!m.reasoning.isNullOrBlank()) {
+                Text(
+                    "Thinking…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(color = bg, shape = MaterialTheme.shapes.medium) {
+                Text(
+                    text = m.text.ifBlank { if (m.streaming) "…" else "" },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
+    }
+}
