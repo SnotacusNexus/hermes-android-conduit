@@ -60,10 +60,9 @@ class HermesApi(baseUrl: String, private val token: String) {
     }
 
     fun wsUrl(ticket: String): String {
-        val http = httpUrl("/api/ws").newBuilder().addQueryParameter("ticket", ticket).build()
-        return http.newBuilder()
-            .scheme(if (http.isHttps) "wss" else "ws")
-            .build().toString()
+        // OkHttp's newWebSocket() dials the plain http(s) URL and performs the upgrade
+        // itself; a ws:// or wss:// scheme is rejected with "unexpected scheme".
+        return httpUrl("/api/ws").newBuilder().addQueryParameter("ticket", ticket).build().toString()
     }
 
     private fun Request.Builder.auth(): Request.Builder = apply {

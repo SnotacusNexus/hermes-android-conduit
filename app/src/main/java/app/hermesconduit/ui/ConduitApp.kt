@@ -9,6 +9,8 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -151,7 +153,7 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { vm.newSession() }) {
+            FloatingActionButton(onClick = { vm.newSession() }, modifier = Modifier.navigationBarsPadding()) {
                 Icon(Icons.Filled.Add, contentDescription = "New chat")
             }
         },
@@ -228,6 +230,8 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .imePadding()
                     .padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

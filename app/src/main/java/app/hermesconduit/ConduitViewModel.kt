@@ -170,7 +170,6 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     put("session_id", row.id)
                     put("cols", 96)
                     put("source", "desktop")
-                    put("inline_images", false)
                 }, timeoutMs = 120_000)
                 val msgs = (res.jsonObject["messages"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) }
