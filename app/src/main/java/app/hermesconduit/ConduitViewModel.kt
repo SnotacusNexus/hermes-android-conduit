@@ -147,10 +147,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val client = rpc ?: return
         viewModelScope.launch {
             try {
-                val res = client.call("session.create", buildJsonObject {
+                // A session authority (webapp) rejects `cols` and wants source "gui" + request_id.
+                val createParams = if (client.sessionAuthority.value) buildJsonObject {
+                    put("source", "gui")
+                    put("request_id", UUID.randomUUID().toString())
+                } else buildJsonObject {
                     put("cols", 96)
                     put("source", "desktop")
-                })
+                }
+                val res = client.call("session.create", createParams)
                 val sid = res.jsonObject.str("session_id") ?: return@launch
                 val row = SessionRow(id = sid, title = "New chat")
                 _state.update { it.copy(current = row, messages = emptyList(), busy = false) }
@@ -194,10 +199,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(messages = it.messages + userMsg, error = null) }
         viewModelScope.launch {
             try {
+                // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
                 client.call("prompt.submit", buildJsonObject {
                     put("session_id", cur.id)
                     put("text", text)
-                    put("surface", "conduit-android")
+                    if (client.sessionAuthority.value) put("submission_id", UUID.randomUUID().toString())
                 })
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }

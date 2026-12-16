@@ -90,6 +90,7 @@ data class StreamEvent(
     val status: String? = null,
     val title: String? = null,
     val message: String? = null,
+    val authority: Boolean? = null,
 )
 
 fun parseStreamEvent(params: JsonObject): StreamEvent {
@@ -117,5 +118,6 @@ fun parseStreamEvent(params: JsonObject): StreamEvent {
         status = payload?.str("status"),
         title = payload?.str("title"),
         message = payload?.str("message"),
+        authority = payload?.bool("session_authority"),
     )
 }

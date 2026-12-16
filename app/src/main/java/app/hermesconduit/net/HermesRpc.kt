@@ -39,6 +39,9 @@ class HermesRpc(private val api: HermesApi) {
     val events: SharedFlow<StreamEvent> = _events
     private val _closed = MutableStateFlow<String?>(null)
     val closed: StateFlow<String?> = _closed
+    /** From the `gateway.ready` event's `session_authority` flag (webapp sessions). */
+    private val _sessionAuthority = MutableStateFlow(false)
+    val sessionAuthority: StateFlow<Boolean> = _sessionAuthority
     private var socket: WebSocket? = null
     @Volatile private var open = false
 
@@ -89,7 +92,9 @@ class HermesRpc(private val api: HermesApi) {
         }
         if (obj.str("method") == "event") {
             val params = obj["params"] as? JsonObject ?: return
-            _events.tryEmit(parseStreamEvent(params))
+            val ev = parseStreamEvent(params)
+            if (ev.type == "gateway.ready") _sessionAuthority.value = ev.authority == true
+            _events.tryEmit(ev)
         }
     }
 
