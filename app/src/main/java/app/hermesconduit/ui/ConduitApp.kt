@@ -233,6 +233,8 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
                 state.showTasks -> TasksScreen(state, vm)
                 state.showInbox -> InboxScreen(state, vm)
                 state.extrasPanels.showWaiting -> WaitingScreen(state, vm)
+                state.extrasPanels.showMemory -> MemoryPersonalityScreen(state, vm)
+                state.extrasPanels.showEventRoutes -> EventRoutesScreen(state, vm)
                 state.rooms.openRoomId != null -> RoomChatScreen(state, vm)
                 state.rooms.showRooms -> RoomsScreen(state, vm)
                 state.botOverviewName != null -> BotOverviewScreen(state, vm)
@@ -279,6 +281,15 @@ private fun TwoPaneMain(state: ConduitUiState, vm: ConduitViewModel) {
 
 @Composable
 private fun ConnectionScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    val ctx = LocalContext.current
+    val clip = LocalClipboardManager.current
+    var showHeaders by remember { mutableStateOf(false) }
+    if (showHeaders) {
+        ExtraHeadersDialog(vm.extraHeadersText(), onDismiss = { showHeaders = false }) { text ->
+            vm.setExtraHeaders(text)
+            toastMsg(ctx, "Extra headers saved — they apply when you connect")
+        }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -322,7 +333,17 @@ private fun ConnectionScreen(state: ConduitUiState, vm: ConduitViewModel) {
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(4.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            TextButton(onClick = { showHeaders = true }) { Text("Extra headers (Cloudflare Access…)") }
+            if (state.baseUrl.isNotBlank()) {
+                TextButton(onClick = {
+                    clip.setText(AnnotatedString(conduitSetupLink(state.baseUrl, state.username)))
+                    toastMsg(ctx, "Setup link copied")
+                }) { Text("Copy setup link") }
+            }
+        }
+        Spacer(Modifier.height(8.dp))
         Button(
             onClick = { vm.connect() },
             enabled = !state.connecting && state.baseUrl.isNotBlank(),
@@ -491,6 +512,18 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             DropdownMenuItem(
                                 text = { Text(if (waits > 0) "Waiting ($waits)" else "Waiting") },
                                 onClick = { menu = false; vm.openWaiting() },
+                            )
+                        }
+                        if ("memory" in state.capabilities || "personality" in state.capabilities) {
+                            DropdownMenuItem(
+                                text = { Text("Memory & personality") },
+                                onClick = { menu = false; vm.openMemoryViewer() },
+                            )
+                        }
+                        if ("event-routes" in state.capabilities) {
+                            DropdownMenuItem(
+                                text = { Text("Event routes") },
+                                onClick = { menu = false; vm.openEventRoutes() },
                             )
                         }
                         DropdownMenuItem(
@@ -2626,7 +2659,9 @@ private fun AppLockScreen(onRequestUnlock: () -> Unit) {
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
     val ctx = LocalContext.current
     val store = remember { ConnectionStore(ctx) }
+    val clip = LocalClipboardManager.current
     var showShortcuts by remember { mutableStateOf(false) }
+    var showHeaders by remember { mutableStateOf(false) }
     if (showShortcuts) ShortcutsDialog { showShortcuts = false }
     // Launch the Android package installer once a downloaded APK is ready.
     LaunchedEffect(state.update.updateInstallPath) {
@@ -2755,6 +2790,26 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = { showHeaders = true }) { Text("Extra headers…") }
+                if (state.baseUrl.isNotBlank()) {
+                    TextButton(onClick = {
+                        clip.setText(AnnotatedString(conduitSetupLink(state.baseUrl, state.username)))
+                        toastMsg(ctx, "Setup link copied")
+                    }) { Text("Copy setup link") }
+                }
+            }
+            Text(
+                "Extra headers are sent on every request and socket (e.g. Cloudflare Access service tokens CF-Access-Client-Id / CF-Access-Client-Secret); save & reconnect to apply. The setup link (conduit://connect?url=…&username=…) opens Conduit prefilled and never carries secrets. Incoming conduit://connect links are handled automatically.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (showHeaders) {
+                ExtraHeadersDialog(vm.extraHeadersText(), onDismiss = { showHeaders = false }) { text ->
+                    vm.setExtraHeaders(text)
+                    toastMsg(ctx, "Extra headers saved — save & reconnect to apply")
+                }
+            }
             if ("predict" in state.capabilities) {
                 Spacer(Modifier.height(12.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2771,6 +2826,9 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
             NotificationSettingsSection(state, vm)
             SpeechServerSettingsSection(state, vm)
+            PrefsSettingsSection(state, vm)
+            MediaModelsSettingsSection(state, vm)
+            MemoryPersonalitySettingsSection(state, vm)
             Spacer(Modifier.height(16.dp))
             Row {
                 Button(onClick = {

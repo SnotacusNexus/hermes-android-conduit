@@ -102,7 +102,7 @@ class NotificationActionReceiver : BroadcastReceiver() {
         if (sessionId.isBlank()) return false to "Couldn't answer: missing chat"
         val store = ConnectionStore(context)
         if (store.baseUrl.isBlank()) return false to "Couldn't answer: not connected"
-        val api = HermesApi(store.baseUrl, store.token)
+        val api = HermesApi(store.baseUrl, store.token, ConnectionStore.parseExtraHeaders(store.extraHeaders))
         if (store.username.isNotBlank() && store.password.isNotEmpty()) {
             api.loginPassword(store.username, store.password)
         }

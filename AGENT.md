@@ -1403,3 +1403,111 @@ clarify / 1003 reply):
   Android); no unarchive/restore of archived live calls (only classic archive via
   `/voice/archive`); no chat-call detail screen or pagination; no polling on the history screen
   (manual Refresh).
+
+## Host utilities (Extra #B "HOST UTILITIES"): memory/personality, prefs sync, media models, event routes, sign-in extras
+
+Pragmatic slice over the conduit_push host-utility routes; all reads are capability-gated on the
+plugin's probed caps and every new state field lives in the existing nested `ExtrasPanelsUi`
+(`ConduitUiState` ctor unchanged: javap measured 210 params / 210 slots primary, 218 synthetic
+incl. default masks — ≤255).
+
+- **Models (`model/HostUtils.kt`, new)**: defensive parsers/types — `MemoryContext`,
+  `MemoryRecallResult`, `PersonalityDoc` (memory.py), `PrefEntry`/`PrefsView`/`PrefsExport`
+  (settings.py), `MediaModel`/`MediaModelsInfo` + `MEDIA_MODEL_KINDS` (`image_gen`, `video_gen`)
+  + `mediaModelKindLabel` (media_models.py), `EventRule`/`EventRouteLogEntry`/`EventRoutesState`
+  (event_routes.py). Malformed rows dropped; unknown keys ignored.
+- **Net (`net/ConduitExtras.kt`)**: `extrasOp`-gated helpers — `memoryContext()` (GET
+  `/memory/context`, 25 s), `memoryRecall(query)` (POST `/memory/recall {query}`, 20 s),
+  `personalityDoc()` (GET `/personality`, 15 s) — caps `memory` / `personality`;
+  `conduitPrefs()` (GET `/conduit-prefs`), `exportConduitPrefs()` (GET `/conduit-prefs/export` →
+  `{kind,version,exported_at,values}` as compact JSON), `importConduitPrefs(document, replace)`
+  (POST `/conduit-prefs/import?replace=true|false`, body = the export document, returns the view;
+  refusals verbatim) — cap `conduit-prefs`; `mediaModels(kind)` (GET `/media-models/{kind}`),
+  `setMediaModel(kind, model)` (PUT `/media-models/{kind} {model}`, answer `{model}`; refusal
+  detail verbatim) — cap `media-models`; `eventRoutes()`, `addEventRoute(body)` (POST
+  `/event-routes`, `source` required), `updateEventRoute(id, body)` (PATCH
+  `/event-routes/{id}`), `deleteEventRoute(id)` (DELETE `/event-routes/{id}`) — cap
+  `event-routes`, each returns the full state (`rules`, `log`, `sources`, `limits`).
+- **ViewModel**: actions `openMemoryViewer`/`closeMemoryViewer`/`setMemoryTab`/
+  `loadMemoryViewer`/`recallMemory`, `loadPrefs`/`exportPrefs`/`clearPrefsExport`/
+  `importPrefs(text, replace)` (locally validates the JSON is an object before POSTing; host
+  refusal text kept verbatim), `loadMediaModels`/`setMediaModel` (re-reads the kind after save),
+  `openEventRoutes`/`closeEventRoutes`/`loadEventRoutes`/`addEventRoute` (comma-separated
+  senders/chats/words → JSON arrays, max 20 each, unknown/blank skipped) /`toggleEventRoute`
+  (PATCH `{enabled}`) /`deleteEventRoute`. `loadSettingsExtras()` also loads prefs and media
+  models when the caps exist; `disconnect()` resets `extrasPanels` (already). No poll jobs.
+- **UI (`ui/HostUtils.kt`, new)**:
+  - `MemoryPersonalityScreen` (router `extrasPanels.showMemory`; Chats overflow **Memory &
+    personality**, gated on `memory` or `personality`; Settings section **Hermes memory &
+    personality** → Open): Memory / Personality buttons, Refresh; memory shows
+    `Provider: … · recall: yes/no · available`, reason copy for `disabled`/`unsupported`, the
+    snapshot via `MarkdownContent`, and when `recall` is true a Query field + Recall
+    (`POST /memory/recall`, read-only); personality shows SOUL.md via `MarkdownContent` or
+    "No SOUL.md is set…". Both tabs keep last data on refresh errors (error shown).
+  - `PrefsSettingsSection` (Settings, cap `conduit-prefs`): `N preferences · revision R` +
+    key/value previews (first 30), Refresh / **Export** / **Import…**. Export fetches
+    `/conduit-prefs/export` into state and offers **Copy** (clipboard), **Share**
+    (`ACTION_SEND text/plain` chooser), **Save to Downloads** (MediaStore
+    `Downloads/Conduit/conduit-prefs-<ts>.json`, API 29+ only), **Dismiss**; notice "Exported N
+    preferences." Import dialog: multiline Export JSON field, **Pick file…** (OpenDocument
+    `application/json`/`text/*`), **Paste** (clipboard), **Replace everything** switch
+    (`?replace=true`), local checks (valid JSON object, `kind == "conduit-prefs"`); Import
+    posts and the result view replaces the list ("Imported; N preferences now on the host
+    (revision R)."); host refusals shown verbatim.
+  - `MediaModelsSettingsSection` (Settings, cap `media-models`): Image generation / Video
+    generation per kind — provider · plugin · current · default, env-override warning
+    (`override.env`/`model`), models as radio rows (display, id, speed/strengths/price); tapping
+    a row (or its radio) PUTs the pick and re-reads the kind; has_models false → "No <kind>
+    backend with models is set up for this profile."; Refresh models.
+  - `EventRoutesScreen` (router `extrasPanels.showEventRoutes`; Chats overflow **Event routes**,
+    gated `event-routes`): unsupported-host note (`supported=false`), `Rules (N/max)` rows
+    (name/source/delivery/content/bot_chat_only, filters, enabled Switch → PATCH, Delete icon →
+    confirm → DELETE), matched-event log rows (outcome/platform/sender/rule/age/headline),
+    sources + per-hour limit footer; **+** opens `New event rule` dialog (name, source field +
+    plugin source chips, Notice/Wake, Excerpt/Full, Bot Chat only switch, comma-separated
+    senders/chats/words; Add disabled until source is non-blank). Add closes the dialog and the
+    new state/notice/error banner appears above the list.
+- **Sign-in extras**:
+  - `data/ConnectionStore.kt`: `extraHeaders` (encrypted prefs key `extra_headers`, added to
+    `SECRET_KEYS`) + `parseExtraHeaders(text)` — `Name: value` lines, `#`/blank/malformed names
+    skipped.
+  - `net/HermesApi.kt`: constructor `extraHeaders: Map<String,String> = emptyMap()`; applied in
+    `auth()` (all REST + `newAuthedRequest`), in `loginPassword`'s request and in the new
+    `wsRequestBuilder(url)` now used by `HermesRpc`, `KanbanEventSocket`, `LocalLiveSocket`,
+    `TerminalSocket` so Cloudflare Access headers reach socket handshakes too. `connect()` and
+    the widget/receiver `HermesApi` constructions pass `ConnectionStore.parseExtraHeaders(...)`.
+  - `ui/HostUtils.kt:ExtraHeadersDialog` + VM `extraHeadersText()/setExtraHeaders()`: opened from
+    the Connection screen ("Extra headers (Cloudflare Access…)") and Settings → Connection
+    ("Extra headers…"); takes effect on next connect / Save & reconnect.
+  - `conduit://connect` (and `conduit://setup`): `MainActivity.handleConduitLink` →
+    `vm.applyConnectLink(uri)` reads `url`/`base`/`server`, `username`/`user`,
+    `token`/`api_token`, `auto=false` to only prefill; with a URL + credential it disconnects
+    (if needed) and connects, otherwise shows the prefilled Connection screen. `Copy setup link`
+    on Connection screen and Settings copies `conduit://connect?url=…&username=…` (no secrets).
+- **Verified on `adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp`** (read-only on the live host):
+  build green, `install -r`, launch, no FATAL in logcat/crash buffer. Memory screen: `Provider:
+  hindsight · recall: yes · available`, MEMORY.md snapshot rendered as markdown (2,171/2,200
+  chars) with the Recall field at the bottom; Personality tab rendered SOUL.md markdown. Event
+  routes: `Rules (0/50)`, empty-state copy, `Sources: email, slack, …`, Add dialog opened and
+  cancelled. Settings: `0 preferences · revision 0` + Refresh/Export/Import…; Export →
+  `Exported 0 preferences.` + `Export ready (81 chars).` Copy/Share/Save to Downloads/Dismiss;
+  Import dialog rendered with Pick file…/Paste/Replace everything. Media models: Image generation
+  `Provider: Automatic1111 (local) · plugin a1111 · current: local · default: local` with one
+  radio model row; Video generation `Provider: none · current: none` + no-backend copy. Deep
+  link `conduit://connect?url=https%3A%2F%2Fhermes-web.gophernuttz.us&username=snotacus&auto=false`
+  dropped to the prefilled Connection screen showing Extra headers + Copy setup link; Extra
+  headers dialog opened/cancelled; Connect restored the session (chats list, no FATAL).
+  Composite screenshot `~/.hermes/cache/scratch/host_utils.png`.
+- **Deferrals (not in this slice)**: no writes exercised against the live host (read-only: no
+  prefs import/replace, no media-model PUT, no event-rule add/toggle/delete, no memory recall
+  POST); `/settings` (`PUT /conduit-settings`, Hermes-changeable settings sync) and device-prefs
+  `PUT /conduit-prefs` push are not surfaced (view/export/import only); prefs list previews
+  values only (no per-key editor, timestamps/`by_name` parsed but not rendered, >30 keys
+  truncated); import "Save to Downloads" is API 29+ only (older devices use Share/Copy); no
+  QR-code camera scanner for setup links (copyable `conduit://connect` link + deep-link handling
+  only; no QR generator either); extra headers need a reconnect (not applied to an already-open
+  socket) and are stored as one encrypted text blob; media models are the plugin's two kinds
+  (`image_gen` / `video_gen`, not voice); event rules are the default profile only (no
+  `profile=` selector), have no edit dialog beyond the enable switch (PATCH of other fields is
+  in `ConduitExtras.updateEventRoute` but not wired), and the log is capped to 25 rows; the
+  `conduit-settings` capability is unused.

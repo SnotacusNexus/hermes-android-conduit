@@ -96,6 +96,13 @@ import app.hermesconduit.model.SpeechTestResult
 import app.hermesconduit.model.WaitingAskedQuestion
 import app.hermesconduit.model.WaitingListing
 import app.hermesconduit.model.WaitingRow
+import app.hermesconduit.model.EventRoutesState
+import app.hermesconduit.model.MEDIA_MODEL_KINDS
+import app.hermesconduit.model.MediaModelsInfo
+import app.hermesconduit.model.MemoryContext
+import app.hermesconduit.model.PersonalityDoc
+import app.hermesconduit.model.PrefsView
+import app.hermesconduit.model.mediaModelKindLabel
 import app.hermesconduit.model.ReplySpeed
 import app.hermesconduit.model.ResolveResult
 import app.hermesconduit.model.ReviewChangeSet
@@ -530,6 +537,39 @@ data class ExtrasPanelsUi(
     val selfUpdateLoading: Boolean = false,
     val selfUpdateBusy: Boolean = false,
     val selfUpdateError: String? = null,
+    // Memory & personality viewer (/memory/context, /memory/recall, /personality)
+    val showMemory: Boolean = false,
+    val memoryTab: Int = 0,
+    val memoryContext: MemoryContext? = null,
+    val memoryLoading: Boolean = false,
+    val memoryError: String? = null,
+    val memoryRecallResult: String? = null,
+    val memoryRecallBusy: Boolean = false,
+    val memoryRecallError: String? = null,
+    val personality: PersonalityDoc? = null,
+    val personalityLoading: Boolean = false,
+    val personalityError: String? = null,
+    // Preferences sync (/conduit-prefs, export/import)
+    val prefsView: PrefsView? = null,
+    val prefsLoading: Boolean = false,
+    val prefsBusy: Boolean = false,
+    val prefsError: String? = null,
+    val prefsNotice: String? = null,
+    val prefsExportJson: String? = null,
+    // Media models (/media-models/{kind})
+    val mediaModels: Map<String, MediaModelsInfo> = emptyMap(),
+    val mediaModelsErrors: Map<String, String> = emptyMap(),
+    val mediaModelsLoading: Boolean = false,
+    val mediaModelsBusyKind: String? = null,
+    val mediaModelsError: String? = null,
+    val mediaModelsNotice: String? = null,
+    // Event routes (/event-routes)
+    val showEventRoutes: Boolean = false,
+    val eventRoutes: EventRoutesState? = null,
+    val eventRoutesLoading: Boolean = false,
+    val eventRoutesBusy: Boolean = false,
+    val eventRoutesError: String? = null,
+    val eventRoutesNotice: String? = null,
 )
 
 data class ConduitUiState(
@@ -1310,6 +1350,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         if (ex.has("cron-notifications")) loadCronNotifications()
         if (ex.has("speech-server")) loadSpeechServer()
         if (ex.has("self-update")) loadSelfUpdateStatus()
+        if (ex.has("conduit-prefs")) loadPrefs()
+        if (ex.has("media-models")) loadMediaModels()
     }
 
     fun loadReplySources() {
@@ -1512,6 +1554,416 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         connect()
     }
 
+    // ------------------------------------------- host utilities: memory / prefs / media / event routes
+
+    /** Extra header lines from the encrypted store (see ConnectionStore.extraHeaders). */
+    fun extraHeadersText(): String = store.extraHeaders
+
+    /** Persists extra header lines; takes effect on the next connect / reconnect. */
+    fun setExtraHeaders(text: String) {
+        store.extraHeaders = text
+    }
+
+    /**
+     * `conduit://connect?url=…&username=…&token=…` (also `base`/`server`, `user`, `api_token`).
+     * Prefills the connection fields; connects right away when a URL and a credential arrived
+     * (unless `auto=false`), otherwise drops to the prefilled Connection screen. Never logs the
+     * token.
+     */
+    fun applyConnectLink(uri: android.net.Uri) {
+        val url = (uri.getQueryParameter("url") ?: uri.getQueryParameter("base")
+            ?: uri.getQueryParameter("server"))?.trim().orEmpty()
+        val user = (uri.getQueryParameter("username") ?: uri.getQueryParameter("user"))?.trim().orEmpty()
+        val tok = (uri.getQueryParameter("token") ?: uri.getQueryParameter("api_token"))?.trim().orEmpty()
+        if (url.isNotBlank()) setBaseUrl(url)
+        if (user.isNotBlank()) setUsername(user)
+        if (tok.isNotBlank()) setToken(tok)
+        val auto = uri.getQueryParameter("auto")?.lowercase() != "false"
+        val canConnect = url.isNotBlank() && (user.isNotBlank() || tok.isNotBlank())
+        if (auto && canConnect) {
+            if (_state.value.connected) disconnect()
+            connect()
+        } else if (_state.value.connected && url.isNotBlank()) {
+            disconnect()
+        }
+    }
+
+    // --- memory & personality (memory.py) ---
+
+    fun openMemoryViewer() {
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(
+                showMemory = true, memoryError = null, personalityError = null,
+                memoryRecallError = null, memoryRecallResult = null,
+            ))
+        }
+        loadMemoryViewer()
+    }
+
+    fun closeMemoryViewer() {
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(showMemory = false)) }
+    }
+
+    fun setMemoryTab(tab: Int) {
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(memoryTab = if (tab == 1) 1 else 0)) }
+    }
+
+    fun loadMemoryViewer() {
+        val ex = extras ?: return
+        val wantMemory = ex.has("memory")
+        val wantPersonality = ex.has("personality")
+        if (!wantMemory && !wantPersonality) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(
+                memoryLoading = wantMemory,
+                personalityLoading = wantPersonality,
+                memoryError = null,
+                personalityError = null,
+            ))
+        }
+        if (wantMemory) {
+            viewModelScope.launch {
+                val res = ex.memoryContext()
+                _state.update { s ->
+                    val ep = s.extrasPanels
+                    s.copy(extrasPanels = ep.copy(
+                        memoryContext = res.value ?: ep.memoryContext,
+                        memoryLoading = false,
+                        memoryError = res.error,
+                    ))
+                }
+            }
+        }
+        if (wantPersonality) {
+            viewModelScope.launch {
+                val res = ex.personalityDoc()
+                _state.update { s ->
+                    val ep = s.extrasPanels
+                    s.copy(extrasPanels = ep.copy(
+                        personality = res.value ?: ep.personality,
+                        personalityLoading = false,
+                        personalityError = res.error,
+                    ))
+                }
+            }
+        }
+    }
+
+    /** `POST /memory/recall` — read-only query against the host's external memory provider. */
+    fun recallMemory(query: String) {
+        val ex = extras ?: return
+        val q = query.trim()
+        if (q.isBlank() || _state.value.extrasPanels.memoryRecallBusy) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(
+                memoryRecallBusy = true, memoryRecallError = null, memoryRecallResult = null,
+            ))
+        }
+        viewModelScope.launch {
+            val res = ex.memoryRecall(q)
+            _state.update { s ->
+                val ep = s.extrasPanels
+                val v = res.value
+                val text = v?.takeIf { it.available && it.results.isNotBlank() }?.results
+                val err = res.error ?: when {
+                    v == null -> null
+                    text != null -> null
+                    v.reason == "empty" -> "The memory provider returned nothing for that query."
+                    v.reason == "utf8_budget_exceeded" -> "The memory provider's answer was too large."
+                    v.reason == "too_many" -> "Too many memory lookups; try again shortly."
+                    else -> "No external memory provider is set up for this profile (built-in memory is shown above)."
+                }
+                s.copy(extrasPanels = ep.copy(
+                    memoryRecallBusy = false,
+                    memoryRecallResult = text,
+                    memoryRecallError = err,
+                ))
+            }
+        }
+    }
+
+    // --- synced preferences (settings.py) ---
+
+    fun loadPrefs() {
+        val ex = extras ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(extrasPanels = it.extrasPanels.copy(prefsLoading = true)) }
+            val res = ex.conduitPrefs()
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) s.copy(extrasPanels = ep.copy(prefsView = res.value, prefsLoading = false, prefsError = null))
+                else s.copy(extrasPanels = ep.copy(prefsLoading = false, prefsError = res.error ?: ep.prefsError))
+            }
+        }
+    }
+
+    /** `GET /conduit-prefs/export` — fetches the export JSON into state for Copy / Share / Save. */
+    fun exportPrefs() {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.prefsBusy) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(prefsBusy = true, prefsError = null, prefsNotice = null, prefsExportJson = null))
+        }
+        viewModelScope.launch {
+            val res = ex.exportConduitPrefs()
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) {
+                    s.copy(extrasPanels = ep.copy(
+                        prefsBusy = false,
+                        prefsExportJson = res.value.json,
+                        prefsNotice = "Exported ${res.value.count} preferences.",
+                        prefsError = null,
+                    ))
+                } else {
+                    s.copy(extrasPanels = ep.copy(prefsBusy = false, prefsError = res.error ?: "Could not export preferences"))
+                }
+            }
+        }
+    }
+
+    fun clearPrefsExport() {
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(prefsExportJson = null)) }
+    }
+
+    /**
+     * `POST /conduit-prefs/import?replace=…` — takes pasted/picked export JSON. Local JSON shape
+     * errors stay client-side; host refusals come back verbatim in `prefsError`.
+     */
+    fun importPrefs(documentText: String, replace: Boolean) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.prefsBusy) return
+        val doc = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(documentText.trim()) as? JsonObject
+        }.getOrNull()
+        if (doc == null) {
+            _state.update {
+                it.copy(extrasPanels = it.extrasPanels.copy(
+                    prefsError = "That isn't a JSON object — paste a Conduit preferences export (kind: conduit-prefs).",
+                    prefsNotice = null,
+                ))
+            }
+            return
+        }
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(prefsBusy = true, prefsError = null, prefsNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.importConduitPrefs(doc, replace)
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) {
+                    s.copy(extrasPanels = ep.copy(
+                        prefsBusy = false,
+                        prefsView = res.value,
+                        prefsNotice = "Imported; ${res.value.entries.size} preferences now on the host (revision ${res.value.revision}).",
+                        prefsError = null,
+                    ))
+                } else {
+                    s.copy(extrasPanels = ep.copy(prefsBusy = false, prefsError = res.error ?: "Could not import preferences"))
+                }
+            }
+        }
+    }
+
+    // --- media models (media_models.py) ---
+
+    fun loadMediaModels() {
+        val ex = extras ?: return
+        if (!ex.has("media-models")) return
+        viewModelScope.launch {
+            _state.update { it.copy(extrasPanels = it.extrasPanels.copy(mediaModelsLoading = true)) }
+            for (kind in MEDIA_MODEL_KINDS) {
+                val res = ex.mediaModels(kind)
+                _state.update { s ->
+                    val ep = s.extrasPanels
+                    if (res.value != null) {
+                        s.copy(extrasPanels = ep.copy(
+                            mediaModels = ep.mediaModels + (kind to res.value),
+                            mediaModelsErrors = ep.mediaModelsErrors - kind,
+                        ))
+                    } else {
+                        s.copy(extrasPanels = ep.copy(
+                            mediaModelsErrors = ep.mediaModelsErrors + (kind to (res.error ?: "Could not load models")),
+                        ))
+                    }
+                }
+            }
+            _state.update { it.copy(extrasPanels = it.extrasPanels.copy(mediaModelsLoading = false)) }
+        }
+    }
+
+    fun setMediaModel(kind: String, modelId: String) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.mediaModelsBusyKind != null) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(mediaModelsBusyKind = kind, mediaModelsError = null, mediaModelsNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.setMediaModel(kind, modelId)
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.error != null) {
+                    s.copy(extrasPanels = ep.copy(mediaModelsBusyKind = null, mediaModelsError = res.error))
+                } else {
+                    s.copy(extrasPanels = ep.copy(
+                        mediaModelsBusyKind = null,
+                        mediaModelsNotice = "Saved ${mediaModelKindLabel(kind).lowercase()} model: ${res.value ?: modelId}",
+                    ))
+                }
+            }
+            if (res.error == null) {
+                val fresh = ex.mediaModels(kind)
+                _state.update { s ->
+                    val ep = s.extrasPanels
+                    if (fresh.value != null) {
+                        s.copy(extrasPanels = ep.copy(
+                            mediaModels = ep.mediaModels + (kind to fresh.value),
+                            mediaModelsErrors = ep.mediaModelsErrors - kind,
+                        ))
+                    } else s
+                }
+            }
+        }
+    }
+
+    // --- event routes (event_routes.py) ---
+
+    fun openEventRoutes() {
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(
+                showEventRoutes = true, eventRoutesError = null, eventRoutesNotice = null,
+            ))
+        }
+        loadEventRoutes()
+    }
+
+    fun closeEventRoutes() {
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(showEventRoutes = false)) }
+    }
+
+    fun loadEventRoutes() {
+        val ex = extras ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(extrasPanels = it.extrasPanels.copy(eventRoutesLoading = true)) }
+            val res = ex.eventRoutes()
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) {
+                    s.copy(extrasPanels = ep.copy(eventRoutes = res.value, eventRoutesLoading = false, eventRoutesError = null))
+                } else {
+                    s.copy(extrasPanels = ep.copy(
+                        eventRoutesLoading = false,
+                        eventRoutesError = res.error ?: ep.eventRoutesError,
+                    ))
+                }
+            }
+        }
+    }
+
+    private fun ruleFilterList(raw: String): List<String> =
+        raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(20)
+
+    /** `POST /event-routes` — adds a connector event rule (source required by the host). */
+    fun addEventRoute(
+        name: String,
+        source: String,
+        delivery: String,
+        content: String,
+        botChatOnly: Boolean,
+        senders: String,
+        chats: String,
+        words: String,
+    ) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.eventRoutesBusy) return
+        val body = buildJsonObject {
+            put("source", source.trim().lowercase())
+            name.trim().takeIf { it.isNotEmpty() }?.let { put("name", it) }
+            put("enabled", true)
+            put("delivery", if (delivery == "wake") "wake" else "notice")
+            put("content", if (content == "full") "full" else "excerpt")
+            put("bot_chat_only", botChatOnly)
+            ruleFilterList(senders).takeIf { it.isNotEmpty() }?.let { list ->
+                put("senders", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+            }
+            ruleFilterList(chats).takeIf { it.isNotEmpty() }?.let { list ->
+                put("chats", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+            }
+            ruleFilterList(words).takeIf { it.isNotEmpty() }?.let { list ->
+                put("words", buildJsonArray { list.forEach { add(JsonPrimitive(it)) } })
+            }
+        }
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(eventRoutesBusy = true, eventRoutesError = null, eventRoutesNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.addEventRoute(body)
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) {
+                    s.copy(extrasPanels = ep.copy(
+                        eventRoutes = res.value,
+                        eventRoutesBusy = false,
+                        eventRoutesNotice = "Added rule for ${source.trim().lowercase()}.",
+                        eventRoutesError = null,
+                    ))
+                } else {
+                    s.copy(extrasPanels = ep.copy(eventRoutesBusy = false, eventRoutesError = res.error ?: "Could not add the rule"))
+                }
+            }
+        }
+    }
+
+    /** `PATCH /event-routes/{id} {enabled}` — enable/disable a rule. */
+    fun toggleEventRoute(ruleId: String, enabled: Boolean) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.eventRoutesBusy) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(eventRoutesBusy = true, eventRoutesError = null, eventRoutesNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.updateEventRoute(ruleId, buildJsonObject { put("enabled", enabled) })
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) {
+                    s.copy(extrasPanels = ep.copy(
+                        eventRoutes = res.value,
+                        eventRoutesBusy = false,
+                        eventRoutesNotice = if (enabled) "Rule enabled." else "Rule disabled.",
+                    ))
+                } else {
+                    s.copy(extrasPanels = ep.copy(eventRoutesBusy = false, eventRoutesError = res.error ?: "Could not update the rule"))
+                }
+            }
+        }
+    }
+
+    /** `DELETE /event-routes/{id}` — removes a rule and its log rows. */
+    fun deleteEventRoute(ruleId: String) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.eventRoutesBusy) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(eventRoutesBusy = true, eventRoutesError = null, eventRoutesNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.deleteEventRoute(ruleId)
+            _state.update { s ->
+                val ep = s.extrasPanels
+                if (res.value != null) {
+                    s.copy(extrasPanels = ep.copy(
+                        eventRoutes = res.value,
+                        eventRoutesBusy = false,
+                        eventRoutesNotice = "Rule deleted.",
+                        eventRoutesError = null,
+                    ))
+                } else {
+                    s.copy(extrasPanels = ep.copy(eventRoutesBusy = false, eventRoutesError = res.error ?: "Could not delete the rule"))
+                }
+            }
+        }
+    }
+
     private fun startConnectionService() {
         val ctx = getApplication<Application>()
         try {
@@ -1534,7 +1986,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             _state.update { it.copy(connecting = true, error = null) }
             try {
-                val api = HermesApi(s.baseUrl, s.token)
+                val api = HermesApi(s.baseUrl, s.token, ConnectionStore.parseExtraHeaders(store.extraHeaders))
                 if (s.username.isNotBlank() && s.password.isNotEmpty()) {
                     api.loginPassword(s.username, s.password)
                 }

@@ -105,6 +105,15 @@ class ConnectionStore(context: Context) {
         get() = prefs.getBoolean(KEY_PREDICT, false)
         set(v) = prefs.edit().putBoolean(KEY_PREDICT, v).apply()
 
+    /**
+     * Extra HTTP headers sent on every dashboard request and socket handshake — one `Name: value`
+     * per line (e.g. Cloudflare Access service tokens `CF-Access-Client-Id` /
+     * `CF-Access-Client-Secret`). A secret, so it lives in the encrypted prefs.
+     */
+    var extraHeaders: String
+        get() = getSecret(KEY_EXTRA_HEADERS)
+        set(v) = putSecret(KEY_EXTRA_HEADERS, v)
+
     /** Unix millis of the last successful in-app update check (daily auto-check throttle). */
     var updateLastCheck: Long
         get() = prefs.getLong(KEY_UPDATE_CHECK, 0L)
@@ -157,9 +166,31 @@ class ConnectionStore(context: Context) {
         private const val KEY_LAST_TITLE = "last_title"
         private const val KEY_SEEN_AT = "seen_at"
         private const val KEY_PREDICT = "predict_replies"
+        private const val KEY_EXTRA_HEADERS = "extra_headers"
 
         private const val SECURE_PREFS = "conduit_secure"
-        private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN)
+        private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN, KEY_EXTRA_HEADERS)
+        private val HEADER_NAME = Regex("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+
+        /**
+         * Parse `Name: value` header lines (see [extraHeaders]). Blank lines, `#` comments, lines
+         * without `:`, empty values and invalid header names are skipped so a typo can't crash
+         * OkHttp's request builder.
+         */
+        fun parseExtraHeaders(text: String): Map<String, String> {
+            val out = LinkedHashMap<String, String>()
+            for (raw in text.lineSequence()) {
+                val line = raw.trim()
+                if (line.isEmpty() || line.startsWith("#")) continue
+                val idx = line.indexOf(':')
+                if (idx <= 0) continue
+                val name = line.substring(0, idx).trim()
+                val value = line.substring(idx + 1).trim()
+                if (value.isEmpty() || !HEADER_NAME.matches(name)) continue
+                out[name] = value
+            }
+            return out
+        }
 
         @Volatile private var cachedSecure: SharedPreferences? = null
         @Volatile private var secureInitTried = false

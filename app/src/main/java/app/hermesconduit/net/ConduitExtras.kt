@@ -52,6 +52,20 @@ import app.hermesconduit.model.SpeechTestResult
 import app.hermesconduit.model.VoiceSummary
 import app.hermesconduit.model.VoiceTagsAnswer
 import app.hermesconduit.model.WaitingListing
+import app.hermesconduit.model.EventRoutesState
+import app.hermesconduit.model.MediaModelsInfo
+import app.hermesconduit.model.MemoryContext
+import app.hermesconduit.model.MemoryRecallResult
+import app.hermesconduit.model.PersonalityDoc
+import app.hermesconduit.model.PrefsExport
+import app.hermesconduit.model.PrefsView
+import app.hermesconduit.model.parseEventRoutes
+import app.hermesconduit.model.parseMediaModels
+import app.hermesconduit.model.parseMemoryContext
+import app.hermesconduit.model.parseMemoryRecall
+import app.hermesconduit.model.parsePersonality
+import app.hermesconduit.model.parsePrefsExport
+import app.hermesconduit.model.parsePrefsView
 import app.hermesconduit.model.parseCronNotifications
 import app.hermesconduit.model.parseQuietTurn
 import app.hermesconduit.model.parseReplySources
@@ -922,6 +936,84 @@ class ConduitExtras(private val api: HermesApi) {
         val res = api.post(path("voice/archive"), buildJsonObject { put("session_id", sessionId) }, timeoutMs = 15_000)
             ?: return@extrasOp null
         res.bool("archived") == true
+    }
+
+    // ------------------------------------------------ host utilities: memory / prefs / media / event routes
+
+    /** `GET /memory/context` — read-only Hermes memory snapshot (MEMORY.md/USER.md + provider). */
+    suspend fun memoryContext(): FeedOp<MemoryContext> = extrasOp("memory") {
+        parseMemoryContext(api.get(path("memory/context"), timeoutMs = 25_000))
+    }
+
+    /** `POST /memory/recall {query}` — external memory provider recall (read-only; 20 s cap). */
+    suspend fun memoryRecall(query: String): FeedOp<MemoryRecallResult> = extrasOp("memory") {
+        val q = query.trim()
+        if (q.isBlank()) return@extrasOp null
+        val body = buildJsonObject { put("query", q) }
+        parseMemoryRecall(api.post(path("memory/recall"), body, timeoutMs = 20_000))
+    }
+
+    /** `GET /personality` — the profile's SOUL.md as Hermes loads it (read-only). */
+    suspend fun personalityDoc(): FeedOp<PersonalityDoc> = extrasOp("personality") {
+        parsePersonality(api.get(path("personality"), timeoutMs = 15_000))
+    }
+
+    /** `GET /conduit-prefs` — preferences synced across devices (view: revision + values map). */
+    suspend fun conduitPrefs(): FeedOp<PrefsView> = extrasOp("conduit-prefs") {
+        parsePrefsView(api.get(path("conduit-prefs"), timeoutMs = 15_000))
+    }
+
+    /** `GET /conduit-prefs/export` — the whole prefs map as a portable JSON export document. */
+    suspend fun exportConduitPrefs(): FeedOp<PrefsExport> = extrasOp("conduit-prefs") {
+        parsePrefsExport(api.get(path("conduit-prefs/export"), timeoutMs = 15_000))
+    }
+
+    /**
+     * `POST /conduit-prefs/import?replace=…` — takes an export document (`{kind:"conduit-prefs",…}`);
+     * imported keys win, `replace` drops the keys it lacks. Returns the view afterwards; refusals
+     * carry the plugin's detail verbatim.
+     */
+    suspend fun importConduitPrefs(document: JsonObject, replace: Boolean): FeedOp<PrefsView> =
+        extrasOp("conduit-prefs") {
+            val q = if (replace) "?replace=true" else "?replace=false"
+            parsePrefsView(api.post(path("conduit-prefs/import") + q, document, timeoutMs = 25_000))
+        }
+
+    /** `GET /media-models/{kind}` (kind `image_gen` or `video_gen`). */
+    suspend fun mediaModels(kind: String): FeedOp<MediaModelsInfo> = extrasOp("media-models") {
+        if (kind.isBlank()) return@extrasOp null
+        parseMediaModels(api.get(path("media-models/" + Uri.encode(kind)), timeoutMs = 15_000))
+    }
+
+    /** `PUT /media-models/{kind} {model}` — saves a pick where the backend reads it. */
+    suspend fun setMediaModel(kind: String, model: String): FeedOp<String> = extrasOp("media-models") {
+        if (kind.isBlank() || model.isBlank()) return@extrasOp null
+        val res = api.put(path("media-models/" + Uri.encode(kind)), buildJsonObject { put("model", model) }, timeoutMs = 20_000)
+            ?: return@extrasOp null
+        res.str("model") ?: model
+    }
+
+    /** `GET /event-routes` — connector event rules, match log, source list and limits. */
+    suspend fun eventRoutes(): FeedOp<EventRoutesState> = extrasOp("event-routes") {
+        parseEventRoutes(api.get(path("event-routes"), timeoutMs = 15_000))
+    }
+
+    /** `POST /event-routes` — adds a rule (`source` required) and returns the full new state. */
+    suspend fun addEventRoute(body: JsonObject): FeedOp<EventRoutesState> = extrasOp("event-routes") {
+        parseEventRoutes(api.post(path("event-routes"), body, timeoutMs = 15_000))
+    }
+
+    /** `PATCH /event-routes/{rule_id}` — updates a rule and returns the full new state. */
+    suspend fun updateEventRoute(ruleId: String, body: JsonObject): FeedOp<EventRoutesState> =
+        extrasOp("event-routes") {
+            if (ruleId.isBlank()) return@extrasOp null
+            parseEventRoutes(api.patch(path("event-routes/" + Uri.encode(ruleId)), body, timeoutMs = 15_000))
+        }
+
+    /** `DELETE /event-routes/{rule_id}` — removes a rule and returns the full new state. */
+    suspend fun deleteEventRoute(ruleId: String): FeedOp<EventRoutesState> = extrasOp("event-routes") {
+        if (ruleId.isBlank()) return@extrasOp null
+        parseEventRoutes(api.delete(path("event-routes/" + Uri.encode(ruleId)), timeoutMs = 15_000))
     }
 
     private companion object {

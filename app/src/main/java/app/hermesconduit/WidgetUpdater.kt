@@ -33,7 +33,7 @@ object WidgetUpdater {
     suspend fun apiFor(context: Context): HermesApi? {
         val store = ConnectionStore(context)
         if (store.baseUrl.isBlank()) return null
-        val api = HermesApi(store.baseUrl, store.token)
+        val api = HermesApi(store.baseUrl, store.token, ConnectionStore.parseExtraHeaders(store.extraHeaders))
         if (store.username.isNotBlank() && store.password.isNotEmpty()) {
             try {
                 api.loginPassword(store.username, store.password, timeoutMs = 8_000)

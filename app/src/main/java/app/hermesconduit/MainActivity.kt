@@ -115,6 +115,7 @@ class MainActivity : FragmentActivity() {
             "talk", "local-live", "locallive" -> vm.requestOpenLocalLive()
             "bots" -> vm.requestOpenBots()
             "inbox" -> vm.requestOpenInbox()
+            "connect", "setup" -> vm.applyConnectLink(uri)
         }
     }
 
@@ -247,6 +248,8 @@ class MainActivity : FragmentActivity() {
     private fun handleCloseOrBack(): Boolean {
         val s = vm.state.value
         return when {
+            s.extrasPanels.showMemory -> { vm.closeMemoryViewer(); true }
+            s.extrasPanels.showEventRoutes -> { vm.closeEventRoutes(); true }
             s.showSettings -> { vm.closeSettings(); true }
             s.showCron -> { vm.closeCron(); true }
             s.showMcp -> { vm.closeMcp(); true }

@@ -279,10 +279,7 @@ class LocalLiveSocket(
             .addQueryParameter("ticket", ticket)
         if (speak) builder.addQueryParameter("mode", "speak")
         val url = builder.build()
-        val req = Request.Builder()
-            .url(url)
-            .header("X-Conduit-Client", "android")
-            .build()
+        val req = api.wsRequestBuilder(url.toString()).build()
         socket = api.client.newWebSocket(req, wsListener)
     }
 

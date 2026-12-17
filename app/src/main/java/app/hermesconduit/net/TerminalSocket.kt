@@ -96,7 +96,7 @@ class PluginTerminalSocket(
             .addQueryParameter("since", since.toString())
             .addQueryParameter("ticket", ticket)
             .build()
-        val req = Request.Builder().url(url).header("X-Conduit-Client", "android").build()
+        val req = api.wsRequestBuilder(url.toString()).build()
         socket = api.client.newWebSocket(req, wsListener)
     }
 

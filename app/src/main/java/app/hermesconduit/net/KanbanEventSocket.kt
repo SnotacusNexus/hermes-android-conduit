@@ -67,7 +67,7 @@ class KanbanEventSocket(
         if (!boardSlug.isNullOrBlank()) params["board"] = boardSlug
         if (since != null && since > 0) params["since"] = since.toString()
         val url = api.wsPathUrl(EVENTS_PATH, ticket, params)
-        val req = Request.Builder().url(url).header("X-Conduit-Client", "android").build()
+        val req = api.wsRequestBuilder(url).build()
         socket = api.client.newWebSocket(req, wsListener)
     }
 

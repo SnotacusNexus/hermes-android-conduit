@@ -70,10 +70,7 @@ class HermesRpc(private val api: HermesApi) {
 
     suspend fun connect() {
         val ticket = api.mintTicket()
-        val request = Request.Builder()
-            .url(api.wsUrl(ticket))
-            .header("X-Conduit-Client", "android")
-            .build()
+        val request = api.wsRequestBuilder(api.wsUrl(ticket)).build()
         socket = api.client.newWebSocket(request, listener)
         withTimeout(15_000) {
             while (!open && _closed.value == null) delay(50)

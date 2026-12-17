@@ -62,7 +62,11 @@ class TextResponse(val body: String, val contentType: String?, val headers: Map<
  * newline-delimited JSON-RPC 2.0 (hermes-agent tui_gateway/ws.py) and pushes `event`
  * notifications (type / session_id / payload).
  */
-class HermesApi(baseUrl: String, private val token: String) {
+class HermesApi(
+    baseUrl: String,
+    private val token: String,
+    private val extraHeaders: Map<String, String> = emptyMap(),
+) {
     val baseUrl: String = baseUrl.trim().trimEnd('/')
 
     private val cookieJar = object : CookieJar {
@@ -110,7 +114,25 @@ class HermesApi(baseUrl: String, private val token: String) {
     private fun Request.Builder.auth(): Request.Builder = apply {
         if (token.isNotBlank()) header("Authorization", "Bearer $token")
         header("X-Conduit-Client", "android")
+        for ((name, value) in extraHeaders) {
+            if (name.equals("Authorization", true) || name.equals("X-Conduit-Client", true)) continue
+            runCatching { header(name, value) }
+        }
     }
+
+    /**
+     * Request builder for a same-host WebSocket handshake: `X-Conduit-Client` plus the extra
+     * headers (Cloudflare Access needs them on the upgrade too). Auth travels as the ws ticket.
+     */
+    fun wsRequestBuilder(url: String): Request.Builder = Request.Builder()
+        .url(url)
+        .header("X-Conduit-Client", "android")
+        .apply {
+            for ((name, value) in extraHeaders) {
+                if (name.equals("Authorization", true) || name.equals("X-Conduit-Client", true)) continue
+                runCatching { header(name, value) }
+            }
+        }
 
     /** A same-host [Request.Builder] carrying the dashboard's bearer/cookie auth (for interceptors). */
     fun newAuthedRequest(url: HttpUrl): Request.Builder = Request.Builder().url(url).auth()
@@ -127,6 +149,12 @@ class HermesApi(baseUrl: String, private val token: String) {
                 .url(httpUrl("/auth/password-login"))
                 .post(body.toRequestBody(JSON_MEDIA))
                 .header("X-Conduit-Client", "android")
+                .apply {
+                    for ((name, value) in extraHeaders) {
+                        if (name.equals("X-Conduit-Client", true)) continue
+                        runCatching { header(name, value) }
+                    }
+                }
                 .build()
             val call = client.newCall(req)
             if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
