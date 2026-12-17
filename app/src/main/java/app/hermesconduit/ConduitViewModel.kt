@@ -60,10 +60,14 @@ import app.hermesconduit.model.parseWorkspaceEntry
 import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
 import app.hermesconduit.model.tapMessage
+import app.hermesconduit.audio.LocalLiveMic
+import app.hermesconduit.audio.LocalLivePlayer
 import app.hermesconduit.net.ConduitExtras
 import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
+import app.hermesconduit.net.LocalLiveApi
+import app.hermesconduit.net.LocalLiveSocket
 import app.hermesconduit.net.PluginTerminalSocket
 import app.hermesconduit.net.ServerRequest
 import android.net.Uri
@@ -168,6 +172,13 @@ data class CronJob(
     val enabled: Boolean,
     val promptPreview: String,
     val deliver: String?,
+)
+
+/** One line of the Local Live call transcript ("user" or "assistant"); streaming assistant lines grow in place. */
+data class LocalLiveLine(
+    val role: String,
+    val text: String,
+    val streaming: Boolean = false,
 )
 
 data class SessionStats(
@@ -330,6 +341,22 @@ data class ConduitUiState(
     val pluginTerminalConnected: Boolean = false,
     val pluginTerminalExited: Boolean = false,
     val pluginTerminalExitCode: Int? = null,
+    // ---- Local Live call (docs/CONTRACT_VOICE.md §3.5/§7) ----
+    val showLocalLive: Boolean = false,
+    val localLiveStatusLoaded: Boolean = false,
+    val localLiveAvailable: Boolean = false,
+    val localLiveReason: String = "",
+    val localLiveServerUrl: String = "",
+    val localLiveDriveTurns: Boolean = false,
+    val localLiveInCall: Boolean = false,
+    val localLiveStarting: Boolean = false,
+    val localLiveConnected: Boolean = false,
+    val localLiveReady: Boolean = false,
+    val localLiveMuted: Boolean = false,
+    val localLiveSpeaking: Boolean = false,
+    val localLiveError: String? = null,
+    val localLivePartial: String = "",
+    val localLiveTranscript: List<LocalLiveLine> = emptyList(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -350,6 +377,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
 
     override fun onCleared() {
+        stopLocalLive()
         if (instance === this) instance = null
         super.onCleared()
     }
@@ -414,6 +442,18 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var eventJob: Job? = null
     private var closedJob: Job? = null
     private var requestJob: Job? = null
+
+    // Local Live call: plugin relay socket, mic, playback, and the Hermes turn being answered.
+    @Volatile private var localLiveSocket: LocalLiveSocket? = null
+    @Volatile private var localLiveMic: LocalLiveMic? = null
+    @Volatile private var localLivePlayer: LocalLivePlayer? = null
+    private var localLivePingJob: Job? = null
+    private var localLiveReadinessJob: Job? = null
+    @Volatile private var localLiveReadinessMarker: String? = null
+    private val localLiveAnsweredMarkers = java.util.Collections.synchronizedSet(HashSet<String>())
+    @Volatile private var localLiveTurnId: String? = null
+    @Volatile private var localLiveTurnSession: String? = null
+    @Volatile private var localLiveTurnText: StringBuilder = StringBuilder()
 
     fun setBaseUrl(v: String) {
         store.baseUrl = v.trim()
@@ -521,6 +561,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun disconnect() {
+        stopLocalLive()
         rpc?.close()
         rpc = null
         stopLivePolling()
@@ -542,6 +583,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 diffCache = emptyMap(), reviewRounds = emptyMap(),
                 showArtifacts = false, showPages = false, showWorkspace = false,
                 showPluginTerminals = false, pluginTerminal = null, pluginTerminalOutput = "",
+                showLocalLive = false, localLiveConnected = false, localLiveReady = false,
+                showVoice = false,
                 pagePreview = null, mediaDataUrl = null, wsFile = null, wsGitDiff = null,
             )
         }
@@ -1277,6 +1320,427 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         if (t.isEmpty()) return
         _state.update { it.copy(showVoice = false, voiceTranscript = "", voicePartial = "") }
         sendPrompt(t)
+    }
+
+    // -------------------------------------------------------------- local live
+    // A Local Live call through the conduit_push plugin's `/local-live/socket` relay
+    // (docs/CONTRACT_VOICE.md §3.5, §6, §7): mic -> input_audio_buffer.append (PCM16 24 kHz base64),
+    // server deltas -> AudioTrack, plugin `conduit.turn` -> a Hermes chat turn streamed back as
+    // `conduit.turn.delta` / `conduit.turn.done`. Gated on the `local-live` capability and
+    // `/local-live/status`.
+
+    fun openLocalLive() {
+        _state.update {
+            it.copy(
+                showLocalLive = true,
+                localLiveStatusLoaded = false,
+                localLiveAvailable = false,
+                localLiveReason = "",
+                localLiveServerUrl = "",
+                localLiveDriveTurns = false,
+                localLiveInCall = false,
+                localLiveStarting = false,
+                localLiveConnected = false,
+                localLiveReady = false,
+                localLiveMuted = false,
+                localLiveSpeaking = false,
+                localLiveError = null,
+                localLivePartial = "",
+                localLiveTranscript = emptyList(),
+            )
+        }
+        if (!localLiveCapable()) {
+            _state.update {
+                it.copy(
+                    localLiveStatusLoaded = true,
+                    localLiveAvailable = false,
+                    localLiveReason = if (extras?.available != true)
+                        "The conduit_push plugin is not available on this dashboard."
+                    else
+                        "Update the Conduit plugin on your Hermes host to use Local Live.",
+                )
+            }
+            return
+        }
+        loadLocalLiveStatus()
+    }
+
+    private fun localLiveCapable(): Boolean =
+        extras?.available == true && extras?.has("local-live") == true
+
+    private fun loadLocalLiveStatus() {
+        val api = api ?: return
+        _state.update { it.copy(localLiveStatusLoaded = false) }
+        viewModelScope.launch {
+            val st = LocalLiveApi.status(api)
+            _state.update {
+                it.copy(
+                    localLiveStatusLoaded = true,
+                    localLiveAvailable = st?.available == true,
+                    localLiveReason = st?.reason
+                        ?: if (st == null) "Could not read Local Live status from the host." else "",
+                    localLiveServerUrl = st?.speechServerUrl ?: "",
+                    localLiveDriveTurns = st?.driveTurns == true,
+                    localLiveInCall = st?.inCall == true,
+                )
+            }
+        }
+    }
+
+    fun refreshLocalLiveStatus() = loadLocalLiveStatus()
+
+    fun reportLocalLiveError(message: String) {
+        _state.update { it.copy(localLiveError = message) }
+    }
+
+    fun closeLocalLive() {
+        stopLocalLive()
+        _state.update { it.copy(showLocalLive = false) }
+    }
+
+    fun startLocalLive() {
+        val s = _state.value
+        if (s.localLiveConnected || s.localLiveStarting) return
+        val api = api ?: return
+        if (!localLiveCapable()) return
+        if (!s.localLiveAvailable) {
+            loadLocalLiveStatus()
+            return
+        }
+        _state.update {
+            it.copy(
+                localLiveStarting = true,
+                localLiveError = null,
+                localLiveTranscript = emptyList(),
+                localLivePartial = "",
+                localLiveMuted = false,
+                localLiveSpeaking = false,
+            )
+        }
+        val player = LocalLivePlayer()
+        player.onSpeaking = { speaking -> _state.update { it.copy(localLiveSpeaking = speaking) } }
+        localLivePlayer = player
+        localLiveMic = LocalLiveMic { pcm -> localLiveSocket?.sendAudio(pcm) }
+        viewModelScope.launch {
+            try {
+                val sock = LocalLiveSocket(api, localLiveListener)
+                localLiveSocket = sock
+                sock.connect()
+            } catch (e: Exception) {
+                failLocalLive("Could not open the Local Live connection: " + (e.message ?: "failed"))
+            }
+        }
+    }
+
+    fun toggleLocalLiveMute() {
+        val muted = !_state.value.localLiveMuted
+        localLiveMic?.setMuted(muted)
+        _state.update { it.copy(localLiveMuted = muted) }
+    }
+
+    /** Stop the reply playing now and ask the speech server to drop it. */
+    fun interruptLocalLive() {
+        localLiveSocket?.sendResponseCancel()
+        localLivePlayer?.clear()
+        _state.update { it.copy(localLiveSpeaking = false) }
+    }
+
+    fun stopLocalLive() {
+        localLiveReadinessJob?.cancel()
+        localLiveReadinessJob = null
+        localLiveReadinessMarker = null
+        localLivePingJob?.cancel()
+        localLivePingJob = null
+        localLiveTurnId = null
+        localLiveTurnSession = null
+        localLiveSocket?.close()
+        localLiveSocket = null
+        localLiveMic?.setMuted(true)
+        localLiveMic?.stop()
+        localLiveMic = null
+        localLivePlayer?.stop()
+        localLivePlayer = null
+        if (localLiveAnsweredMarkers.size > 32) localLiveAnsweredMarkers.clear()
+        _state.update {
+            it.copy(
+                localLiveStarting = false,
+                localLiveConnected = false,
+                localLiveReady = false,
+                localLiveSpeaking = false,
+                localLiveMuted = false,
+                localLivePartial = "",
+            )
+        }
+    }
+
+    private fun failLocalLive(message: String) {
+        stopLocalLive()
+        _state.update { it.copy(localLiveError = message) }
+    }
+
+    private fun startLocalLivePing() {
+        localLivePingJob?.cancel()
+        localLivePingJob = viewModelScope.launch {
+            while (isActive) {
+                delay(LocalLiveApi.KEEPALIVE_MS)
+                localLiveSocket?.sendPing()
+            }
+        }
+    }
+
+    private fun becomeLocalLiveReady() {
+        if (_state.value.localLiveReady) return
+        localLiveReadinessMarker = null
+        localLiveReadinessJob?.cancel()
+        localLiveReadinessJob = null
+        val playerOk = localLivePlayer?.start() == true
+        val mic = localLiveMic
+        if (mic?.start() != true) {
+            failLocalLive(mic?.error ?: "Could not start the microphone")
+            return
+        }
+        _state.update {
+            it.copy(
+                localLiveReady = true,
+                localLiveError = if (playerOk) null else "Could not start audio playback",
+            )
+        }
+        localLiveSocket?.sendPing()
+    }
+
+    private fun appendLocalLiveLine(role: String, text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        _state.update { st ->
+            val lines = st.localLiveTranscript.toMutableList()
+            val last = lines.lastOrNull()
+            if (role == "user" && last?.role == "user" && last.text.trim() == trimmed) return@update st
+            lines.add(LocalLiveLine(role, trimmed))
+            st.copy(localLiveTranscript = lines.takeLast(200))
+        }
+    }
+
+    private fun streamLocalLiveAssistant(delta: String, final: Boolean) {
+        _state.update { st ->
+            val lines = st.localLiveTranscript.toMutableList()
+            val idx = lines.indexOfLast { it.role == "assistant" && it.streaming }
+            if (!final) {
+                if (delta.isEmpty()) return@update st
+                if (idx >= 0) lines[idx] = lines[idx].copy(text = lines[idx].text + delta)
+                else lines.add(LocalLiveLine("assistant", delta, streaming = true))
+            } else {
+                if (idx >= 0) {
+                    val text = delta.ifBlank { lines[idx].text }
+                    lines[idx] = lines[idx].copy(text = text.trim(), streaming = false)
+                } else if (delta.isNotBlank()) {
+                    lines.add(LocalLiveLine("assistant", delta.trim(), streaming = false))
+                }
+            }
+            st.copy(localLiveTranscript = lines.takeLast(200))
+        }
+    }
+
+    private val localLiveListener = object : LocalLiveSocket.Listener {
+        override fun onOpen() {
+            localLiveSocket?.sendSessionUpdate()
+            startLocalLivePing()
+            _state.update { it.copy(localLiveStarting = false, localLiveConnected = true) }
+        }
+
+        override fun onSessionUpdated() {
+            if (_state.value.localLiveReady || localLiveReadinessMarker != null) return
+            val marker = "conduit-ready-" + UUID.randomUUID().toString().lowercase()
+            localLiveReadinessMarker = marker
+            localLiveAnsweredMarkers.add(marker)
+            localLiveSocket?.sendReadiness(marker)
+            localLiveReadinessJob?.cancel()
+            localLiveReadinessJob = viewModelScope.launch {
+                delay(LocalLiveApi.READINESS_TIMEOUT_MS)
+                if (localLiveReadinessMarker == marker && !_state.value.localLiveReady) {
+                    failLocalLive(
+                        "Your speech server didn't ask Hermes for a reply. Check that it's running " +
+                            "and that its model address and key match Local Live."
+                    )
+                }
+            }
+        }
+
+        override fun onError(message: String) {
+            if (_state.value.localLiveReady) {
+                _state.update { it.copy(localLiveError = message) }
+                return
+            }
+            if (localLiveReadinessMarker != null) {
+                // A server that refused the readiness check can't say it's ready; go ready without it.
+                becomeLocalLiveReady()
+                return
+            }
+            failLocalLive("Your speech server refused the call: $message")
+        }
+
+        override fun onAudioDelta(pcm: ByteArray) {
+            if (!_state.value.localLiveReady) return
+            localLivePlayer?.enqueue(pcm)
+        }
+
+        override fun onSpeechStarted() {
+            localLivePlayer?.clear()
+            _state.update { it.copy(localLiveSpeaking = false, localLivePartial = "") }
+        }
+
+        override fun onSpeechStopped() {}
+
+        override fun onInputTranscript(text: String, final: Boolean) {
+            if (!_state.value.localLiveReady) return
+            if (!final) {
+                if (text.isNotEmpty()) _state.update { it.copy(localLivePartial = it.localLivePartial + text) }
+            } else {
+                _state.update { it.copy(localLivePartial = "") }
+                if (text.isNotBlank()) appendLocalLiveLine("user", text)
+            }
+        }
+
+        override fun onOutputTranscript(text: String, final: Boolean) {
+            if (!_state.value.localLiveReady) return
+            streamLocalLiveAssistant(text, final)
+        }
+
+        override fun onTurn(turnId: String, text: String) {
+            val trimmed = text.trim()
+            if (trimmed.isNotEmpty() && trimmed in localLiveAnsweredMarkers) {
+                localLiveSocket?.sendTurnDone(turnId)
+                if (trimmed == localLiveReadinessMarker) becomeLocalLiveReady()
+                return
+            }
+            if (!_state.value.localLiveReady) {
+                localLiveSocket?.sendTurnDone(turnId)
+                return
+            }
+            _state.update { it.copy(localLivePartial = "") }
+            appendLocalLiveLine("user", trimmed)
+            runLocalLiveTurn(turnId, trimmed)
+        }
+
+        override fun onTurnCancel(turnId: String) {
+            if (localLiveTurnId == turnId) {
+                localLiveTurnId = null
+                localLiveTurnSession = null
+            }
+        }
+
+        override fun onStopPlayback() {
+            localLivePlayer?.clear()
+            _state.update { it.copy(localLiveSpeaking = false) }
+        }
+
+        override fun onClosed(reason: String) {
+            if (localLiveSocket == null) return
+            failLocalLive(reason)
+        }
+    }
+
+    private fun runLocalLiveTurn(turnId: String, text: String) {
+        val client = rpc
+        val sock = localLiveSocket
+        if (client == null || sock == null) {
+            sock?.sendTurnError(turnId, "Not connected to Hermes")
+            return
+        }
+        if (text.isBlank()) {
+            sock.sendTurnDone(turnId)
+            return
+        }
+        localLiveTurnId = turnId
+        localLiveTurnSession = null
+        localLiveTurnText = StringBuilder()
+        viewModelScope.launch {
+            try {
+                var sid = _state.value.current?.id
+                if (sid == null) sid = createLocalLiveChat(client)
+                localLiveTurnSession = sid
+                _state.update { st ->
+                    if (st.current?.id == sid) {
+                        st.copy(messages = st.messages + ChatMessage("u-" + UUID.randomUUID(), "user", text))
+                    } else {
+                        st
+                    }
+                }
+                val authority = client.sessionAuthority.value
+                if (authority && _state.value.busy) {
+                    try {
+                        client.call("session.steer", buildJsonObject {
+                            put("session_id", sid)
+                            put("execution_generation", generation)
+                            put("text", text)
+                        }, timeoutMs = 30_000)
+                        return@launch
+                    } catch (_: Exception) {
+                        // fall through to prompt.submit
+                    }
+                }
+                client.call("prompt.submit", buildJsonObject {
+                    put("session_id", sid)
+                    put("text", text)
+                    if (authority) put("submission_id", UUID.randomUUID().toString())
+                }, timeoutMs = 30_000)
+            } catch (e: Exception) {
+                if (localLiveTurnId == turnId) {
+                    localLiveTurnId = null
+                    localLiveTurnSession = null
+                    sock.sendTurnError(turnId, e.message ?: "Hermes couldn't take that turn")
+                }
+            }
+        }
+    }
+
+    private suspend fun createLocalLiveChat(client: HermesRpc): String {
+        val params = if (client.sessionAuthority.value) buildJsonObject {
+            put("source", "gui")
+            put("request_id", UUID.randomUUID().toString())
+        } else buildJsonObject {
+            put("cols", 96)
+            put("source", "desktop")
+        }
+        val res = client.call("session.create", params, timeoutMs = 30_000).jsonObject
+        val sid = res.str("session_id") ?: throw IllegalStateException("Could not start a chat for the call")
+        _state.update {
+            it.copy(current = SessionRow(id = sid, title = "New chat"), messages = emptyList(), busy = false)
+        }
+        return sid
+    }
+
+    /** Stream the Hermes reply of a Local Live turn back to the plugin as conduit.turn.delta/done. */
+    private fun forwardLocalLiveEvent(e: StreamEvent) {
+        val id = localLiveTurnId ?: return
+        val sid = localLiveTurnSession ?: return
+        if (e.sessionId != sid) return
+        val sock = localLiveSocket ?: return
+        when (e.type) {
+            "message.delta", "thinking.delta" -> {
+                val t = e.text
+                if (t.isNotEmpty()) {
+                    localLiveTurnText.append(t)
+                    sock.sendTurnDelta(id, t)
+                }
+            }
+            "message.complete" -> {
+                val full = e.content ?: e.text
+                if (localLiveTurnText.isEmpty() && !full.isNullOrBlank()) sock.sendTurnDelta(id, full)
+                sock.sendTurnDone(id)
+                localLiveTurnId = null
+                localLiveTurnSession = null
+            }
+            "message.interrupted", "session.interrupted" -> {
+                sock.sendTurnDone(id)
+                localLiveTurnId = null
+                localLiveTurnSession = null
+            }
+            "message.error", "error" -> {
+                sock.sendTurnError(id, e.message ?: "Hermes ran into a problem with that turn")
+                localLiveTurnId = null
+                localLiveTurnSession = null
+            }
+        }
     }
 
     // ----------------------------------------------------------------- files
@@ -2359,6 +2823,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private fun onEvent(e: StreamEvent) {
         val cur = _state.value.current
         val mine = cur != null && e.sessionId == cur.id
+        forwardLocalLiveEvent(e)
         // Every authority event names the running turn's generation: only moves forward.
         e.generation?.let { g ->
             if (cur == null || e.sessionId.isEmpty() || mine) generation = maxOf(generation, g)

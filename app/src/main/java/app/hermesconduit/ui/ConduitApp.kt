@@ -151,6 +151,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showArtifacts -> ArtifactsScreen(state, vm)
                 state.showPages -> PagesScreen(state, vm)
                 state.showWorkspace -> WorkspaceScreen(state, vm)
+                state.showLocalLive -> LocalLiveScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
@@ -321,6 +322,12 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             DropdownMenuItem(
                                 text = { Text("Host terminals") },
                                 onClick = { menu = false; vm.openPluginTerminals() },
+                            )
+                        }
+                        if ("local-live" in state.capabilities) {
+                            DropdownMenuItem(
+                                text = { Text("Local Live call") },
+                                onClick = { menu = false; vm.openLocalLive() },
                             )
                         }
                         DropdownMenuItem(
@@ -1967,6 +1974,25 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
         Column(Modifier.padding(pad).fillMaxSize().padding(16.dp)) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            if ("local-live" in state.capabilities) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("Local Live", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "A live voice call through your own speech server (relayed by Hermes). " +
+                                "The phone captures the mic and plays the replies; turns run in your Hermes chat.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { vm.openLocalLive() }) { Text("Open Local Live") }
+                    }
+                }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {

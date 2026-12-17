@@ -276,6 +276,53 @@ the screen renders an "unavailable" line instead of crashing).
   fallback for gateway-local media; terminal is plain ANSI-stripped text (no VT emulator, no
   viewport resize, no enable/disable settings toggle in UI); `::conduit-board` line placement.
 
+## Local Live voice calls (Android): plugin relay + on-device audio
+
+Contract: `docs/CONTRACT_VOICE.md` §3.5 (Local Live), §6 (relay), §7 (Android notes).
+
+- `net/LocalLiveSocket.kt`: `LocalLiveApi.status(api)` reads `GET /local-live/status`
+  (`available`/`reason`/`speech_server.{url,drive_turns}`/`in_call`; the `api_key` field is never
+  read or logged) and builds the wire frames exactly like iOS `LocalLiveProtocol`: `session.update`
+  (24 kHz PCM both ways, `server_vad` with `create_response`/`interrupt_response`, no tools/
+  instructions), readiness `response.create` (`conversation:"none"`, `input_text: conduit-ready-<uuid>`),
+  `input_audio_buffer.append` (base64 PCM16 24 kHz), `response.cancel`, `conduit.ping`,
+  `conduit.turn.delta` (code-point chunks ≤ 4000) / `conduit.turn.done` / `conduit.turn.error`.
+  `LocalLiveSocket` dials `httpUrl("/api/plugins/conduit_push/local-live/socket")?ticket=…` with
+  OkHttp `newWebSocket` (fresh ws ticket per dial, shared cookie jar + `X-Conduit-Client: android`),
+  decodes plugin turn frames first (`conduit.turn`, `conduit.turn.cancel`) then OpenAI Realtime server
+  events (`session.created/updated`, `error`, `response.output_audio.delta`/`response.audio.delta`,
+  output/input transcript delta/done, `speech_started/stopped`, `output_audio_buffer.clear`,
+  `response.cancel*`, `response.done status=cancelled`), and maps 4xxx close codes to copy
+  (4502 = speech server unreachable, 4400 = reason, 4401 re-login, 4429 back off, 4503 config, 4500 host).
+- `audio/LocalLiveAudio.kt`: `LocalLiveMic` = `AudioRecord` mono PCM16 at 24 kHz (~40 ms chunks;
+  falls back to 16 kHz with linear 3:2 upsample), VOICE_RECOGNITION source, mute flag drops chunks;
+  `LocalLivePlayer` = streaming `AudioTrack` 24 kHz mono with a writer thread + queue cap (~6 s),
+  `clear()` for barge-in (drops queue, pause+flush+play) and an `onSpeaking(bool)` callback.
+- `ConduitViewModel.kt`: Local Live state (`showLocalLive`, `localLiveStatusLoaded/Available/Reason/
+  ServerUrl/DriveTurns/InCall/Starting/Connected/Ready/Muted/Speaking/Error/Partial/Transcript` =
+  `List<LocalLiveLine>`). Flow: open (gated on the `local-live` capability + status) → `startLocalLive`
+  → on open send `session.update`, 20 s `conduit.ping` keepalive → on `session.updated` send readiness
+  check (90 s timeout) → when the plugin hands the marker back as `conduit.turn` reply
+  `conduit.turn.done` (no delta) and start mic + playback → ready. Real `conduit.turn {turn_id,text}`
+  runs a Hermes chat turn (`prompt.submit` on the open chat, or a new `session.create`; `session.steer`
+  on an authority when busy) and `onEvent` forwards that session's `message.delta` → `conduit.turn.delta`,
+  `message.complete` → `conduit.turn.done`, interrupt/error → done/error. `conduit.turn.cancel` drops the
+  turn id (reply still lands in the chat). Server audio deltas → player; `speech_started`/clear events →
+  `player.clear()` (barge-in) + speaking=false. `stopLocalLive` closes socket, mic, player, jobs; called
+  from End call, close, `disconnect()`, `onCleared()`.
+- `ui/LocalLive.kt`: `LocalLiveScreen` — capability gate, host status card (speech server url,
+  drive_turns, in_call warning), Start button (runtime RECORD_AUDIO request via
+  `rememberLauncherForActivityResult`), status line (Connecting…/Setting up…/Speaking/Muted/Listening),
+  Mute / Stop reply / End call, auto-scrolling transcript (You/Hermes lines + partial input), error
+  banner. Reachable from the Voice screen card ("Open Local Live") and the Chats overflow
+  ("Local Live call"), both gated on `local-live`.
+- `AndroidManifest.xml`: added `RECORD_AUDIO`.
+- Not implemented (deferred): agent mode (`conduit.agent` / `conduit.tool.*`, `own_model`),
+  greeting-on-ready, spoken-visual splitter / cards on the call screen, `?mode=speak` Classic speech
+  server path, voice history (`/voice/*`), and the host's `answers_alone` fallback copy. The audio
+  path (mic capture/playback) is untested on-device over adb by design; socket handshake was only
+  exercised through the status screen.
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response
