@@ -32,6 +32,11 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_THEME, "system") ?: "system"
         set(v) = prefs.edit().putString(KEY_THEME, v).apply()
 
+    /** Locally pinned chat ids (session.list doesn't echo the pinned flag back). */
+    var pinnedSessions: Set<String>
+        get() = (prefs.getString(KEY_PINNED, "") ?: "").split(",").filter { it.isNotBlank() }.toSet()
+        set(v) = prefs.edit().putString(KEY_PINNED, v.joinToString(",")).apply()
+
     /** Last chat opened, so the app comes back to it on reconnect. */
     var lastSession: String
         get() = prefs.getString(KEY_LAST_SESSION, "") ?: ""
@@ -49,6 +54,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_TOKEN = "token"
         private const val KEY_THEME = "theme"
         private const val KEY_LAST_SESSION = "last_session"
+        private const val KEY_PINNED = "pinned_sessions"
         private const val KEY_LAST_TITLE = "last_title"
     }
 }

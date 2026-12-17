@@ -71,6 +71,8 @@ data class QueuedPrompt(val admissionId: String, val text: String)
 
 data class PreviewPayload(val title: String, val html: String)
 
+data class ProjectInfo(val id: String, val name: String, val path: String)
+
 data class FsEntry(val name: String, val path: String, val isDir: Boolean)
 
 data class FsFile(val path: String, val text: String, val truncated: Boolean)
@@ -179,6 +181,10 @@ data class ConduitUiState(
     val previewLoading: Boolean = false,
     val showSettings: Boolean = false,
     val imgData: Map<String, String> = emptyMap(),
+    val pinned: Set<String> = emptySet(),
+    val showProjects: Boolean = false,
+    val projects: List<ProjectInfo> = emptyList(),
+    val loadingProjects: Boolean = false,
     val showVoice: Boolean = false,
     val voiceOn: Boolean = false,
     val voiceTts: Boolean = false,
@@ -208,6 +214,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             password = store.password,
             token = store.token,
             theme = store.theme,
+            pinned = store.pinnedSessions,
         )
     )
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
@@ -383,7 +390,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val res = client.call("session.list", buildJsonObject { put("limit", 200) })
                 val arr = (res.jsonObject as? JsonObject)?.get("sessions") as? JsonArray
                 val rows = arr?.mapNotNull { (it as? JsonObject)?.let(::parseSessionRow) } ?: emptyList()
-                _state.update { it.copy(sessions = rows, loadingSessions = false) }
+                val pinned = _state.value.pinned
+                val sorted = rows.sortedBy { if (it.id in pinned) 0 else 1 }
+                _state.update { it.copy(sessions = sorted, loadingSessions = false) }
                 val st = _state.value
                 if (st.current == null) {
                     when {
@@ -724,6 +733,56 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- pin
+
+    fun togglePin(row: SessionRow) {
+        val client = rpc
+        val nowPinned = row.id !in _state.value.pinned
+        val next = if (nowPinned) _state.value.pinned + row.id else _state.value.pinned - row.id
+        store.pinnedSessions = next
+        _state.update { it.copy(pinned = next) }
+        if (client == null) return
+        viewModelScope.launch {
+            try {
+                authorityMutate(client, row.id, "sidebar", buildJsonObject { put("pinned", nowPinned) })
+            } catch (_: Exception) {
+                // The pin is kept locally either way; the gateway flag is best-effort.
+            }
+        }
+    }
+
+    // --------------------------------------------------------------- projects
+
+    fun openProjects() {
+        _state.update { it.copy(showProjects = true) }
+        loadProjects()
+    }
+
+    fun closeProjects() = _state.update { it.copy(showProjects = false) }
+
+    fun loadProjects() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingProjects = true) }
+            try {
+                val res = client.call("projects.list", buildJsonObject { }, timeoutMs = 60_000).jsonObject
+                val arr = res.arr("projects")
+                val list = arr?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val name = o.str("name") ?: o.str("slug") ?: o.str("id") ?: return@mapNotNull null
+                    ProjectInfo(
+                        id = o.str("id") ?: name,
+                        name = name,
+                        path = o.str("path") ?: o.str("root") ?: "",
+                    )
+                } ?: emptyList()
+                _state.update { it.copy(projects = list, loadingProjects = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingProjects = false, error = e.message) }
             }
         }
     }

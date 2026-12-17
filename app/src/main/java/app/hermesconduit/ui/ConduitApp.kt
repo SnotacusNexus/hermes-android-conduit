@@ -98,6 +98,7 @@ import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
 import app.hermesconduit.McpServer
 import app.hermesconduit.ProfileInfo
+import app.hermesconduit.ProjectInfo
 import app.hermesconduit.SkillCategory
 import app.hermesconduit.Toolset
 import app.hermesconduit.ConduitViewModel
@@ -127,6 +128,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showFiles -> FilesScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
+                state.showProjects -> ProjectsScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -267,6 +269,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             onClick = { menu = false; vm.openFiles() },
                         )
                         DropdownMenuItem(
+                            text = { Text("Projects") },
+                            onClick = { menu = false; vm.openProjects() },
+                        )
+                        DropdownMenuItem(
                             text = { Text("Settings") },
                             onClick = { menu = false; vm.openSettings() },
                         )
@@ -306,10 +312,12 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 items(shown, key = { it.id }) { row ->
                     SessionItem(
                         row = row,
+                        pinned = row.id in state.pinned,
                         onOpen = { vm.openSession(row) },
                         onRename = { vm.askRename(row) },
                         onArchive = { vm.archiveSession(row) },
                         onDelete = { vm.confirmDelete(row) },
+                        onPin = { vm.togglePin(row) },
                     )
                     Divider()
                 }
@@ -321,10 +329,12 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
 @Composable
 private fun SessionItem(
     row: SessionRow,
+    pinned: Boolean = false,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onArchive: () -> Unit,
     onDelete: () -> Unit,
+    onPin: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
     Row(
@@ -338,7 +348,8 @@ private fun SessionItem(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
             Text(
-                (if (row.running) "● " else "") + row.title.ifBlank { "(untitled)" },
+                (if (pinned) "📌 " else if (row.running) "● " else "") +
+                    (if (pinned && row.running) "● " else "") + row.title.ifBlank { "(untitled)" },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
                 color = if (row.running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
@@ -358,6 +369,9 @@ private fun SessionItem(
                 Icon(Icons.Filled.MoreVert, contentDescription = "Session menu")
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                if (onPin != null) {
+                    DropdownMenuItem(text = { Text(if (pinned) "Unpin" else "Pin") }, onClick = { menu = false; onPin() })
+                }
                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
                 DropdownMenuItem(text = { Text("Archive") }, onClick = { menu = false; onArchive() })
                 DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; onDelete() })
@@ -1680,6 +1694,56 @@ private fun ImageViewerDialog(dataUrl: String, onClose: () -> Unit) {
         Surface(Modifier.fillMaxSize()) {
             Box(Modifier.fillMaxSize().clickable { onClose() }, contentAlignment = Alignment.Center) {
                 DataUrlImage(dataUrl, Modifier.fillMaxSize())
+            }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProjectsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Projects") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeProjects() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadProjects() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingProjects && state.projects.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            if (!state.loadingProjects && state.projects.isEmpty()) {
+                Text(
+                    "No projects on this gateway yet.",
+                    modifier = Modifier.padding(16.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(state.projects, key = { it.id }) { p ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text(p.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+                        if (p.path.isNotBlank()) {
+                            Text(p.path, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Divider()
+                }
             }
         }
     }
