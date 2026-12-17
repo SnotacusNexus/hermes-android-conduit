@@ -196,6 +196,41 @@ cookie (same `HermesApi` instance that signed in; no `profile` param = default p
   turn-surface, and `known` digests on history-page (older pages are fetched in full and
   deduped by row key). `mute_s` from chat list targets `row.id` only (no lineage root).
 
+## conduit_push rich cards (Android)
+
+Contract: `docs/CONTRACT_CARDS.md` (card schema v7). Cards are the structured result of the
+`conduit_show` tool, not message text.
+
+- `model/Cards.kt`: defensive parser for all 20 card types + composed elements/fields, board answer
+  shape (`cards[]`, `layout`, `next`, `markdown`), and `boardForTool(name, input, output)` — uses the
+  answer's cards, falls back to the call's `cards` arguments when the answer is absent (`ok:true` or
+  no output), and switches to the plugin's `markdown` when any card can't be drawn. Unknown card
+  types drop; duplicate `live` names in one set keep only the first. `latestLiveRows()` + renderer
+  filter implement `live` replacement (a later card with the same `live` hides earlier rows' copies).
+- `model/Models.kt`: `ChatMessage` now carries `toolName/toolId/toolInput/toolOutput/board`;
+  `messagesFromRows()` projects stored `tool_calls` + `role:"tool"` result rows and keeps
+  `conduit_show` args for answerless resume rows.
+- `ConduitViewModel`: handles `tool.start`/`tool_call` and `tool.complete`/`tool_result` (dedupe by
+  tool id), stores the parsed board on the tool row; new state `checklistTicks`, `diffCache`,
+  `reviewRounds`; actions `tapCard` (POST `/boards/taps` then send the tap message; drops the tap
+  via DELETE `/boards/taps` if chat switched / staged attachment / submit failed),
+  `sendReviewMark` (action `"review"`), `toggleChecklist` (optimistic + POST `/boards/checklists`),
+  `loadDiff` (GET `/boards/diffs`), `loadReviewRound` (GET `/boards/reviews`), `loadCardImage`
+  (https via `HermesApi.getBinary` or `MEDIA:` via `/api/fs/read-data-url`).
+- `net/HermesApi.kt`: added `delete(path, timeoutMs)` and `getBinary(urlOrPath, timeoutMs)`.
+  `net/ConduitExtras.kt`: capability-gated `checklistTicks`, `saveChecklist`, `postTap`, `dropTap`,
+  `diff`, `reviewRound` (caps `board-checklists`, `card-taps`, `card-tap-drop`, `diff-cards`,
+  `review-cards`).
+- `ui/Cards.kt`: Compose renderer for boards/cards/elements under the tool row in `ui/ConduitApp.kt`
+  (tabs layout, title/source/actions with confirm dialog, checklist ticks, composed fields with
+  values sent on tap, review decisions + pages via PreviewDialog, diff hunks + Load full diff,
+  follow-up `next` chips). Everything is gated on the card capability strings
+  (`CARD_CAPABILITIES` / `cardTypeAllowed`); absent caps render nothing.
+- Not implemented (out of this slice): `::conduit-board{id=cb-…}` line placement / desktop-board
+  fallback, group-room boards, `::page` directives, the multi-decision review sheet with notes
+  (single-decision quick picks and per-decision approve/skip marks work), local steps ticks are
+  in-memory only.
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response

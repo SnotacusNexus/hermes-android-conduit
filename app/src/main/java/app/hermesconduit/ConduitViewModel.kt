@@ -15,6 +15,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.hermesconduit.data.ConnectionStore
+import app.hermesconduit.model.CardAction
 import app.hermesconduit.model.ChatDoneMark
 import app.hermesconduit.model.ChatLiveWork
 import app.hermesconduit.model.ChatMessage
@@ -24,17 +25,27 @@ import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.MutedChat
 import app.hermesconduit.model.Prediction
 import app.hermesconduit.model.ReplySpeed
+import app.hermesconduit.model.ReviewRound
+import app.hermesconduit.model.RichCard
+import app.hermesconduit.model.RichDiff
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.SessionUsage
 import app.hermesconduit.model.StreamEvent
+import app.hermesconduit.model.boardForTool
 import app.hermesconduit.model.bool
 import app.hermesconduit.model.arr
+import app.hermesconduit.model.checklistKey
+import app.hermesconduit.model.firstNonBlank
 import app.hermesconduit.model.historyMessageFromRow
 import app.hermesconduit.model.int
+import app.hermesconduit.model.isPlainCardMessage
+import app.hermesconduit.model.jsonText
 import app.hermesconduit.model.messageFromRow
+import app.hermesconduit.model.messagesFromRows
 import app.hermesconduit.model.parseSessionRow
 import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
+import app.hermesconduit.model.tapMessage
 import app.hermesconduit.net.ConduitExtras
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
@@ -48,6 +59,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.JsonPrimitive
@@ -236,6 +248,10 @@ data class ConduitUiState(
     val sideQuestionBusy: Boolean = false,
     val sideQuestionAnswer: String? = null,
     val sideQuestionError: String? = null,
+    // ---- rich cards (docs/CONTRACT_CARDS.md) ----
+    val checklistTicks: Map<String, List<String>> = emptyMap(),
+    val diffCache: Map<String, RichDiff> = emptyMap(),
+    val reviewRounds: Map<String, ReviewRound> = emptyMap(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -413,6 +429,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     val caps = extrasClient.loadCapabilities()
                     _state.update { it.copy(capabilities = caps) }
                     if (caps.isNotEmpty()) refreshChatExtras()
+                    if (caps.contains("board-checklists")) _state.value.current?.id?.let { loadChecklistTicks(it) }
                 }
                 loadSessions()
             } catch (e: Exception) {
@@ -436,7 +453,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 capabilities = emptySet(), doneMarks = emptyList(), mutedChats = emptyList(),
                 previews = emptyMap(), chatUsage = null, replySpeeds = emptyList(),
                 contextBaseline = null, predictions = emptyList(), muteTarget = null,
-                showSideQuestion = false,
+                showSideQuestion = false, checklistTicks = emptyMap(),
+                diffCache = emptyMap(), reviewRounds = emptyMap(),
             )
         }
     }
@@ -548,6 +566,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 chatUsage = null, replySpeeds = emptyList(), contextBaseline = null,
                 predictions = emptyList(), liveWork = null, liveStep = null,
                 loadingOlder = false, hasMoreHistory = false,
+                checklistTicks = emptyMap(), diffCache = emptyMap(), reviewRounds = emptyMap(),
             )
         }
         // Opening a chat reads it: clear a Done mark on it and update the read watermark.
@@ -561,7 +580,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     put("source", "desktop")
                 }, timeoutMs = 120_000)
                 val msgs = (res.jsonObject["messages"] as? JsonArray)
-                    ?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) }
+                    ?.mapNotNull { it as? JsonObject }
+                    ?.let { messagesFromRows(it) }
                     ?: emptyList()
                 historyRows = (res.jsonObject["messages"] as? JsonArray)?.size ?: 0
                 val info = res.jsonObject["info"] as? JsonObject
@@ -576,6 +596,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         hasMoreHistory = canHistory && historyRows > 0,
                     )
                 }
+                loadChecklistTicks(row.id)
                 loadCommands()
                 loadStats()
                 res.jsonObject.int("revision")?.let { revision = maxOf(revision, it) }
@@ -609,18 +630,36 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 chatUsage = null, replySpeeds = emptyList(), contextBaseline = null,
                 predictions = emptyList(), liveWork = null, liveStep = null,
                 loadingOlder = false, hasMoreHistory = false,
+                checklistTicks = emptyMap(), diffCache = emptyMap(), reviewRounds = emptyMap(),
             )
         }
         loadSessions()
     }
 
-    fun sendPrompt(text: String) {
-        val client = rpc ?: return
-        val cur = _state.value.current ?: return
-        if (text.isBlank()) return
+    fun sendPrompt(text: String) = sendPromptInternal(text, null, null)
+
+    /**
+     * Send a chat message. When [tapId] is given (a card tap already POSTed to /boards/taps), the
+     * tap is dropped (DELETE /boards/taps) if the message never goes out — chat switched, staged
+     * attachment, not connected or submit failed — so a later message can't consume it.
+     */
+    private fun sendPromptInternal(text: String, tapId: String?, tapSessionId: String?) {
+        val ex = extras
+        fun dropTapNow() {
+            if (tapId == null) return
+            viewModelScope.launch { ex?.dropTap(tapId) }
+        }
+        val client = rpc
+        if (client == null) { dropTapNow(); return }
+        val cur = _state.value.current
+        if (cur == null) { dropTapNow(); return }
+        if (text.isBlank()) { dropTapNow(); return }
+        if (tapSessionId != null && cur.id != tapSessionId) { dropTapNow(); return }
+        if (tapId != null && _state.value.attachments.isNotEmpty()) { dropTapNow(); return }
         val userMsg = ChatMessage(key = "u-" + UUID.randomUUID(), role = "user", text = text)
         _state.update { it.copy(messages = it.messages + userMsg, error = null, predictions = emptyList()) }
         viewModelScope.launch {
+            var delivered = false
             try {
                 if (text.startsWith("/")) {
                     val res = client.call("slash.exec", buildJsonObject {
@@ -633,6 +672,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update {
                         it.copy(messages = it.messages + ChatMessage(key = "cmd-" + UUID.randomUUID(), role = "system", text = out))
                     }
+                    delivered = true
                     return@launch
                 }
                 val authority = client.sessionAuthority.value
@@ -662,7 +702,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                             client.call("session.steer", steerParams()).jsonObject.str("status")
                         } else throw e
                     }
-                    if (status != "rejected") return@launch
+                    if (status != "rejected") {
+                        delivered = true
+                        return@launch
+                    }
                 }
                 // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
                 val receipt = client.call("prompt.submit", buildJsonObject {
@@ -691,8 +734,195 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                             it.queued + QueuedPrompt(admissionId, text) else it.queued,
                     )
                 }
+                delivered = true
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            } finally {
+                if (tapId != null && !delivered) {
+                    try {
+                        ex?.dropTap(tapId)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ rich cards
+    // conduit_show boards + /boards/* actions (docs/CONTRACT_CARDS.md). Capability-gated inside
+    // ConduitExtras; every failure is swallowed so cards just keep their layout.
+
+    private fun loadChecklistTicks(sessionId: String) {
+        val ex = extras ?: return
+        if (!ex.has("board-checklists")) return
+        viewModelScope.launch {
+            val ticks = ex.checklistTicks(listOf(sessionId)) ?: return@launch
+            if (_state.value.current?.id == sessionId) {
+                _state.update { it.copy(checklistTicks = ticks) }
+            }
+        }
+    }
+
+    private fun fieldValuesJson(card: RichCard, values: Map<String, String>): JsonObject? {
+        if (values.isEmpty()) return null
+        val fields = card.sections.flatMap { it.items }.filter { it.kind == "field" && !it.id.isNullOrBlank() }
+        if (fields.isEmpty()) return null
+        return buildJsonObject {
+            for (f in fields) {
+                val id = f.id ?: continue
+                val raw = values[id] ?: continue
+                when (f.input) {
+                    "toggle" -> put(id, raw.equals("true", ignoreCase = true))
+                    "number" -> {
+                        val n = raw.trim().toDoubleOrNull()
+                        if (n != null) put(id, n) else put(id, raw)
+                    }
+                    else -> put(id, raw.take(2000))
+                }
+            }
+        }
+    }
+
+    /** Tap a card button: POST /boards/taps, then send its message (drop the tap if sending fails). */
+    fun tapCard(card: RichCard, action: CardAction, values: Map<String, String> = emptyMap()) {
+        val ex = extras ?: return
+        val cur = _state.value.current ?: return
+        if (!ex.has("card-taps")) return
+        val actionId = action.id?.takeIf { it.isNotBlank() } ?: return
+        val message = tapMessage(action.label, card.title)
+        viewModelScope.launch {
+            val res = ex.postTap(
+                sessions = listOf(cur.id),
+                card = card.raw,
+                action = actionId,
+                values = fieldValuesJson(card, values),
+            )
+            val tapId = res.id ?: return@launch
+            sendPromptInternal(message, tapId, cur.id)
+        }
+    }
+
+    /**
+     * Send review marks through POST /boards/taps with action "review" (§2.2/§2.4). A quick pick
+     * (one decision, approve) sends "<label> <option_id> · <option_label>" per the contract.
+     */
+    fun sendReviewMark(
+        card: RichCard,
+        decisionId: String,
+        mark: String,
+        optionId: String? = null,
+        note: String? = null,
+    ) {
+        val ex = extras ?: return
+        val cur = _state.value.current ?: return
+        val review = card.review ?: return
+        if (!ex.has("card-taps")) return
+        val label = if (review.decisions.size == 1) "Picked" else "Sent review"
+        val markObj = buildJsonObject {
+            put("decision", decisionId)
+            put("mark", mark)
+            if (!optionId.isNullOrBlank()) put("option", optionId)
+        }
+        val reviewBody = buildJsonObject {
+            put("round", review.round)
+            put("label", label)
+            put("marks", buildJsonArray { add(markObj) })
+            if (!note.isNullOrBlank()) put("note", note.trim().take(2000))
+        }
+        val message = if (mark == "approve" && !optionId.isNullOrBlank() && review.decisions.size == 1) {
+            val decision = review.decisions.first()
+            val option = decision.options.firstOrNull { it.id == optionId }
+            val optLabel = option?.label ?: optionId
+            val text = "$label $optionId · $optLabel"
+            if (isPlainCardMessage(text)) text else label
+        } else {
+            tapMessage(label, card.title)
+        }
+        viewModelScope.launch {
+            val res = ex.postTap(
+                sessions = listOf(cur.id),
+                card = card.raw,
+                action = "review",
+                review = reviewBody,
+            )
+            val tapId = res.id ?: return@launch
+            sendPromptInternal(message, tapId, cur.id)
+        }
+    }
+
+    /** Optimistic checklist tick, then POST /boards/checklists with a single `change`. */
+    fun toggleChecklist(card: RichCard, key: String, item: String, ticked: Boolean) {
+        val k = key.lowercase()
+        _state.update { st ->
+            val curTicks = st.checklistTicks[k] ?: emptyList()
+            val next = if (ticked) {
+                curTicks.filterNot { it.equals(item, ignoreCase = true) } + item
+            } else {
+                curTicks.filterNot { it.equals(item, ignoreCase = true) }
+            }
+            st.copy(checklistTicks = st.checklistTicks + (k to next))
+        }
+        val ex = extras ?: return
+        val cur = _state.value.current ?: return
+        if (!ex.has("board-checklists")) return
+        viewModelScope.launch {
+            val res = ex.saveChecklist(
+                sessions = listOf(cur.id),
+                key = key,
+                title = card.title ?: "",
+                items = card.checklist.map { it.text },
+                changeItem = item,
+                ticked = ticked,
+            )
+            if (res != null && _state.value.current?.id == cur.id) {
+                _state.update { it.copy(checklistTicks = it.checklistTicks + res) }
+            }
+        }
+    }
+
+    /** GET /boards/diffs for a long diff card (capability diff-cards). */
+    fun loadDiff(id: String) {
+        val ex = extras ?: return
+        if (!ex.has("diff-cards") || id.isBlank() || _state.value.diffCache.containsKey(id)) return
+        viewModelScope.launch {
+            val diff = ex.diff(id) ?: return@launch
+            _state.update { it.copy(diffCache = it.diffCache + (id to diff)) }
+        }
+    }
+
+    /** GET /boards/reviews for a review round's pages (capability review-cards). */
+    fun loadReviewRound(id: String, round: Int? = null) {
+        val ex = extras ?: return
+        if (!ex.has("review-cards") || id.isBlank()) return
+        val key = "$id:${round ?: 0}"
+        if (_state.value.reviewRounds.containsKey(key)) return
+        viewModelScope.launch {
+            val r = ex.reviewRound(id, round) ?: return@launch
+            _state.update { it.copy(reviewRounds = it.reviewRounds + (key to r)) }
+        }
+    }
+
+    /** Fetch card media (https image or MEDIA:<path>) into imgData as a data URL. */
+    fun loadCardImage(url: String) {
+        if (url.isBlank() || _state.value.imgData.containsKey(url)) return
+        val api = api ?: return
+        viewModelScope.launch {
+            try {
+                if (url.startsWith("MEDIA:")) {
+                    val path = url.removePrefix("MEDIA:").trim()
+                    if (path.isEmpty()) return@launch
+                    val res = api.get("/api/fs/read-data-url?path=" + android.net.Uri.encode(path))
+                    val dataUrl = res?.str("dataUrl") ?: return@launch
+                    _state.update { it.copy(imgData = it.imgData + (url to dataUrl)) }
+                } else if (url.startsWith("https://") || url.startsWith("http://")) {
+                    val bin = api.getBinary(url, timeoutMs = 20_000) ?: return@launch
+                    if (bin.bytes.isEmpty() || bin.bytes.size > 6 * 1024 * 1024) return@launch
+                    val mime = bin.contentType?.substringBefore(';')?.takeIf { it.startsWith("image/") } ?: "image/jpeg"
+                    val b64 = android.util.Base64.encodeToString(bin.bytes, android.util.Base64.NO_WRAP)
+                    val dataUrl = "data:$mime;base64,$b64"
+                    _state.update { it.copy(imgData = it.imgData + (url to dataUrl)) }
+                }
+            } catch (_: Exception) {
             }
         }
     }
@@ -1390,7 +1620,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             put("cols", 96)
             put("source", "desktop")
         }, timeoutMs = 120_000).jsonObject
-        val msgs = (res["messages"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) } ?: emptyList()
+        val msgs = (res["messages"] as? JsonArray)?.mapNotNull { it as? JsonObject }?.let { messagesFromRows(it) } ?: emptyList()
         revision = res.int("revision") ?: revision
         generation = res.int("execution_generation") ?: generation
         _state.update { it.copy(messages = msgs) }
@@ -1964,7 +2194,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update { it.copy(loadingOlder = false, hasMoreHistory = false) }
                     return@launch
                 }
-                val rows = page.rows.mapNotNull(::historyMessageFromRow)
+                val rows = messagesFromRows(page.rows, history = true)
                 val more = page.limit > 0 && page.returned >= page.limit
                 val existing = _state.value.messages.map { it.key }.toSet()
                 val older = rows.filter { it.key !in existing }.distinctBy { it.key }
@@ -2057,6 +2287,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 ensureLivePolling()
                 appendStreaming()
             }
+            "tool.start", "tool_call" -> if (mine) onToolStart(e.payload)
+            "tool.complete", "tool_result" -> if (mine) onToolComplete(e.payload)
             "message.delta", "thinking.delta" -> if (mine) appendText(e.text)
             "reasoning.delta", "message.reasoning", "message.reasoning.delta" ->
                 if (mine) appendReasoning(e.reasoning ?: e.text)
@@ -2113,6 +2345,109 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             "sessions.changed" -> loadSessions()
+        }
+    }
+
+    private fun toolEventId(p: JsonObject?): String? =
+        firstNonBlank(p?.str("tool_id"), p?.str("tool_call_id"), p?.str("call_id"))
+
+    private fun toolEventName(p: JsonObject?): String? = firstNonBlank(
+        p?.str("name"),
+        p?.str("tool_name"),
+        p?.obj("function")?.str("name"),
+        p?.obj("tool")?.str("name"),
+        p?.obj("input")?.str("name"),
+    )
+
+    private fun toolEventInput(p: JsonObject?): String? {
+        if (p == null) return null
+        val argsText = p.str("args_text")
+        if (!argsText.isNullOrBlank()) return argsText
+        val direct = p["input"] ?: p["arguments"] ?: p["args"]
+        if (direct != null && direct !is JsonNull) return jsonText(direct)
+        return p.str("context")
+    }
+
+    private fun toolEventOutput(p: JsonObject?): String? {
+        if (p == null) return null
+        val direct = p.str("output") ?: p.str("result")
+        if (!direct.isNullOrBlank()) return direct
+        val raw = p["output"] ?: p["result"]
+        if (raw != null && raw !is JsonNull) return jsonText(raw)?.takeIf { it.isNotBlank() }
+        return p.str("content")
+    }
+
+    private fun onToolStart(p: JsonObject?) {
+        val name = toolEventName(p) ?: return
+        val id = toolEventId(p)
+        val input = toolEventInput(p)
+        _state.update { st ->
+            val msgs = st.messages.toMutableList()
+            val idx = if (!id.isNullOrBlank()) msgs.indexOfFirst { it.role == "tool" && it.toolId == id } else -1
+            if (idx >= 0) {
+                // Replays after resume can resend tool.start: dedupe by stable tool id.
+                val m = msgs[idx]
+                val effName = m.toolName ?: name
+                val effInput = m.toolInput ?: input
+                msgs[idx] = m.copy(
+                    toolName = effName,
+                    toolInput = effInput,
+                    board = m.board ?: boardForTool(effName, effInput, m.toolOutput),
+                )
+            } else {
+                msgs.add(
+                    ChatMessage(
+                        key = if (!id.isNullOrBlank()) "tool-$id" else "tool-" + UUID.randomUUID(),
+                        role = "tool",
+                        text = "",
+                        toolName = name,
+                        toolId = id,
+                        toolInput = input,
+                        board = boardForTool(name, input, null),
+                    )
+                )
+            }
+            st.copy(messages = msgs)
+        }
+    }
+
+    private fun onToolComplete(p: JsonObject?) {
+        val id = toolEventId(p)
+        val name = toolEventName(p)
+        val output = toolEventOutput(p)
+        val input = toolEventInput(p)
+        if (id.isNullOrBlank() && name.isNullOrBlank()) return
+        _state.update { st ->
+            val msgs = st.messages.toMutableList()
+            var idx = if (!id.isNullOrBlank()) msgs.indexOfFirst { it.role == "tool" && it.toolId == id } else -1
+            if (idx < 0 && !name.isNullOrBlank()) {
+                idx = msgs.indexOfLast { it.role == "tool" && it.toolName == name && it.toolOutput.isNullOrBlank() }
+            }
+            if (idx >= 0) {
+                val m = msgs[idx]
+                val effName = m.toolName ?: name
+                val effOutput = output ?: m.toolOutput
+                msgs[idx] = m.copy(
+                    toolName = effName,
+                    toolId = m.toolId ?: id,
+                    toolOutput = effOutput,
+                    board = boardForTool(effName, m.toolInput, effOutput) ?: m.board,
+                )
+            } else if (!name.isNullOrBlank()) {
+                msgs.add(
+                    ChatMessage(
+                        key = if (!id.isNullOrBlank()) "tool-$id" else "tool-" + UUID.randomUUID(),
+                        role = "tool",
+                        text = "",
+                        toolName = name,
+                        toolId = id,
+                        toolInput = input,
+                        toolOutput = output,
+                        board = boardForTool(name, input, output),
+                    )
+                )
+            }
+            st.copy(messages = msgs)
         }
     }
 

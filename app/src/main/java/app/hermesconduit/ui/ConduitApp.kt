@@ -106,6 +106,12 @@ import app.hermesconduit.SkillCategory
 import app.hermesconduit.Toolset
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.model.ChatMessage
+import app.hermesconduit.model.CardAction
+import app.hermesconduit.model.RichCard
+import app.hermesconduit.model.RichDiff
+import app.hermesconduit.model.ReviewRound
+import app.hermesconduit.model.cardsAvailable
+import app.hermesconduit.model.latestLiveRows
 import app.hermesconduit.model.LatestPreview
 import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.SessionRow
@@ -531,6 +537,8 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     }
     val listState = rememberLazyListState()
     val latestState by rememberUpdatedState(state)
+    var htmlPreview by remember { mutableStateOf<PreviewPayload?>(null) }
+    val latestLive = remember(state.messages) { latestLiveRows(state.messages) }
     var lastHistoryEpoch by remember(state.current?.id) { mutableStateOf(state.historyEpoch) }
     val shownMessages = if (chatQuery.isBlank()) state.messages else {
         val q = chatQuery.trim()
@@ -558,6 +566,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     if (state.showModelPicker) ModelPickerDialog(state, vm)
     state.preview?.let { p ->
         PreviewDialog(p, state.previewLoading) { vm.closePreview() }
+    }
+    htmlPreview?.let { p ->
+        PreviewDialog(p, false) { htmlPreview = null }
     }
     viewerUrl?.let { url ->
         ImageViewerDialog(url) { viewerUrl = null }
@@ -804,6 +815,20 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         imgData = state.imgData,
                         onLoadImage = { vm.loadImage(it) },
                         onViewImage = { viewerUrl = it },
+                        showCards = cardsAvailable(state.capabilities),
+                        latestLiveRows = latestLive,
+                        capabilities = state.capabilities,
+                        checklistTicks = state.checklistTicks,
+                        diffCache = state.diffCache,
+                        reviewRounds = state.reviewRounds,
+                        onLoadCardImage = { vm.loadCardImage(it) },
+                        onCardTap = { card, action, values -> vm.tapCard(card, action, values) },
+                        onCardSend = { vm.sendPrompt(it) },
+                        onChecklistToggle = { card, key, item, ticked -> vm.toggleChecklist(card, key, item, ticked) },
+                        onReviewMark = { card, decision, mark, option, note -> vm.sendReviewMark(card, decision, mark, option, note) },
+                        onLoadDiff = { vm.loadDiff(it) },
+                        onLoadReview = { id, round -> vm.loadReviewRound(id, round) },
+                        onOpenHtml = { title, html -> htmlPreview = PreviewPayload(title, html) },
                     )
                 }
             }
@@ -893,6 +918,20 @@ private fun MessageBubble(
     imgData: Map<String, String> = emptyMap(),
     onLoadImage: ((String) -> Unit)? = null,
     onViewImage: ((String) -> Unit)? = null,
+    showCards: Boolean = false,
+    latestLiveRows: Map<String, String> = emptyMap(),
+    capabilities: Set<String> = emptySet(),
+    checklistTicks: Map<String, List<String>> = emptyMap(),
+    diffCache: Map<String, RichDiff> = emptyMap(),
+    reviewRounds: Map<String, ReviewRound> = emptyMap(),
+    onLoadCardImage: ((String) -> Unit)? = null,
+    onCardTap: ((RichCard, CardAction, Map<String, String>) -> Unit)? = null,
+    onCardSend: ((String) -> Unit)? = null,
+    onChecklistToggle: ((RichCard, String, String, Boolean) -> Unit)? = null,
+    onReviewMark: ((RichCard, String, String, String?, String?) -> Unit)? = null,
+    onLoadDiff: ((String) -> Unit)? = null,
+    onLoadReview: ((String, Int?) -> Unit)? = null,
+    onOpenHtml: ((String, String) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
@@ -964,10 +1003,13 @@ private fun MessageBubble(
                 ),
             ) {
                 val displayText = if (previewPath != null)
-                    m.text.replace(Regex("::preview\\{file=\"[^\"]+\"\\}"), "").trim()
+                    m.text.replace(Regex("::preview\\{file=\"([^\"]+)\"\\}"), "").trim()
                 else m.text
+                val cleanedText = displayText
+                    .replace(Regex("(?m)^\\s*::conduit-board\\{[^}]*\\}\\s*$"), "")
+                    .trim()
                 val shown = renderMarkdown(
-                    displayText.ifBlank { if (m.streaming) "…" else "" },
+                    cleanedText.ifBlank { if (m.streaming) "…" else "" },
                     codeBg = MaterialTheme.colorScheme.surface,
                     linkColor = MaterialTheme.colorScheme.primary,
                 )
@@ -981,6 +1023,27 @@ private fun MessageBubble(
                 TextButton(onClick = { onPreview(previewPath) }) {
                     Text("▶ Preview " + previewPath.substringAfterLast('/'))
                 }
+            }
+            val board = m.board
+            if (showCards && board != null) {
+                RichBoardView(
+                    board = board,
+                    messageKey = m.key,
+                    latestLiveRows = latestLiveRows,
+                    capabilities = capabilities,
+                    checklistTicks = checklistTicks,
+                    diffCache = diffCache,
+                    reviewRounds = reviewRounds,
+                    imgData = imgData,
+                    onLoadImage = { url -> onLoadCardImage?.invoke(url) },
+                    onOpenHtml = { title, html -> onOpenHtml?.invoke(title, html) },
+                    onTap = { card, action, values -> onCardTap?.invoke(card, action, values) },
+                    onSend = { text -> onCardSend?.invoke(text) },
+                    onChecklist = { card, key, item, ticked -> onChecklistToggle?.invoke(card, key, item, ticked) },
+                    onReviewMark = { card, decision, mark, option, note -> onReviewMark?.invoke(card, decision, mark, option, note) },
+                    onLoadDiff = { id -> onLoadDiff?.invoke(id) },
+                    onLoadReview = { id, round -> onLoadReview?.invoke(id, round) },
+                )
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
@@ -1675,7 +1738,7 @@ private fun TerminalScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 
 @Composable
-private fun PreviewDialog(p: PreviewPayload, loading: Boolean, onClose: () -> Unit) {
+internal fun PreviewDialog(p: PreviewPayload, loading: Boolean, onClose: () -> Unit) {
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -2007,7 +2070,7 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 
 @Composable
-private fun DataUrlImage(dataUrl: String, modifier: Modifier = Modifier) {
+internal fun DataUrlImage(dataUrl: String, modifier: Modifier = Modifier) {
     val bmp = remember(dataUrl) {
         runCatching {
             val b64 = dataUrl.substringAfter(",", "")

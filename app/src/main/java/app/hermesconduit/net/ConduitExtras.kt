@@ -10,8 +10,12 @@ import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.MutedChat
 import app.hermesconduit.model.Prediction
 import app.hermesconduit.model.ReplySpeed
+import app.hermesconduit.model.ReviewRound
+import app.hermesconduit.model.RichDiff
 import app.hermesconduit.model.SessionUsage
+import app.hermesconduit.model.bool
 import app.hermesconduit.model.parseContextBaseline
+import app.hermesconduit.model.parseDiffResponse
 import app.hermesconduit.model.parseDoneMark
 import app.hermesconduit.model.parseDoneMarks
 import app.hermesconduit.model.parseHistoryPage
@@ -21,7 +25,9 @@ import app.hermesconduit.model.parseLiveWork
 import app.hermesconduit.model.parseMutedChats
 import app.hermesconduit.model.parsePredictions
 import app.hermesconduit.model.parseReplySpeeds
+import app.hermesconduit.model.parseReviewRound
 import app.hermesconduit.model.parseSessionUsage
+import app.hermesconduit.model.parseTicks
 import app.hermesconduit.model.arr
 import app.hermesconduit.model.str
 import kotlinx.serialization.json.JsonNull
@@ -30,9 +36,13 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonObject
 
 /** Result of POST /chats/done: ok=false on failure; mark=null when the chat is open/unmarked. */
 data class DoneUpdate(val ok: Boolean, val mark: ChatDoneMark?)
+
+/** Result of POST /boards/taps: ok=false on failure; id is the tap id to drop if the chat message fails. */
+data class TapResult(val ok: Boolean, val id: String?)
 
 /**
  * REST client for the conduit_push dashboard plugin's chat-extras routes
@@ -229,6 +239,93 @@ class ConduitExtras(private val api: HermesApi) {
             put("wait_s", waitS)
         }
         api.post(path("side-question"), body, timeoutMs = (waitS * 1000).toLong() + 8_000)?.str("text")
+    }
+
+    // ------------------------------------------------- rich cards: boards routes
+
+    /** GET /boards/checklists?session=… — ticked item texts per checklist key for a chat. */
+    suspend fun checklistTicks(sessions: List<String>): Map<String, List<String>>? = call {
+        if (!has("board-checklists")) return@call null
+        val ids = sessions.filter { it.isNotBlank() }.take(4)
+        if (ids.isEmpty()) return@call null
+        val q = ids.joinToString("&") { "session=" + Uri.encode(it) }
+        parseTicks(api.get(path("boards/checklists") + "?" + q, timeoutMs = 15_000))
+    }
+
+    /** POST /boards/checklists with one `change` {item, ticked}; returns the chat's ticks after it. */
+    suspend fun saveChecklist(
+        sessions: List<String>,
+        key: String,
+        title: String,
+        items: List<String>,
+        changeItem: String,
+        ticked: Boolean,
+    ): Map<String, List<String>>? = call {
+        if (!has("board-checklists")) return@call null
+        val ids = sessions.filter { it.isNotBlank() }.distinct().take(4)
+        if (ids.isEmpty()) return@call null
+        val body = buildJsonObject {
+            put("sessions", buildJsonArray { for (id in ids) add(JsonPrimitive(id)) })
+            put("key", key.lowercase().take(80))
+            if (title.isNotBlank()) put("title", title.take(80))
+            put("items", buildJsonArray {
+                for (item in items.distinctBy { it.lowercase() }.take(40)) add(JsonPrimitive(item.take(120)))
+            })
+            putJsonObject("change") {
+                put("item", changeItem.take(120))
+                put("ticked", ticked)
+            }
+        }
+        parseTicks(api.post(path("boards/checklists"), body, timeoutMs = 15_000))
+    }
+
+    /** POST /boards/taps — a card button tap, or a review mark when [review] is given (action="review"). */
+    suspend fun postTap(
+        sessions: List<String>,
+        card: JsonObject,
+        action: String,
+        values: JsonObject? = null,
+        review: JsonObject? = null,
+    ): TapResult {
+        if (!has("card-taps") || action.isBlank()) return TapResult(false, null)
+        val ids = sessions.filter { it.isNotBlank() }.distinct().take(4)
+        if (ids.isEmpty()) return TapResult(false, null)
+        return try {
+            val body = buildJsonObject {
+                put("sessions", buildJsonArray { for (id in ids) add(JsonPrimitive(id)) })
+                put("card", card)
+                put("action", action)
+                if (values != null && values.isNotEmpty()) put("values", values)
+                if (review != null) put("review", review)
+            }
+            val res = api.post(path("boards/taps"), body, timeoutMs = 20_000)
+            TapResult(res?.bool("ok") == true, res?.str("id"))
+        } catch (e: ApiException) {
+            if (e.status == 404 && (e.message ?: "").contains("Plugin not found")) available = false
+            TapResult(false, null)
+        } catch (_: Exception) {
+            TapResult(false, null)
+        }
+    }
+
+    /** DELETE /boards/taps?id=… — forget a tap whose chat message could not be sent. */
+    suspend fun dropTap(id: String): Boolean = call {
+        if (!has("card-tap-drop") || id.isBlank()) return@call false
+        val res = api.delete(path("boards/taps") + "?id=" + Uri.encode(id), timeoutMs = 15_000)
+        res?.bool("ok") == true
+    } ?: false
+
+    /** GET /boards/diffs?id=cd-… — whole diff kept for a long diff card. */
+    suspend fun diff(id: String): RichDiff? = call {
+        if (!has("diff-cards") || id.isBlank()) return@call null
+        parseDiffResponse(api.get(path("boards/diffs") + "?id=" + Uri.encode(id), timeoutMs = 20_000))
+    }
+
+    /** GET /boards/reviews?id=rv-…[&round=N] — one round of a review card (decisions + HTML pages). */
+    suspend fun reviewRound(id: String, round: Int? = null): ReviewRound? = call {
+        if (!has("review-cards") || id.isBlank()) return@call null
+        val q = "id=" + Uri.encode(id) + (round?.let { "&round=$it" } ?: "")
+        parseReviewRound(api.get(path("boards/reviews") + "?" + q, timeoutMs = 25_000))
     }
 
     private companion object {

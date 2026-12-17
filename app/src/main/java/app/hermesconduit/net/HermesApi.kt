@@ -22,6 +22,8 @@ class ApiException(val status: Int, message: String) : Exception("HTTP $status: 
 
 class RpcException(message: String) : Exception(message)
 
+class BinaryResponse(val bytes: ByteArray, val contentType: String?)
+
 /**
  * REST + WebSocket transport for a Hermes dashboard/gateway.
  *
@@ -132,6 +134,30 @@ class HermesApi(baseUrl: String, private val token: String) {
     suspend fun put(path: String, body: JsonObject, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(httpUrl(path)).put(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
         executeJson(req, timeoutMs)
+    }
+
+    suspend fun delete(path: String, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(httpUrl(path)).delete().auth().build()
+        executeJson(req, timeoutMs)
+    }
+
+    /** Fetch raw bytes for card media/images (same dashboard gets auth; external hosts do not). */
+    suspend fun getBinary(urlOrPath: String, timeoutMs: Long = 20_000): BinaryResponse? = withContext(Dispatchers.IO) {
+        val url = if (urlOrPath.startsWith("http://") || urlOrPath.startsWith("https://")) {
+            urlOrPath.toHttpUrlOrNull()
+        } else {
+            httpUrl(urlOrPath)
+        } ?: return@withContext null
+        val baseHost = httpUrl("/").host
+        val builder = Request.Builder().url(url).get()
+        if (url.host == baseHost) builder.auth() else builder.header("X-Conduit-Client", "android")
+        val call = client.newCall(builder.build())
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext null
+            val bytes = resp.body?.bytes() ?: return@withContext null
+            BinaryResponse(bytes, resp.header("Content-Type"))
+        }
     }
 
     companion object {
