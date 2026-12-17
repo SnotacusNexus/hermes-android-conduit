@@ -132,6 +132,7 @@ data class ConduitUiState(
     val loadingModels: Boolean = false,
     val showModelPicker: Boolean = false,
     val renameTarget: SessionRow? = null,
+    val deleteTarget: SessionRow? = null,
     val attachments: List<StagedAttachment> = emptyList(),
     val commands: List<CommandEntry> = emptyList(),
     val stats: SessionStats? = null,
@@ -331,6 +332,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val sid = res.jsonObject.str("session_id") ?: return@launch
                 val row = SessionRow(id = sid, title = "New chat")
                 _state.update { it.copy(current = row, messages = emptyList(), busy = false) }
+                // Resume it too: that loads the model, slash commands, stats and the turn fences.
+                openSession(row)
                 loadSessions()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
@@ -1022,6 +1025,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** Second step of Delete: ask first (a session can't be undeleted by the client). */
+    fun confirmDelete(row: SessionRow) {
+        _state.update { it.copy(deleteTarget = row) }
+    }
+
+    fun cancelDelete() = _state.update { it.copy(deleteTarget = null) }
 
     fun deleteSession(row: SessionRow) {
         val client = rpc ?: return

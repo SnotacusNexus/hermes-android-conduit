@@ -32,6 +32,7 @@ data class SessionRow(
     val startedAt: Double = 0.0,
     val messageCount: Int = 0,
     val source: String = "",
+    val running: Boolean = false,
 )
 
 fun parseSessionRow(o: JsonObject): SessionRow? {
@@ -43,6 +44,7 @@ fun parseSessionRow(o: JsonObject): SessionRow? {
         startedAt = o.num("started_at") ?: 0.0,
         messageCount = o.int("message_count") ?: 0,
         source = o.str("source") ?: "",
+        running = o.bool("running") ?: false,
     )
 }
 

@@ -188,6 +188,17 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
     state.renameTarget?.let { target ->
         RenameDialog(target, onCancel = { vm.cancelRename() }) { title -> vm.renameSession(target, title) }
     }
+    state.deleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { vm.cancelDelete() },
+            title = { Text("Delete chat?") },
+            text = { Text("“" + target.title.ifBlank { "(untitled)" } + "” and its messages will be deleted for good.") },
+            confirmButton = {
+                TextButton(onClick = { vm.cancelDelete(); vm.deleteSession(target) }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { vm.cancelDelete() }) { Text("Cancel") } },
+        )
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -266,7 +277,7 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         onOpen = { vm.openSession(row) },
                         onRename = { vm.askRename(row) },
                         onArchive = { vm.archiveSession(row) },
-                        onDelete = { vm.deleteSession(row) },
+                        onDelete = { vm.confirmDelete(row) },
                     )
                     Divider()
                 }
@@ -295,9 +306,10 @@ private fun SessionItem(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
             Text(
-                row.title.ifBlank { "(untitled)" },
+                (if (row.running) "● " else "") + row.title.ifBlank { "(untitled)" },
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Medium,
+                color = if (row.running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
             )
             if (row.preview.isNotBlank()) {
                 Spacer(Modifier.height(2.dp))
@@ -402,7 +414,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
-                    state.stats?.let { st ->
+                    state.stats?.takeIf { it.contextTokens > 0 }?.let { st ->
                         val label = if (st.contextLength != null && st.contextLength > 0)
                             "${fmtTokens(st.contextTokens)}/${fmtTokens(st.contextLength)}"
                         else fmtTokens(st.contextTokens)
