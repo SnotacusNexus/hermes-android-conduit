@@ -128,6 +128,16 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   `if operation in {'delete', ...} and expected_generation is None: raise invalid_params`).
   `authorityMutate` retries on revision_conflict/stale_generation by reading the fresh
   revision/generation numbers out of the error JSON and resending once.
+- `shell.exec {session_id, command}` (canonical shape) runs a host command (30 s, dangerous ones blocked);
+  the legacy `{command}` shape is `invalid_params` on the authority.
+- `session.mutate operation=branch payload={through_message_id: <row_id>}` cuts a new session at a
+  transcript row; refused with `session_busy` while a turn runs on that session. Rows in
+  `session.resume.messages` carry `row_id`, which is our `ChatMessage.key` for loaded messages.
+- Session metadata ops go through `operation: "sidebar"` with any of `title/archived/hidden/pinned/unread`
+  (title/archived have their own ops); `session.list` rows only report `running` (for the list dot),
+  not pin flags.
+- App shortcuts + the home-screen widget fire `app.hermesconduit.NEW_CHAT` / `.ASK` intent actions into
+  MainActivity (singleTop); share-sheet text arrives as `ACTION_SEND text/plain` → `state.sharedText`.
 - `session.info` events carry `{pending, running, execution_generation, revision}` — `pending` rows with
   `status: "queued"` are the queue strip; cancel with `prompt.cancel {session_id, admission_id}`.
   `prompt.submit` receipts with `status: "queued"` add a row too.
