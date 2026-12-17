@@ -480,6 +480,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 takePicture.launch(uri)
                             },
                         )
+                        DropdownMenuItem(text = { Text("Audio") }, onClick = { attachMenu = false; pickFile.launch(arrayOf("audio/*")) })
                         DropdownMenuItem(text = { Text("File") }, onClick = { attachMenu = false; pickFile.launch(arrayOf("*/*")) })
                     }
                 }

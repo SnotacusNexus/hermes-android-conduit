@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="new_chat"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_add"
+        android:shortcutShortLabel="@string/shortcut_new_chat"
+        android:shortcutLongLabel="@string/shortcut_new_chat_long">
+        <intent
+            android:action="app.hermesconduit.NEW_CHAT"
+            android:targetPackage="app.hermesconduit"
+            android:targetClass="app.hermesconduit.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="ask_hermes"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_send"
+        android:shortcutShortLabel="@string/shortcut_ask_hermes"
+        android:shortcutLongLabel="@string/shortcut_ask_hermes_long">
+        <intent
+            android:action="app.hermesconduit.ASK"
+            android:targetPackage="app.hermesconduit"
+            android:targetClass="app.hermesconduit.MainActivity" />
+    </shortcut>
+</shortcuts>

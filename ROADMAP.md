@@ -28,7 +28,8 @@ Checked boxes are in the code today.
 - [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)
 - [x] File attachments (paperclip → Photo / File → `file.attach` data_url → `@file:` reference prepended to the prompt text)
 - [x] Camera capture (FileProvider cache Uri → `TakePicture` → `image.attach_bytes`)
-- [ ] Attachments: audio, paste-to-attachment
+- [x] Audio file attachment (paperclip → Audio → `file.attach`)
+- [ ] Paste-to-attachment
 - [ ] Image mosaic, viewer, swipe, save/share
 - [x] Steer (mid-turn `session.steer`), stop with generation fence, context meter (`session.stats`), Usage dialog, Compress Now (`session.mutate operation=compress`)
 - [x] Queue strip (queued admissions from `session.info`/resume/receipt, ✕ → `prompt.cancel`)
@@ -67,7 +68,7 @@ Checked boxes are in the code today.
 - [ ] Android home-screen widgets (chats, jobs)
 - [ ] Notifications + quick reply
 - [x] Share sheet intent (ACTION_SEND text/plain → new chat with the text in the composer)
-- [ ] App shortcuts / intent actions (Ask Hermes, New chat)
+- [x] App shortcuts (long-press launcher: New chat, Ask Hermes → new chat via intent actions)
 - [ ] Foreground service for live calls
 
 iOS-only by nature (not applicable): Apple Watch, CarPlay, Live Activities, HealthKit,

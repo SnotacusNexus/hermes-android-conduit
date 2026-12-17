@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">Hermes Conduit</string>
+    <string name="shortcut_new_chat">New chat</string>
+    <string name="shortcut_new_chat_long">Start a new Hermes chat</string>
+    <string name="shortcut_ask_hermes">Ask Hermes</string>
+    <string name="shortcut_ask_hermes_long">Ask Hermes a question</string>
 </resources>

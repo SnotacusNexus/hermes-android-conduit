@@ -144,6 +144,7 @@ data class ConduitUiState(
     val loadingSkills: Boolean = false,
     val skillFilter: String = "",
     val sharedText: String? = null,
+    val pendingNewChat: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -166,6 +167,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank())
         ) {
             connect()
+        }
+    }
+
+    /** App shortcut (NEW_CHAT / ASK): create a chat now, or as soon as we connect. */
+    fun requestNewChat() {
+        if (_state.value.connected) {
+            newSession()
+        } else {
+            _state.update { it.copy(pendingNewChat = true) }
+            if (rpc == null && _state.value.baseUrl.isNotBlank() &&
+                (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank()) &&
+                !_state.value.connecting
+            ) connect()
         }
     }
 
@@ -273,9 +287,16 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val arr = (res.jsonObject as? JsonObject)?.get("sessions") as? JsonArray
                 val rows = arr?.mapNotNull { (it as? JsonObject)?.let(::parseSessionRow) } ?: emptyList()
                 _state.update { it.copy(sessions = rows, loadingSessions = false) }
-                if (_state.value.current == null) {
-                    if (store.lastSession.isNotBlank()) restoreLastSession()
-                    else if (_state.value.sharedText != null) newSession()
+                val st = _state.value
+                if (st.current == null) {
+                    when {
+                        st.pendingNewChat -> {
+                            _state.update { it.copy(pendingNewChat = false) }
+                            newSession()
+                        }
+                        st.sharedText != null -> newSession()
+                        store.lastSession.isNotBlank() -> restoreLastSession()
+                    }
                 }
             } catch (e: Exception) {
                 _state.update { it.copy(loadingSessions = false, error = e.message) }

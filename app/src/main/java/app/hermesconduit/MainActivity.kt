@@ -22,9 +22,16 @@ class MainActivity : ComponentActivity() {
         handleShareIntent(intent)
     }
 
-    /** Share-sheet text → composer of a fresh chat. */
+    /** Share-sheet text → composer of a fresh chat; app shortcuts → new chat. */
     private fun handleShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
+        if (intent == null) return
+        when (intent.action) {
+            "app.hermesconduit.NEW_CHAT", "app.hermesconduit.ASK" -> {
+                vm.requestNewChat()
+                return
+            }
+        }
+        if (intent.action != Intent.ACTION_SEND) return
         val type = intent.type ?: return
         if (!type.startsWith("text/")) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
