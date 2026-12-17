@@ -26,8 +26,10 @@ import app.hermesconduit.model.BotPluginState
 import app.hermesconduit.model.BotProfile
 import app.hermesconduit.model.BotSlug
 import app.hermesconduit.model.BotStatus
+import app.hermesconduit.model.BotWorkSettings
 import app.hermesconduit.model.BotWorkSnapshot
 import app.hermesconduit.model.BOT_CHAT_TITLE
+import app.hermesconduit.model.botReplyingLabel
 import app.hermesconduit.model.botStatusFrom
 import app.hermesconduit.model.isBotChatTitleCollision
 import app.hermesconduit.model.isMissingMethodError
@@ -386,6 +388,18 @@ data class UpdateUiState(
     val updateReleaseSize: String = "",
 )
 
+data class BotWorkSettingsUi(
+    val editTarget: BotProfile? = null,
+    val editBusy: Boolean = false,
+    val avatarBusy: Boolean = false,
+    val workBusyRef: String? = null,
+    val workSettings: BotWorkSettings? = null,
+    val workSettingsLoading: Boolean = false,
+    val workSettingsBusy: Boolean = false,
+    val holdBusyId: String? = null,
+    val policyBusy: Boolean = false,
+)
+
 data class ConduitUiState(
     val baseUrl: String = "",
     val username: String = "",
@@ -603,6 +617,8 @@ data class ConduitUiState(
     val botPluginBusy: Boolean = false,
     val botBusy: Boolean = false,
     val botDeleteTarget: BotProfile? = null,
+    /** Bots advanced (edit/duplicate/avatar, work actions+settings, holds/policy edits) — grouped for the slot cap. */
+    val botsAdvanced: BotWorkSettingsUi = BotWorkSettingsUi(),
     /** Set while the open chat is a bot's canonical Bot Chat (drives profile-scoped RPCs). */
     val currentBotProfile: String? = null,
     val currentBotLabel: String? = null,
@@ -1110,6 +1126,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 botDetailsLoading = false, botWork = null, botWorkLoading = false,
                 botHolds = null, botHoldsLoading = false, botPolicy = null, botPolicyLoading = false,
                 botPlugin = null, botPluginBusy = false, botBusy = false, botDeleteTarget = null,
+                botsAdvanced = BotWorkSettingsUi(),
                 currentBotProfile = null, currentBotLabel = null,
                 rooms = RoomsUiState(),
             )
@@ -6167,7 +6184,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(
                 showBots = false, botOverviewName = null, botDetails = null, botWork = null,
                 botHolds = null, botPolicy = null, botPlugin = null, botOpError = null,
-                botDeleteTarget = null, botNotice = null,
+                botDeleteTarget = null, botNotice = null, botsAdvanced = BotWorkSettingsUi(),
             )
         }
     }
@@ -6256,22 +6273,23 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Per-bot Bots Home status: `/workstreams` counts + `/waiting` count (caps gated inside extras). */
+    /** Per-bot Bots Home status: `/workstreams` counts + `/waiting` count + `/live-steps` "replying". */
     private fun refreshBotStatuses() {
         val ex = extras ?: return
-        if (!ex.has("bot-workstreams") && !ex.has("waiting-list")) return
-        val bots = _state.value.bots.filter { !it.isHidden }
-        if (bots.isEmpty()) return
         val canWork = ex.has("bot-workstreams") && ex.available
         val canWait = ex.has("waiting-list") && ex.available
-        if (!canWork && !canWait) return
+        val canSteps = ex.has("live-steps") && ex.available
+        if (!canWork && !canWait && !canSteps) return
+        val bots = _state.value.bots.filter { !it.isHidden }
+        if (bots.isEmpty()) return
         viewModelScope.launch {
             val out = LinkedHashMap<String, BotStatus>()
             for (b in bots) {
                 if (!_state.value.showBots && _state.value.botOverviewName == null) break
                 val work = if (canWork) ex.botWorkstreams(b.name) else null
                 val waiting = if (canWait) ex.botWaitingCount(b.name) else null
-                out[b.name] = botStatusFrom(work, waiting ?: 0)
+                val replying = if (canSteps) botReplyingLabel(ex.botLiveSteps(b.name)) else null
+                out[b.name] = botStatusFrom(work, waiting ?: 0, replying)
             }
             if (out.isNotEmpty()) _state.update { it.copy(botStatuses = it.botStatuses + out) }
         }
@@ -6448,6 +6466,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 botPolicy = null, botPlugin = null, botOpError = null, botDeleteTarget = null,
                 botDetailsLoading = true, botWorkLoading = true, botHoldsLoading = true,
                 botPolicyLoading = true,
+                botsAdvanced = it.botsAdvanced.copy(
+                    editTarget = null, editBusy = false, workBusyRef = null, workSettings = null,
+                    workSettingsLoading = true, workSettingsBusy = false, holdBusyId = null,
+                    policyBusy = false,
+                ),
             )
         }
         loadBotDetails(bot.name)
@@ -6455,6 +6478,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         loadBotHolds(bot)
         loadBotPolicy()
         loadBotPlugin(bot.name)
+        loadBotWorkSettings()
     }
 
     fun closeBotOverview() {
@@ -6463,7 +6487,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 botOverviewName = null, botDetails = null, botDetailsLoading = false, botWork = null,
                 botWorkLoading = false, botHolds = null, botHoldsLoading = false, botPolicy = null,
                 botPolicyLoading = false, botPlugin = null, botPluginBusy = false, botDeleteTarget = null,
-                botOpError = null,
+                botOpError = null, botsAdvanced = BotWorkSettingsUi(),
             )
         }
     }
@@ -6477,6 +6501,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         loadBotHolds(bot)
         loadBotPolicy()
         loadBotPlugin(name)
+        loadBotWorkSettings()
     }
 
     private fun loadBotDetails(name: String) {
@@ -6506,11 +6531,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val snap = ex.botWorkstreams(bot.name)
             if (_state.value.botOverviewName != bot.name) return@launch
+            val prev = _state.value.botStatuses[bot.name]
             _state.update {
                 it.copy(
                     botWork = snap,
                     botWorkLoading = false,
-                    botStatuses = it.botStatuses + (bot.name to botStatusFrom(snap, it.botStatuses[bot.name]?.waiting ?: 0)),
+                    botStatuses = it.botStatuses + (bot.name to botStatusFrom(snap, prev?.waiting ?: 0, prev?.replying)),
                 )
             }
         }
@@ -6558,6 +6584,24 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             val st = ex.botPluginState(name)
             if (_state.value.botOverviewName != name) return@launch
             _state.update { it.copy(botPlugin = st) }
+        }
+    }
+
+    /** Refresh work settings from the host (Work settings dialog opens). */
+    fun reloadBotWorkSettings() = loadBotWorkSettings()
+
+    private fun loadBotWorkSettings() {
+        val ex = extras
+        val name = _state.value.botOverviewName ?: return
+        if (ex == null || !ex.has("bot-work-settings")) {
+            _state.update { it.copy(botsAdvanced = it.botsAdvanced.copy(workSettings = null, workSettingsLoading = false)) }
+            return
+        }
+        _state.update { it.copy(botsAdvanced = it.botsAdvanced.copy(workSettingsLoading = true)) }
+        viewModelScope.launch {
+            val st = ex.botWorkSettings(name)
+            if (_state.value.botOverviewName != name) return@launch
+            _state.update { it.copy(botsAdvanced = it.botsAdvanced.copy(workSettings = st, workSettingsLoading = false)) }
         }
     }
 
@@ -6667,6 +6711,460 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(botBusy = false, botOpError = "Could not delete " + bot.displayLabel + ": " + (e.message ?: "error"))
                 }
+            }
+        }
+    }
+
+    // ---- advanced bot management (§9): edit, duplicate, avatar ----
+
+    fun openBotEdit(bot: BotProfile) {
+        _state.update {
+            it.copy(botOpError = null, botsAdvanced = it.botsAdvanced.copy(editTarget = bot, editBusy = false))
+        }
+    }
+
+    fun closeBotEdit() {
+        _state.update {
+            it.copy(botOpError = null, botsAdvanced = it.botsAdvanced.copy(editTarget = null, editBusy = false))
+        }
+    }
+
+    /**
+     * `profiles.configure` (contract §9.3): only changed sections. [title] non-null edits
+     * `ui_meta.hermes-bots.title` with the roster's CAS revision; capability lists are sent only
+     * when non-null (the UI sends null when the user left that section unchanged).
+     */
+    fun saveBotEdit(
+        bot: BotProfile,
+        title: String,
+        description: String,
+        soul: String,
+        provider: String,
+        model: String,
+        disabledSkills: List<String>?,
+        enabledToolsets: List<String>?,
+        enabledMcpServers: List<String>?,
+    ) {
+        val client = rpc ?: return
+        if (_state.value.botsAdvanced.editBusy) return
+        val d = _state.value.botDetails ?: BotDetails(name = bot.name, description = bot.description)
+        val pr = provider.trim()
+        val md = model.trim()
+        if (pr.isEmpty() != md.isEmpty()) {
+            _state.update { it.copy(botOpError = "Set both provider and model, or leave both empty to inherit.") }
+            return
+        }
+        var changed = false
+        val titleChanged = title.trim() != (bot.botTitle ?: "").trim()
+        val params = buildJsonObject {
+            put("name", bot.name)
+            if (description != d.description) { put("description", description); changed = true }
+            if (soul != d.soul) { put("soul", soul); changed = true }
+            if (pr != d.modelProvider.trim() || md != d.modelDefault.trim()) {
+                put("provider", pr)
+                put("model", md)
+                changed = true
+            }
+            if (disabledSkills != null) {
+                put("disabled_skills", buildJsonArray { for (s in disabledSkills.distinct()) add(JsonPrimitive(s)) })
+                changed = true
+            }
+            if (enabledToolsets != null) {
+                put("enabled_toolsets", buildJsonArray { for (t in enabledToolsets.distinct()) add(JsonPrimitive(t)) })
+                changed = true
+            }
+            if (enabledMcpServers != null) {
+                put("enabled_mcp_servers", buildJsonArray { for (m in enabledMcpServers.distinct()) add(JsonPrimitive(m)) })
+                changed = true
+            }
+            if (titleChanged) {
+                val meta = LinkedHashMap<String, JsonElement>()
+                bot.uiMeta?.obj("hermes-bots")?.let { meta.putAll(it) }
+                meta.remove("image"); meta.remove("pet"); meta.remove("chat")
+                meta["title"] = JsonPrimitive(title.trim())
+                val ui = LinkedHashMap<String, JsonElement>()
+                bot.uiMeta?.forEach { (k, v) -> if (k != "hermes-bots") ui[k] = v }
+                ui["hermes-bots"] = JsonObject(meta)
+                put("ui_meta", JsonObject(ui))
+                put("ui_meta_expected_revisions", buildJsonObject { put("hermes-bots", bot.metaRevision ?: 0) })
+                changed = true
+            }
+        }
+        if (!changed) {
+            closeBotEdit()
+            _state.update { it.copy(botNotice = "No changes to save") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(botsAdvanced = it.botsAdvanced.copy(editBusy = true), botOpError = null) }
+            try {
+                val res = client.call("profiles.configure", params, timeoutMs = 45_000).jsonObject
+                if (res.bool("confirm_required") == true) {
+                    val msg = res.str("confirm_message") ?: res.str("warning")
+                        ?: "The host wants confirmation for that model change."
+                    _state.update {
+                        it.copy(botsAdvanced = it.botsAdvanced.copy(editBusy = false), botOpError = msg)
+                    }
+                    return@launch
+                }
+                val applied = res.obj("applied")
+                var notice = "Saved " + bot.displayLabel
+                if (applied == null) {
+                    notice = "The host accepted the change but didn't confirm what applied (older gateway)."
+                } else {
+                    val conflicts = applied.obj("ui_meta_conflicts")
+                    if (conflicts != null && conflicts.isNotEmpty()) {
+                        _state.update {
+                            it.copy(
+                                botsAdvanced = it.botsAdvanced.copy(editBusy = false),
+                                botOpError = "Title changed elsewhere — refresh and try again.",
+                            )
+                        }
+                        return@launch
+                    }
+                    if (titleChanged && applied.bool("ui_meta") == false) {
+                        _state.update {
+                            it.copy(
+                                botsAdvanced = it.botsAdvanced.copy(editBusy = false),
+                                botOpError = "The host didn't apply the title change.",
+                            )
+                        }
+                        return@launch
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        botsAdvanced = it.botsAdvanced.copy(editTarget = null, editBusy = false),
+                        botNotice = notice, botOpError = null,
+                    )
+                }
+                loadBotDetails(bot.name)
+                loadBotRoster(silent = true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        botsAdvanced = it.botsAdvanced.copy(editBusy = false),
+                        botOpError = "Couldn't save " + bot.displayLabel + ": " + (e.message ?: "error"),
+                    )
+                }
+            }
+        }
+    }
+
+    /** Duplicate (§9.1): `profiles.create {name: <name>-N, clone_from, description}`, then copy ui_meta. */
+    fun duplicateBot(bot: BotProfile) {
+        val client = rpc ?: return
+        if (_state.value.botBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(botBusy = true, botOpError = null, botNotice = null) }
+            try {
+                val used = _state.value.bots.map { it.name }.toSet()
+                var suffix = 2
+                var slug = ""
+                while (suffix < 100) {
+                    val tail = "-" + suffix
+                    val base = bot.name.take(64 - tail.length).trimEnd('-', '_')
+                    val cand = base + tail
+                    if (cand !in used) { slug = cand; break }
+                    suffix++
+                }
+                if (slug.isEmpty()) throw IllegalStateException("No free name for a copy")
+                val create = buildJsonObject {
+                    put("name", slug)
+                    put("clone_from", bot.name)
+                    put("description", bot.description)
+                }
+                val res = client.call("profiles.create", create, timeoutMs = 60_000).jsonObject
+                var notice = "Duplicated as " + slug
+                if (res.bool("model_set") == false) notice += " (the model pin didn't apply)"
+                val meta = LinkedHashMap<String, JsonElement>()
+                bot.uiMeta?.obj("hermes-bots")?.let { meta.putAll(it) }
+                meta.remove("created"); meta.remove("hidden"); meta.remove("pinned")
+                meta.remove("chat"); meta.remove("image"); meta.remove("pet")
+                meta["title"] = JsonPrimitive(
+                    (bot.botTitle?.trim()?.takeIf { it.isNotEmpty() } ?: bot.displayLabel) + " (copy)"
+                )
+                val ui = LinkedHashMap<String, JsonElement>()
+                bot.uiMeta?.forEach { (k, v) -> if (k != "hermes-bots") ui[k] = v }
+                ui["hermes-bots"] = JsonObject(meta)
+                try {
+                    client.call("profiles.configure", buildJsonObject {
+                        put("name", slug)
+                        put("ui_meta", JsonObject(ui))
+                        put("ui_meta_expected_revisions", buildJsonObject { put("hermes-bots", 0) })
+                    }, timeoutMs = 45_000)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    notice += " (its look wasn't copied)"
+                }
+                _state.update { it.copy(botBusy = false, botNotice = notice) }
+                loadBotRoster()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        botBusy = false,
+                        botOpError = "Couldn't duplicate " + bot.displayLabel + ": " + (e.message ?: "error"),
+                    )
+                }
+            }
+        }
+    }
+
+    /** Center-crop to 256×256 PNG, base64 data URL (§9.4: ≤2 MB). Runs on an IO thread. */
+    private fun botAvatarDataUrl(bytes: ByteArray): String? {
+        val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        var minSide = minOf(bounds.outWidth, bounds.outHeight)
+        while (minSide / (sample * 2) >= 512) sample *= 2
+        val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+        val src = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val edge = minOf(src.width, src.height)
+        val left = (src.width - edge) / 2
+        val top = (src.height - edge) / 2
+        val out = android.graphics.Bitmap.createBitmap(256, 256, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val paint = android.graphics.Paint(
+            android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+        )
+        canvas.drawBitmap(
+            src,
+            android.graphics.Rect(left, top, left + edge, top + edge),
+            android.graphics.Rect(0, 0, 256, 256),
+            paint,
+        )
+        src.recycle()
+        val bos = java.io.ByteArrayOutputStream()
+        out.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, bos)
+        out.recycle()
+        val png = bos.toByteArray()
+        if (png.isEmpty() || png.size > 2_000_000) return null
+        return "data:image/png;base64," + android.util.Base64.encodeToString(png, android.util.Base64.NO_WRAP)
+    }
+
+    /** `profiles.set_asset {name, asset:"avatar", data}` from picked image bytes (§9.4). */
+    fun setBotAvatar(name: String, bytes: ByteArray) {
+        val client = rpc ?: return
+        if (_state.value.botsAdvanced.avatarBusy || bytes.isEmpty()) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    botsAdvanced = it.botsAdvanced.copy(avatarBusy = true),
+                    botOpError = null, botNotice = null,
+                )
+            }
+            try {
+                val url = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { botAvatarDataUrl(bytes) }
+                    ?: throw IllegalStateException("Couldn't read that image (use a PNG or JPEG under 2 MB)")
+                client.call("profiles.set_asset", buildJsonObject {
+                    put("name", name)
+                    put("asset", "avatar")
+                    put("data", url)
+                }, timeoutMs = 30_000)
+                _state.update { st ->
+                    st.copy(
+                        bots = st.bots.map { b -> if (b.name == name) b.copy(hasAvatar = true) else b },
+                        botAvatars = st.botAvatars + (name to url),
+                        botsAdvanced = st.botsAdvanced.copy(avatarBusy = false),
+                        botNotice = "Avatar updated",
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        botsAdvanced = it.botsAdvanced.copy(avatarBusy = false),
+                        botOpError = "Couldn't set the avatar: " + (e.message ?: "error"),
+                    )
+                }
+            }
+        }
+    }
+
+    /** `profiles.set_asset {name, asset:"avatar", clear:true}`. */
+    fun clearBotAvatar(name: String) {
+        val client = rpc ?: return
+        if (_state.value.botsAdvanced.avatarBusy) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    botsAdvanced = it.botsAdvanced.copy(avatarBusy = true),
+                    botOpError = null, botNotice = null,
+                )
+            }
+            try {
+                client.call("profiles.set_asset", buildJsonObject {
+                    put("name", name)
+                    put("asset", "avatar")
+                    put("clear", true)
+                }, timeoutMs = 30_000)
+                _state.update { st ->
+                    st.copy(
+                        bots = st.bots.map { b -> if (b.name == name) b.copy(hasAvatar = false) else b },
+                        botAvatars = st.botAvatars - name,
+                        botsAdvanced = st.botsAdvanced.copy(avatarBusy = false),
+                        botNotice = "Avatar removed",
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        botsAdvanced = it.botsAdvanced.copy(avatarBusy = false),
+                        botOpError = "Couldn't remove the avatar: " + (e.message ?: "error"),
+                    )
+                }
+            }
+        }
+    }
+
+    // ---- work actions + settings (§5.2, §5.3) ----
+
+    /** `POST /workstreams/{ref}/{action}`; send/approve/deny/answer carry their body field. */
+    fun botWorkAction(
+        ref: String,
+        action: String,
+        text: String? = null,
+        requestId: String? = null,
+        choice: String? = null,
+    ) {
+        val ex = extras ?: return
+        val name = _state.value.botOverviewName ?: return
+        if (_state.value.botsAdvanced.workBusyRef != null) return
+        if (action == "send" && (text ?: "").isBlank()) {
+            _state.update { it.copy(botOpError = "Write what to send to " + ref + ".") }
+            return
+        }
+        if (action == "answer" && (choice ?: "").isBlank()) {
+            _state.update { it.copy(botOpError = "Write an answer for " + ref + ".") }
+            return
+        }
+        val body = buildJsonObject {
+            when (action) {
+                "send" -> put("text", text?.trim() ?: "")
+                "approve", "deny" -> if (!requestId.isNullOrBlank()) put("request_id", requestId)
+                "answer" -> put("choice", choice?.trim() ?: "")
+            }
+        }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(botsAdvanced = it.botsAdvanced.copy(workBusyRef = ref), botOpError = null)
+            }
+            val op = ex.botWorkAction(name, ref, action, body)
+            _state.update { st ->
+                st.copy(
+                    botsAdvanced = st.botsAdvanced.copy(workBusyRef = null),
+                    botOpError = op.error?.let { "Couldn't $action $ref: $it" },
+                    botNotice = if (op.error == null) "Done: $ref $action" else st.botNotice,
+                )
+            }
+            if (op.error == null) {
+                _state.value.bots.firstOrNull { it.name == name }?.let { loadBotOverviewWork(it) }
+            }
+        }
+    }
+
+    /** `POST /workstreams/settings` — subset of policy/max_running/after_restart/… */
+    fun saveBotWorkSettings(patch: JsonObject) {
+        val ex = extras ?: return
+        val name = _state.value.botOverviewName ?: return
+        if (_state.value.botsAdvanced.workSettingsBusy) return
+        if (patch.isEmpty()) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(botsAdvanced = it.botsAdvanced.copy(workSettingsBusy = true), botOpError = null)
+            }
+            val op = ex.saveBotWorkSettings(name, patch)
+            _state.update { st ->
+                st.copy(
+                    botsAdvanced = st.botsAdvanced.copy(
+                        workSettingsBusy = false,
+                        workSettings = op.value ?: st.botsAdvanced.workSettings,
+                    ),
+                    botOpError = op.error?.let { "Couldn't save work settings: $it" },
+                    botNotice = if (op.error == null) "Work settings saved" else st.botNotice,
+                )
+            }
+            if (op.error == null) {
+                _state.value.bots.firstOrNull { it.name == name }?.let { loadBotOverviewWork(it) }
+                refreshBotStatuses()
+            }
+        }
+    }
+
+    // ---- holds + directory policy edits (§6.2-§6.5) ----
+
+    fun removeBotHold(entryId: String) {
+        val ex = extras ?: return
+        val name = _state.value.botOverviewName ?: return
+        if (entryId.isBlank() || _state.value.botsAdvanced.holdBusyId != null) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(botsAdvanced = it.botsAdvanced.copy(holdBusyId = entryId), botOpError = null)
+            }
+            val op = ex.removeBotHold(name, entryId)
+            _state.update { st ->
+                st.copy(
+                    botHolds = if (op.error == null) st.botHolds?.let { h ->
+                        h.copy(entries = h.entries.filterNot { it.id == entryId })
+                    } else st.botHolds,
+                    botsAdvanced = st.botsAdvanced.copy(holdBusyId = null),
+                    botOpError = op.error?.let { "Couldn't remove that hold: $it" },
+                    botNotice = if (op.error == null) "Hold removed" else st.botNotice,
+                )
+            }
+        }
+    }
+
+    fun setBotHoldVisibility(entryId: String, level: String, bots: List<String>) {
+        val ex = extras ?: return
+        val name = _state.value.botOverviewName ?: return
+        if (entryId.isBlank() || _state.value.botsAdvanced.holdBusyId != null) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(botsAdvanced = it.botsAdvanced.copy(holdBusyId = entryId), botOpError = null)
+            }
+            val op = ex.setBotHoldVisibility(name, entryId, level, bots)
+            _state.update { st ->
+                val entry = op.value
+                st.copy(
+                    botHolds = if (entry != null) st.botHolds?.let { h ->
+                        h.copy(entries = h.entries.map { if (it.id == entry.id) entry else it })
+                    } else st.botHolds,
+                    botsAdvanced = st.botsAdvanced.copy(holdBusyId = null),
+                    botOpError = op.error?.let { "Couldn't change visibility: $it" },
+                    botNotice = if (op.error == null) "Visibility updated" else st.botNotice,
+                )
+            }
+        }
+    }
+
+    fun saveBotPolicy(category: String, level: String, bots: List<String>) {
+        val ex = extras ?: return
+        if (category.isBlank() || _state.value.botsAdvanced.policyBusy) return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(botsAdvanced = it.botsAdvanced.copy(policyBusy = true), botOpError = null)
+            }
+            val op = ex.saveBotPolicy(category, level, bots)
+            _state.update { st ->
+                val saved = op.value
+                st.copy(
+                    botPolicy = if (saved != null) st.botPolicy?.let { p ->
+                        p.copy(categories = p.categories.map { if (it.category == saved.category) saved else it })
+                    } else st.botPolicy,
+                    botsAdvanced = st.botsAdvanced.copy(policyBusy = false),
+                    botOpError = op.error?.let { "Couldn't save policy: $it" },
+                    botNotice = if (op.error == null) "Policy saved" else st.botNotice,
+                )
             }
         }
     }

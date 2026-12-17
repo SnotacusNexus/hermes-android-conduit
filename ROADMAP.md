@@ -118,6 +118,6 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #10 Feeds admin (listener config dialog, rotate token w/ keep_old, severity/q filters, feed settings PATCH sheet)
 - [x] #11 Classic ?mode=speak socket (Read aloud card) + Local Live: greeting-on-ready, cards on call, agent-mode status/toggle; nested VoiceUi/LocalLiveUi (slots 215)
 - [x] #12 Live Pages: window.hermes.storage JS bridge (get/set/remove/keys, 500-key validation), Data editor dialog, Present slides runtime (slides-v1)
-- [ ] #13 Bots advanced (edit/dup, avatar, workstreams, holds/policy)
+- [x] #13 Bots advanced: edit bot (soul/model/skills/tools), duplicate, avatar upload/clear, workstream actions + settings, holds/policy edit, live-steps Replying pill
 - [ ] #14 Kanban live events WS + advanced actions
 - [ ] #15 EncryptedSharedPreferences + app lock

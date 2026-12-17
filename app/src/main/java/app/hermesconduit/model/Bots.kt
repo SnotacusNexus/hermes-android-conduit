@@ -324,6 +324,7 @@ data class BotWorkItem(
     val actions: List<String> = emptyList(),
     val approvalCommand: String? = null,
     val approvalDescription: String? = null,
+    val approvalRequestId: String? = null,
     val approvable: Boolean = false,
     val agents: Int = 0,
     val processes: Int = 0,
@@ -380,6 +381,7 @@ fun parseBotWorkSnapshot(o: JsonObject): BotWorkSnapshot? {
             } ?: emptyList(),
             approvalCommand = approval?.str("command"),
             approvalDescription = approval?.str("description"),
+            approvalRequestId = approval?.str("request_id"),
             approvable = approval?.bool("approvable") ?: false,
             agents = w.int("agents") ?: 0,
             processes = w.int("processes") ?: 0,
@@ -405,6 +407,44 @@ fun parseBotWorkSnapshot(o: JsonObject): BotWorkSnapshot? {
     )
 }
 
+/** `GET /workstreams/settings` (§5.3). */
+data class BotWorkSettings(
+    val policy: String = "off",
+    val policies: List<String> = listOf("off", "strict", "lookups"),
+    val maxRunning: Int = 1,
+    val maxRunningLimit: Int = 6,
+    val afterRestart: String = "ask",
+    val workstreamApprovals: String = "chats",
+    val chatApprovals: String = "manual",
+    val coordination: String = "ask",
+    val coordinations: List<String> = listOf("off", "ask", "auto"),
+    val quickSteps: Int = 5,
+    val quickStepsChoices: List<Int> = listOf(5, 10, 20),
+    val unavailable: String = "",
+)
+
+fun parseBotWorkSettings(o: JsonObject?): BotWorkSettings? {
+    if (o == null || !o.containsKey("policy")) return null
+    fun strList(key: String, fallback: List<String>): List<String> =
+        o.arr(key)?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content } ?: fallback
+    val intChoices = o.arr("quick_steps_choices")?.mapNotNull { (it as? JsonPrimitive)?.let { p -> p.content.toIntOrNull() } }
+        ?.takeIf { it.isNotEmpty() } ?: listOf(5, 10, 20)
+    return BotWorkSettings(
+        policy = o.str("policy") ?: "off",
+        policies = strList("policies", listOf("off", "strict", "lookups")),
+        maxRunning = o.int("max_running") ?: 1,
+        maxRunningLimit = o.int("max_running_limit") ?: 6,
+        afterRestart = o.str("after_restart") ?: "ask",
+        workstreamApprovals = o.str("workstream_approvals") ?: "chats",
+        chatApprovals = o.str("chat_approvals") ?: "manual",
+        coordination = o.str("coordination") ?: "ask",
+        coordinations = strList("coordinations", listOf("off", "ask", "auto")),
+        quickSteps = o.int("quick_steps") ?: 5,
+        quickStepsChoices = intChoices,
+        unavailable = o.str("unavailable") ?: "",
+    )
+}
+
 /** Count of `waiting[]` rows in `GET /waiting` (a bot's needs-you count). */
 fun parseWaitingCount(o: JsonObject?): Int? {
     if (o == null) return null
@@ -425,6 +465,8 @@ data class BotHold(
     val categoryName: String = "",
     val sensitive: Boolean = false,
     val visibilityLevel: String = "private",
+    val visibilityOwn: String = "private",
+    val visibilityBots: List<String> = emptyList(),
     val state: String = "",
     val flag: String? = null,
     val needsConfirmation: Boolean = false,
@@ -460,29 +502,32 @@ private fun parseBotRefs(o: JsonObject?): List<BotRef> =
         BotRef(p, b.str("name") ?: p)
     } ?: emptyList()
 
+fun parseBotHold(e: JsonObject): BotHold? {
+    val id = (e.str("id") ?: "").trim()
+    val title = (e.str("title") ?: "").trim()
+    if (id.isEmpty() || title.isEmpty()) return null
+    val vis = e.obj("visibility")
+    val rel = e.str("relation")?.takeIf { it == "has" || it == "maintains" || it == "can_get" } ?: "has"
+    return BotHold(
+        id = id,
+        title = title,
+        summary = e.str("summary") ?: "",
+        relation = rel,
+        category = e.str("category") ?: "",
+        categoryName = e.str("category_name") ?: "",
+        sensitive = e.bool("sensitive") ?: false,
+        visibilityLevel = vis?.str("level") ?: "private",
+        visibilityOwn = vis?.str("own") ?: "private",
+        visibilityBots = vis?.botStrList("bots") ?: emptyList(),
+        state = e.str("state") ?: "",
+        flag = e.str("flag"),
+        needsConfirmation = e.bool("needs_confirmation") ?: false,
+    )
+}
+
 fun parseBotHolds(o: JsonObject): BotHolds? {
     if (o["entries"] !is JsonArray) return null
-    val entries = o.arr("entries")?.mapNotNull { el ->
-        val e = el as? JsonObject ?: return@mapNotNull null
-        val id = (e.str("id") ?: "").trim()
-        val title = (e.str("title") ?: "").trim()
-        if (id.isEmpty() || title.isEmpty()) return@mapNotNull null
-        val vis = e.obj("visibility")
-        val rel = e.str("relation")?.takeIf { it == "has" || it == "maintains" || it == "can_get" } ?: "has"
-        BotHold(
-            id = id,
-            title = title,
-            summary = e.str("summary") ?: "",
-            relation = rel,
-            category = e.str("category") ?: "",
-            categoryName = e.str("category_name") ?: "",
-            sensitive = e.bool("sensitive") ?: false,
-            visibilityLevel = vis?.str("level") ?: "private",
-            state = e.str("state") ?: "",
-            flag = e.str("flag"),
-            needsConfirmation = e.bool("needs_confirmation") ?: false,
-        )
-    } ?: emptyList()
+    val entries = o.arr("entries")?.mapNotNull { el -> (el as? JsonObject)?.let(::parseBotHold) } ?: emptyList()
     val bot = o.obj("bot")
     return BotHolds(
         botProfile = bot?.str("profile") ?: "",
@@ -493,23 +538,24 @@ fun parseBotHolds(o: JsonObject): BotHolds? {
     )
 }
 
+fun parseBotDirectoryCategory(c: JsonObject): BotDirectoryCategory? {
+    val id = (c.str("category") ?: "").trim()
+    if (id.isEmpty()) return null
+    val lvl = c.str("level")?.takeIf { it == "private" || it == "selected" || it == "my_bots" } ?: "private"
+    val def = c.str("default")?.takeIf { it == "private" || it == "selected" || it == "my_bots" } ?: "private"
+    return BotDirectoryCategory(
+        category = id,
+        name = c.str("name") ?: id,
+        sensitive = c.bool("sensitive") ?: false,
+        defaultLevel = def,
+        level = lvl,
+        bots = c.botStrList("bots"),
+    )
+}
+
 fun parseBotPolicy(o: JsonObject): BotDirectoryPolicy? {
     val arr = o.arr("categories") ?: return null
-    val cats = arr.mapNotNull { el ->
-        val c = el as? JsonObject ?: return@mapNotNull null
-        val id = (c.str("category") ?: "").trim()
-        if (id.isEmpty()) return@mapNotNull null
-        val lvl = c.str("level")?.takeIf { it == "private" || it == "selected" || it == "my_bots" } ?: "private"
-        val def = c.str("default")?.takeIf { it == "private" || it == "selected" || it == "my_bots" } ?: "private"
-        BotDirectoryCategory(
-            category = id,
-            name = c.str("name") ?: id,
-            sensitive = c.bool("sensitive") ?: false,
-            defaultLevel = def,
-            level = lvl,
-            bots = c.botStrList("bots"),
-        )
-    }
+    val cats = arr.mapNotNull { el -> (el as? JsonObject)?.let(::parseBotDirectoryCategory) }
     return BotDirectoryPolicy(
         categories = cats,
         levels = o.botStrList("levels"),
@@ -529,6 +575,7 @@ data class BotCapabilityRow(
 data class BotDetails(
     val name: String = "",
     val description: String = "",
+    val soul: String = "",
     val modelProvider: String = "",
     val modelDefault: String = "",
     val skills: List<BotCapabilityRow> = emptyList(),
@@ -554,6 +601,7 @@ fun parseBotDetails(o: JsonObject): BotDetails {
     return BotDetails(
         name = o.str("name") ?: "",
         description = o.str("description") ?: "",
+        soul = o.str("soul") ?: "",
         modelProvider = model?.str("provider") ?: "",
         modelDefault = model?.str("default") ?: "",
         skills = parseCapRows(o.arr("skills"), true).sortedBy { it.name },
@@ -593,10 +641,12 @@ data class BotStatus(
     val waiting: Int = 0,
     val helpingBot: String = "",
     val waitingOnBot: String = "",
+    /** Non-null when the bot has a running chat: "Replying" (+ its live step label when known). */
+    val replying: String? = null,
     val loaded: Boolean = false,
 )
 
-/** BotPortraitStatus.of priority (first match wins): needs you → helping → working → agents → waiting on → idle. */
+/** BotPortraitStatus.of priority (first match wins): needs you → helping → working → agents → replying → waiting on → idle. */
 fun botStatusLine(status: BotStatus?): String {
     if (status == null || !status.loaded) return ""
     val n = status.needsYou + status.waiting
@@ -604,12 +654,27 @@ fun botStatusLine(status: BotStatus?): String {
     if (status.helpingBot.isNotBlank()) return "Helping ${status.helpingBot}"
     if (status.working > 0) return "${status.working} working"
     if (status.agents > 0) return "${status.agents} agents running"
+    if (!status.replying.isNullOrBlank()) return status.replying
     if (status.waitingOnBot.isNotBlank()) return "Waiting on ${status.waitingOnBot}"
     return ""
 }
 
+/** Label for a bot's running chat from `GET /live-steps?profile=` — newest step wins (§7). */
+fun botReplyingLabel(steps: Map<String, LiveStep>?): String? {
+    if (steps.isNullOrEmpty()) return null
+    val newest = steps.values.maxByOrNull { it.since ?: 0.0 } ?: return null
+    val detail = when (newest.phase) {
+        "thinking" -> "thinking"
+        "tool" -> newest.tool?.takeIf { it.isNotBlank() } ?: "running a tool"
+        "approval" -> "waiting for approval"
+        "input" -> "waiting for you"
+        else -> newest.phase.ifBlank { "working" }
+    }
+    return "Replying · " + detail
+}
+
 /** Compose a bot's Bots Home status from its /workstreams snapshot + /waiting count. */
-fun botStatusFrom(work: BotWorkSnapshot?, waitingCount: Int): BotStatus {
+fun botStatusFrom(work: BotWorkSnapshot?, waitingCount: Int, replying: String? = null): BotStatus {
     val w = work?.takeIf { it.isOn }
     val helping = w?.work?.firstOrNull { it.kind == "ask_in" && (it.status == "starting" || it.status == "running") && it.bot.isNotBlank() }?.bot ?: ""
     val waitingOn = w?.work?.firstOrNull { it.kind == "ask_out" && it.status == "waiting" && it.bot.isNotBlank() }?.bot ?: ""
@@ -621,6 +686,7 @@ fun botStatusFrom(work: BotWorkSnapshot?, waitingCount: Int): BotStatus {
         waiting = waitingCount,
         helpingBot = helping,
         waitingOnBot = waitingOn,
+        replying = replying,
         loaded = true,
     )
 }

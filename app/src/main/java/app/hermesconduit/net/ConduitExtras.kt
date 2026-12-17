@@ -593,6 +593,135 @@ class ConduitExtras(private val api: HermesApi) {
         }
     }
 
+    /**
+     * `POST /workstreams/{ref}/{action}` (cap `bot-workstreams`). [body] is `{}` or `{text}` /
+     * `{request_id}` / `{choice}` per FIVE.2. Returns the answer object or the refusal `detail`.
+     */
+    suspend fun botWorkAction(
+        profile: String?,
+        ref: String,
+        action: String,
+        body: JsonObject,
+    ): FeedOp<JsonObject> {
+        if (ref.isBlank() || action.isBlank()) return FeedOp(null, "Missing work action")
+        if (!has("bot-workstreams")) return FeedOp(null, "Work actions aren't available on this host.")
+        return try {
+            val url = path("workstreams/" + Uri.encode(ref) + "/" + Uri.encode(action)) + profileQuery(profile)
+            val res = api.post(url, body, timeoutMs = 20_000)
+            if (res == null) FeedOp(null, "Unexpected answer from the host")
+            else if (res.bool("ok") == false) FeedOp(null, res.str("detail") ?: "The host refused that action")
+            else FeedOp(res, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
+    /** `GET /workstreams/settings?profile=` (cap `bot-work-settings`). */
+    suspend fun botWorkSettings(profile: String?): app.hermesconduit.model.BotWorkSettings? = botCall {
+        if (!has("bot-work-settings")) return@botCall null
+        val res = api.get(path("workstreams/settings") + profileQuery(profile), timeoutMs = 20_000) ?: return@botCall null
+        app.hermesconduit.model.parseBotWorkSettings(res)
+    }
+
+    /** `POST /workstreams/settings?profile=` — any subset of policy/max_running/after_restart/… */
+    suspend fun saveBotWorkSettings(
+        profile: String?,
+        patch: JsonObject,
+    ): FeedOp<app.hermesconduit.model.BotWorkSettings> {
+        if (!has("bot-work-settings")) return FeedOp(null, "Work settings aren't available on this host.")
+        if (patch.isEmpty()) return FeedOp(null, "Nothing changed")
+        return try {
+            val res = api.post(path("workstreams/settings") + profileQuery(profile), patch, timeoutMs = 20_000)
+            val st = app.hermesconduit.model.parseBotWorkSettings(res)
+            if (st == null) FeedOp(null, "Unexpected answer from the host") else FeedOp(st, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
+    /** `POST /directory/holds/remove?profile=` {id} (cap `bot-directory`). */
+    suspend fun removeBotHold(profile: String?, entryId: String): FeedOp<String> {
+        if (entryId.isBlank()) return FeedOp(null, "Missing hold id")
+        if (!has("bot-directory")) return FeedOp(null, "Holds aren't available on this host.")
+        return try {
+            val body = buildJsonObject { put("id", entryId) }
+            val res = api.post(path("directory/holds/remove") + profileQuery(profile), body, timeoutMs = 20_000)
+            if (res == null) FeedOp(null, "Unexpected answer from the host")
+            else FeedOp(res.str("removed") ?: entryId, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
+    /** `POST /directory/holds/visibility?profile=` {id, visibility, bots} (cap `bot-directory`). */
+    suspend fun setBotHoldVisibility(
+        profile: String?,
+        entryId: String,
+        visibility: String,
+        bots: List<String>,
+    ): FeedOp<app.hermesconduit.model.BotHold> {
+        if (entryId.isBlank() || visibility.isBlank()) return FeedOp(null, "Missing hold id or visibility")
+        if (!has("bot-directory")) return FeedOp(null, "Holds aren't available on this host.")
+        return try {
+            val body = buildJsonObject {
+                put("id", entryId)
+                put("visibility", visibility)
+                put("bots", buildJsonArray {
+                    if (visibility == "selected") for (b in bots.distinct().take(60)) add(JsonPrimitive(b))
+                })
+            }
+            val res = api.post(path("directory/holds/visibility") + profileQuery(profile), body, timeoutMs = 20_000)
+            val entry = res?.obj("entry")?.let { app.hermesconduit.model.parseBotHold(it) }
+            if (entry == null) FeedOp(null, "Unexpected answer from the host") else FeedOp(entry, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
+    /** `POST /directory/policy` {category, level, bots} (host-wide, cap `bot-directory`). */
+    suspend fun saveBotPolicy(
+        category: String,
+        level: String,
+        bots: List<String>,
+    ): FeedOp<app.hermesconduit.model.BotDirectoryCategory> {
+        if (category.isBlank() || level.isBlank()) return FeedOp(null, "Missing category or level")
+        if (!has("bot-directory")) return FeedOp(null, "Directory policy isn't available on this host.")
+        return try {
+            val body = buildJsonObject {
+                put("category", category)
+                put("level", level)
+                put("bots", buildJsonArray {
+                    if (level == "selected") for (b in bots.distinct().take(60)) add(JsonPrimitive(b))
+                })
+            }
+            val res = api.post(path("directory/policy"), body, timeoutMs = 20_000)
+            val cat = res?.obj("category")?.let { app.hermesconduit.model.parseBotDirectoryCategory(it) }
+            if (cat == null) FeedOp(null, "Unexpected answer from the host") else FeedOp(cat, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
     private companion object {
         const val BASE = "/api/plugins/conduit_push"
     }

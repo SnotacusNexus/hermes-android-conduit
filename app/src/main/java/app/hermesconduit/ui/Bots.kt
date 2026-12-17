@@ -1,5 +1,7 @@
 package app.hermesconduit.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -13,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -21,6 +24,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowBack
@@ -28,6 +32,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
 import androidx.compose.material3.DropdownMenu
@@ -48,11 +53,13 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -60,14 +67,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.ConduitViewModel
+import app.hermesconduit.model.BotCapabilityRow
 import app.hermesconduit.model.BotDirectoryCategory
+import app.hermesconduit.model.BotHold
 import app.hermesconduit.model.BotHolds
 import app.hermesconduit.model.BotPluginState
 import app.hermesconduit.model.BotProfile
 import app.hermesconduit.model.BotSlug
 import app.hermesconduit.model.BotStatus
+import app.hermesconduit.model.BotWorkItem
+import app.hermesconduit.model.BotWorkSettings
 import app.hermesconduit.model.BotWorkSnapshot
 import app.hermesconduit.model.botStatusLine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 // ------------------------------------------------------------------ helpers
 
@@ -636,6 +652,19 @@ private fun NewBotDialog(state: ConduitUiState, vm: ConduitViewModel, onClose: (
 fun BotOverviewScreen(state: ConduitUiState, vm: ConduitViewModel) {
     val name = state.botOverviewName ?: ""
     val bot = state.bots.firstOrNull { it.name == name }
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pickAvatar = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val bytes = runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) vm.setBotAvatar(name, bytes)
+            }
+        }
+    }
+    state.botsAdvanced.editTarget?.let { target ->
+        EditBotDialog(state, vm, target)
+    }
     state.botDeleteTarget?.let { target ->
         AlertDialog(
             onDismissRequest = { vm.cancelDeleteBot() },
@@ -661,6 +690,7 @@ fun BotOverviewScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    TextButton(onClick = { bot?.let { vm.openBotEdit(it) } }, enabled = bot != null) { Text("Edit") }
                     IconButton(onClick = { vm.refreshBotOverview() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
@@ -705,6 +735,44 @@ fun BotOverviewScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         enabled = !state.botBusy,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Text("Chat with " + bot.displayLabel) }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedButton(
+                            onClick = { pickAvatar.launch("image/*") },
+                            enabled = !state.botsAdvanced.avatarBusy,
+                        ) {
+                            Text(
+                                when {
+                                    state.botsAdvanced.avatarBusy -> "Uploading…"
+                                    state.botAvatars[bot.name] != null || bot.hasAvatar -> "Change avatar"
+                                    else -> "Set avatar"
+                                }
+                            )
+                        }
+                        if (state.botAvatars[bot.name] != null || bot.hasAvatar) {
+                            Spacer(Modifier.width(6.dp))
+                            TextButton(
+                                onClick = { vm.clearBotAvatar(bot.name) },
+                                enabled = !state.botsAdvanced.avatarBusy,
+                            ) { Text("Remove avatar") }
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        OutlinedButton(
+                            onClick = { vm.duplicateBot(bot) },
+                            enabled = !state.botBusy && !state.botOverviewName.isNullOrBlank(),
+                        ) { Text(if (state.botBusy) "Duplicating…" else "Duplicate") }
+                    }
+                }
+            }
+            state.botNotice?.let { n ->
+                item(key = "notice") {
+                    Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(n, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
+                        TextButton(onClick = { vm.clearBotNotice() }) { Text("✕") }
+                    }
                 }
             }
             state.botOpError?.let { e ->
@@ -725,11 +793,11 @@ fun BotOverviewScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
             item(key = "details") { BotDetailsSection(state, bot) }
             if ("bot-workstreams" in caps) {
-                item(key = "work") { BotWorkSection(state) }
+                item(key = "work") { BotWorkSection(state, vm, bot) }
             }
             if ("bot-directory" in caps) {
-                item(key = "holds") { BotHoldsSection(state) }
-                item(key = "policy") { BotPolicySection(state) }
+                item(key = "holds") { BotHoldsSection(state, vm, bot) }
+                item(key = "policy") { BotPolicySection(state, vm) }
             }
             if (bot.isDeletable) {
                 item(key = "delete") {
@@ -878,10 +946,23 @@ private fun BotDetailsSection(state: ConduitUiState, bot: BotProfile) {
 }
 
 @Composable
-private fun BotWorkSection(state: ConduitUiState) {
+private fun BotWorkSection(state: ConduitUiState, vm: ConduitViewModel, bot: BotProfile) {
     val w: BotWorkSnapshot? = state.botWork
+    val adv = state.botsAdvanced
+    var sendTarget by remember { mutableStateOf<BotWorkItem?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
+    sendTarget?.let { item -> SendWorkDialog(state, item, vm) { sendTarget = null } }
+    if (showSettings) WorkSettingsDialog(state, vm) { showSettings = false }
     Column(Modifier.fillMaxWidth()) {
-        SectionTitle("Work")
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.weight(1f)) { SectionTitle("Work") }
+            if ("bot-work-settings" in state.capabilities) {
+                TextButton(onClick = {
+                    vm.reloadBotWorkSettings()
+                    showSettings = true
+                }) { Text("Settings") }
+            }
+        }
         when {
             w == null && state.botWorkLoading -> Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -969,6 +1050,40 @@ private fun BotWorkSection(state: ConduitUiState) {
                                 if (doing != null && doing.step.isNotBlank()) {
                                     Text("Step: " + doing.step, style = MaterialTheme.typography.labelSmall)
                                 }
+                                val acts = item.actions.filter { a ->
+                                    a.isNotBlank() && ((a != "approve" && a != "deny") || !item.approvalRequestId.isNullOrBlank())
+                                }
+                                if (acts.isNotEmpty()) {
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(
+                                        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (adv.workBusyRef == item.ref) {
+                                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                            Spacer(Modifier.width(6.dp))
+                                        }
+                                        for (a in acts) {
+                                            TextButton(
+                                                onClick = {
+                                                    when (a) {
+                                                        "send" -> sendTarget = item
+                                                        "approve", "deny" -> vm.botWorkAction(
+                                                            item.ref, a, requestId = item.approvalRequestId
+                                                        )
+                                                        else -> vm.botWorkAction(item.ref, a)
+                                                    }
+                                                },
+                                                enabled = adv.workBusyRef == null || adv.workBusyRef == item.ref,
+                                                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                                    horizontal = 8.dp, vertical = 0.dp
+                                                ),
+                                            ) {
+                                                Text(actionLabel(a), style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                         if (w.work.size > 12) {
@@ -976,7 +1091,7 @@ private fun BotWorkSection(state: ConduitUiState) {
                         }
                     }
                     Text(
-                        "Read-only here — act on work from the bot's chat or the host.",
+                        "Your actions go straight to the workstream, skipping " + bot.displayLabel + "'s model.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 4.dp),
@@ -988,8 +1103,30 @@ private fun BotWorkSection(state: ConduitUiState) {
 }
 
 @Composable
-private fun BotHoldsSection(state: ConduitUiState) {
+private fun BotHoldsSection(state: ConduitUiState, vm: ConduitViewModel, bot: BotProfile) {
     val h: BotHolds? = state.botHolds
+    val adv = state.botsAdvanced
+    var visTarget by remember { mutableStateOf<BotHold?>(null) }
+    var removeTarget by remember { mutableStateOf<BotHold?>(null) }
+    visTarget?.let { e ->
+        HoldVisibilityDialog(state, e, vm) { visTarget = null }
+    }
+    removeTarget?.let { e ->
+        AlertDialog(
+            onDismissRequest = { removeTarget = null },
+            title = { Text("Remove hold?") },
+            text = {
+                Text(
+                    "“" + e.title + "” will be removed from " + bot.displayLabel +
+                        "'s directory. This is metadata only; the files stay where they are."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { removeTarget = null; vm.removeBotHold(e.id) }) { Text("Remove") }
+            },
+            dismissButton = { TextButton(onClick = { removeTarget = null }) { Text("Cancel") } },
+        )
+    }
     Column(Modifier.fillMaxWidth()) {
         SectionTitle("Holds")
         when {
@@ -1052,6 +1189,32 @@ private fun BotHoldsSection(state: ConduitUiState) {
                             if (e.state.isNotBlank()) {
                                 Text(e.state, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (adv.holdBusyId == e.id) {
+                                    CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                }
+                                TextButton(
+                                    onClick = { visTarget = e },
+                                    enabled = adv.holdBusyId == null,
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                        horizontal = 8.dp, vertical = 0.dp
+                                    ),
+                                ) { Text("Visibility", style = MaterialTheme.typography.labelMedium) }
+                                TextButton(
+                                    onClick = { removeTarget = e },
+                                    enabled = adv.holdBusyId == null,
+                                    contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                        horizontal = 8.dp, vertical = 0.dp
+                                    ),
+                                ) {
+                                    Text(
+                                        "Remove",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
                         }
                     }
                     if (h.entries.size > 40) {
@@ -1070,8 +1233,13 @@ private fun BotHoldsSection(state: ConduitUiState) {
 }
 
 @Composable
-private fun BotPolicySection(state: ConduitUiState) {
+private fun BotPolicySection(state: ConduitUiState, vm: ConduitViewModel) {
     val p = state.botPolicy
+    val adv = state.botsAdvanced
+    var editTarget by remember { mutableStateOf<BotDirectoryCategory?>(null) }
+    editTarget?.let { c ->
+        PolicyEditDialog(state, c, vm) { editTarget = null }
+    }
     Column(Modifier.fillMaxWidth()) {
         SectionTitle("Directory policy (host-wide)")
         when {
@@ -1087,10 +1255,22 @@ private fun BotPolicySection(state: ConduitUiState) {
             )
             else -> Column {
                 for (c in p.categories) {
-                    PolicyLine(c)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { PolicyLine(c) }
+                        if (adv.policyBusy) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        } else {
+                            TextButton(
+                                onClick = { editTarget = c },
+                                contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                                    horizontal = 8.dp, vertical = 0.dp
+                                ),
+                            ) { Text("Edit", style = MaterialTheme.typography.labelMedium) }
+                        }
+                    }
                 }
                 Text(
-                    "Read-only here — edit the directory policy on the host.",
+                    "Edits change the host-wide default visibility for every bot.",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp),
@@ -1109,5 +1289,485 @@ private fun PolicyLine(c: BotDirectoryCategory) {
             (if (c.level == "selected" && c.bots.isNotEmpty()) " [" + c.bots.joinToString(", ") + "]" else ""),
         style = MaterialTheme.typography.bodySmall,
         modifier = Modifier.padding(vertical = 2.dp),
+    )
+}
+
+private fun actionLabel(a: String): String =
+    a.replace('_', ' ').replaceFirstChar { it.uppercase() }
+
+@Composable
+private fun ChoiceRow(label: String, options: List<String>, selected: String, onSelect: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            for (o in options) {
+                val on = o == selected
+                TextButton(
+                    onClick = { onSelect(o) },
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        (if (on) "✓ " else "") + o,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (on) FontWeight.Bold else FontWeight.Normal,
+                        color = if (on) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CapToggleList(
+    title: String,
+    rows: List<BotCapabilityRow>,
+    enabled: Set<String>,
+    onChange: (Set<String>) -> Unit,
+) {
+    if (rows.isEmpty()) return
+    val onCount = rows.count { it.name in enabled }
+    Column(Modifier.fillMaxWidth().padding(top = 6.dp)) {
+        Text(
+            "$title ($onCount of ${rows.size} on)",
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+        )
+        for (r in rows) {
+            val on = r.name in enabled
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(
+                    checked = on,
+                    onCheckedChange = { checked -> onChange(if (checked) enabled + r.name else enabled - r.name) },
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(r.name, style = MaterialTheme.typography.bodySmall)
+                    if (r.description.isNotBlank()) {
+                        Text(
+                            r.description,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Edit Bot (`profiles.configure`, §9.3): changed sections only; profile id is immutable. */
+@Composable
+private fun EditBotDialog(state: ConduitUiState, vm: ConduitViewModel, bot: BotProfile) {
+    val d = state.botDetails
+    val adv = state.botsAdvanced
+    var title by remember(bot.name) { mutableStateOf(bot.botTitle ?: "") }
+    var description by remember(bot.name, d?.description) { mutableStateOf(d?.description ?: bot.description) }
+    var soul by remember(bot.name, d?.soul) { mutableStateOf(d?.soul ?: "") }
+    var provider by remember(bot.name, d?.modelProvider) { mutableStateOf(d?.modelProvider ?: bot.provider) }
+    var model by remember(bot.name, d?.modelDefault) { mutableStateOf(d?.modelDefault ?: bot.model) }
+    val initialSkillsOn = remember(d) { d?.skills?.filter { it.enabled }?.map { it.name }?.toSet() ?: emptySet() }
+    var skillsOn by remember(bot.name, d?.skills) { mutableStateOf(initialSkillsOn) }
+    val initialToolsOn = remember(d) { d?.toolsets?.filter { it.enabled }?.map { it.name }?.toSet() ?: emptySet() }
+    var toolsOn by remember(bot.name, d?.toolsets) { mutableStateOf(initialToolsOn) }
+    val initialMcpOn = remember(d) { d?.mcpServers?.filter { it.enabled }?.map { it.name }?.toSet() ?: emptySet() }
+    var mcpOn by remember(bot.name, d?.mcpServers) { mutableStateOf(initialMcpOn) }
+
+    AlertDialog(
+        onDismissRequest = { if (!adv.editBusy) vm.closeBotEdit() },
+        title = { Text("Edit " + bot.displayLabel, maxLines = 1) },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    "Profile id: " + bot.name + " (can't be changed)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Bot title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = description,
+                    onValueChange = { description = it },
+                    label = { Text("Description") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = soul,
+                    onValueChange = { soul = it },
+                    label = { Text("Soul (SOUL.md)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 3,
+                    maxLines = 6,
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = provider,
+                    onValueChange = { provider = it },
+                    label = { Text("Provider (empty = inherit)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = model,
+                    onValueChange = { model = it },
+                    label = { Text("Model (empty = inherit)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (d == null) {
+                    Spacer(Modifier.height(8.dp))
+                    if (state.botDetailsLoading) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Loading skills and toolsets…", style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else {
+                        Text(
+                            "Skills, toolsets and MCP servers aren't available for this bot.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    CapToggleList("Skills", d.skills, skillsOn) { skillsOn = it }
+                    CapToggleList("Toolsets", d.toolsets, toolsOn) { toolsOn = it }
+                    CapToggleList("MCP servers", d.mcpServers, mcpOn) { mcpOn = it }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "Only changed sections are sent. Unchecking every toolset sends an empty list (Hermes default).",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                state.botOpError?.let { e ->
+                    Spacer(Modifier.height(6.dp))
+                    Text(e, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !adv.editBusy,
+                onClick = {
+                    val changedSkills = if (d != null && skillsOn != initialSkillsOn) {
+                        d.skills.map { it.name }.filterNot { it in skillsOn }
+                    } else null
+                    val changedTools = if (d != null && toolsOn != initialToolsOn) toolsOn.toList() else null
+                    val changedMcp = if (d != null && mcpOn != initialMcpOn) mcpOn.toList() else null
+                    vm.saveBotEdit(
+                        bot, title, description, soul, provider, model,
+                        changedSkills, changedTools, changedMcp,
+                    )
+                },
+            ) {
+                if (adv.editBusy) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text("Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { vm.closeBotEdit() }, enabled = !adv.editBusy) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun SendWorkDialog(state: ConduitUiState, item: BotWorkItem, vm: ConduitViewModel, onClose: () -> Unit) {
+    var text by remember(item.ref) { mutableStateOf("") }
+    val busy = state.botsAdvanced.workBusyRef != null
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        title = { Text("Send to " + item.ref) },
+        text = {
+            Column {
+                Text(
+                    "Your words go straight into the workstream's chat, skipping the bot's model.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Message") },
+                    modifier = Modifier.fillMaxWidth(),
+                    minLines = 2,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { vm.botWorkAction(item.ref, "send", text = text); onClose() },
+                enabled = text.isNotBlank() && !busy,
+            ) { Text("Send") }
+        },
+        dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun WorkSettingsDialog(state: ConduitUiState, vm: ConduitViewModel, onClose: () -> Unit) {
+    val adv = state.botsAdvanced
+    val s: BotWorkSettings? = adv.workSettings
+    if (s == null) {
+        AlertDialog(
+            onDismissRequest = onClose,
+            title = { Text("Work settings") },
+            text = {
+                if (adv.workSettingsLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text("Loading work settings…", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    Text(
+                        "Work settings aren't available for this bot (its Conduit plugin is off or the route failed).",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            },
+            confirmButton = { TextButton(onClick = { vm.reloadBotWorkSettings() }) { Text("Retry") } },
+            dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
+        )
+        return
+    }
+    var policy by remember(s) { mutableStateOf(s.policy) }
+    var maxRunning by remember(s) { mutableStateOf(s.maxRunning) }
+    var afterRestart by remember(s) { mutableStateOf(s.afterRestart) }
+    var workstreamApprovals by remember(s) { mutableStateOf(s.workstreamApprovals) }
+    var coordination by remember(s) { mutableStateOf(s.coordination) }
+    var quickSteps by remember(s) { mutableStateOf(s.quickSteps) }
+    AlertDialog(
+        onDismissRequest = { if (!adv.workSettingsBusy) onClose() },
+        title = { Text("Work settings") },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                if (s.unavailable.isNotBlank()) {
+                    Text(
+                        "Unavailable: " + s.unavailable,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                }
+                ChoiceRow("Policy", s.policies, policy) { policy = it }
+                ChoiceRow("Coordination", s.coordinations, coordination) { coordination = it }
+                ChoiceRow("After restart", listOf("continue", "ask"), afterRestart) { afterRestart = it }
+                ChoiceRow(
+                    "Workstream approvals",
+                    listOf("chats", "ask", "off"),
+                    workstreamApprovals,
+                ) { workstreamApprovals = it }
+                ChoiceRow(
+                    "Quick steps (lookups)",
+                    s.quickStepsChoices.map { it.toString() },
+                    quickSteps.toString(),
+                ) { quickSteps = it.toIntOrNull() ?: quickSteps }
+                Column(Modifier.padding(vertical = 3.dp)) {
+                    Text(
+                        "Max running (1..${s.maxRunningLimit})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(
+                            onClick = { if (maxRunning > 1) maxRunning-- },
+                            enabled = maxRunning > 1,
+                        ) { Text("−") }
+                        Text("$maxRunning", style = MaterialTheme.typography.bodyMedium)
+                        TextButton(
+                            onClick = { if (maxRunning < s.maxRunningLimit) maxRunning++ },
+                            enabled = maxRunning < s.maxRunningLimit,
+                        ) { Text("+") }
+                    }
+                }
+                Text(
+                    "Chat approvals (Hermes): " + s.chatApprovals,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(
+                    "Only changed values are sent to the host.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (adv.workSettingsBusy) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Saving…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !adv.workSettingsBusy,
+                onClick = {
+                    val patch = buildJsonObject {
+                        if (policy != s.policy) put("policy", policy)
+                        if (maxRunning != s.maxRunning) put("max_running", maxRunning)
+                        if (afterRestart != s.afterRestart) put("after_restart", afterRestart)
+                        if (workstreamApprovals != s.workstreamApprovals) put("workstream_approvals", workstreamApprovals)
+                        if (coordination != s.coordination) put("coordination", coordination)
+                        if (quickSteps != s.quickSteps) put("quick_steps", quickSteps)
+                    }
+                    if (patch.isNotEmpty()) vm.saveBotWorkSettings(patch)
+                    onClose()
+                },
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onClose, enabled = !adv.workSettingsBusy) { Text("Cancel") }
+        },
+    )
+}
+
+@Composable
+private fun HoldVisibilityDialog(
+    state: ConduitUiState,
+    entry: BotHold,
+    vm: ConduitViewModel,
+    onClose: () -> Unit,
+) {
+    val h = state.botHolds
+    val levels = listOf("private", "selected", "my_bots", "category")
+    var level by remember(entry.id) {
+        mutableStateOf(entry.visibilityOwn.takeIf { it in levels } ?: entry.visibilityLevel)
+    }
+    var picked by remember(entry.id) { mutableStateOf(entry.visibilityBots.toSet()) }
+    val busy = state.botsAdvanced.holdBusyId != null
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        title = { Text("Visibility", maxLines = 1) },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState())) {
+                Text(entry.title, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    "Effective: " + entry.visibilityLevel + " · category: " +
+                        entry.categoryName.ifBlank { entry.category },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ChoiceRow("Who can discover it", levels, level) { level = it }
+                if (level == "selected") {
+                    Text(
+                        "Visible to these bots:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    for (b in h?.bots.orEmpty()) {
+                        val on = b.profile in picked
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = on,
+                                onCheckedChange = { checked ->
+                                    picked = if (checked) picked + b.profile else picked - b.profile
+                                },
+                            )
+                            Text(
+                                b.name + " (" + b.profile + ")",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f).clickable {
+                                    picked = if (on) picked - b.profile else picked + b.profile
+                                },
+                            )
+                        }
+                    }
+                }
+                Text(
+                    "You may widen any hold; category uses the category policy default.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = { vm.setBotHoldVisibility(entry.id, level, picked.toList()); onClose() },
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun PolicyEditDialog(
+    state: ConduitUiState,
+    cat: BotDirectoryCategory,
+    vm: ConduitViewModel,
+    onClose: () -> Unit,
+) {
+    val p = state.botPolicy
+    val levels = p?.levels?.takeIf { it.isNotEmpty() } ?: listOf("private", "selected", "my_bots")
+    var level by remember(cat.category, cat.level) { mutableStateOf(cat.level) }
+    var picked by remember(cat.category, cat.bots) { mutableStateOf(cat.bots.toSet()) }
+    val busy = state.botsAdvanced.policyBusy
+    AlertDialog(
+        onDismissRequest = { if (!busy) onClose() },
+        title = { Text(cat.name.ifBlank { cat.category }, maxLines = 1) },
+        text = {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState())) {
+                Text(
+                    "Host-wide default for every entry in this category" +
+                        (if (cat.sensitive) " (sensitive)" else "") +
+                        ". Default level: " + cat.defaultLevel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                ChoiceRow("Level", levels, level) { level = it }
+                if (level == "selected") {
+                    Text(
+                        "Bots allowed:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    for (b in p?.bots.orEmpty()) {
+                        val on = b.profile in picked
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = on,
+                                onCheckedChange = { checked ->
+                                    picked = if (checked) picked + b.profile else picked - b.profile
+                                },
+                            )
+                            Text(
+                                b.name + " (" + b.profile + ")",
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.weight(1f).clickable {
+                                    picked = if (on) picked - b.profile else picked + b.profile
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = { vm.saveBotPolicy(cat.category, level, picked.toList()); onClose() },
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onClose, enabled = !busy) { Text("Cancel") } },
     )
 }

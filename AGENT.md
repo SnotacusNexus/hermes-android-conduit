@@ -595,26 +595,38 @@ on `botsSupported` = a successful `profiles.list`, never a plugin capability) an
   no roster id → `Create`), `isBotChatTitleCollision` (code 4022 / "already in use"),
   `isShapeRefusal`, `isMissingMethodError` (-32601 → Bot Mode hidden), `BotSlug` (ASCII fold,
   `u<hex>` non-Latin tokens, `[a-z0-9_-]`, max 64, `^[a-z0-9][a-z0-9_-]{0,63}$`). Workstreams
-  (`BotWorkSnapshot`/`BotWorkItem`/`BotWorkCounts`, rows need `ref` + known `kind`), `BotHolds`/
-  `BotHold`/`BotDirectoryPolicy`/`BotDirectoryCategory`, `BotDetails` (+`BotCapabilityRow` from
-  `profiles.describe`), `BotPluginState` (`/profiles/plugin`), `parseWaitingCount`, and the Bots
-  Home status composition `BotStatus` + `botStatusFrom(work, waitingCount)` +
-  `botStatusLine` (needs you → helping → working → agents running → waiting on → idle; rooms and
-  live-step "replying" are deferred).
+  (`BotWorkSnapshot`/`BotWorkItem`/`BotWorkCounts`, rows need `ref` + known `kind`; approval
+  `request_id` parsed), `BotWorkSettings` (`/workstreams/settings`), `BotHolds`/`BotHold`
+  (visibility `level`+`own`+`bots`)/`BotDirectoryPolicy`/`BotDirectoryCategory`, `BotDetails`
+  (description + `soul` + `BotCapabilityRow`s from `profiles.describe`), `BotPluginState`
+  (`/profiles/plugin`), `parseWaitingCount`, and the Bots Home status composition `BotStatus` +
+  `botStatusFrom(work, waitingCount, replying)` + `botStatusLine` (needs you → helping → working →
+  agents running → replying → waiting on → idle; `botReplyingLabel` maps the newest `/live-steps`
+  step of a bot's running chat to "Replying · thinking/tool/…"; rooms remain deferred).
 - `net/ConduitExtras.kt`: bot REST helpers gated on their caps — `botWorkstreams(profile)`,
-  `botWaitingCount(profile)`, `botLiveSteps(profile)` (unused by the UI yet), `botHolds(profile)`,
-  `botPolicy()`, `botPluginState(name)` (`?name=`, never `profile=`), `botTurnOnPlugin(name)`
-  (`POST {name}`, 100 s timeout, returns `FeedOp` so 400/409/501/504 `detail` reaches the UI).
+  `botWaitingCount(profile)`, `botLiveSteps(profile)` (now used for the "replying" pill),
+  `botHolds(profile)`, `botPolicy()`, `botPluginState(name)` (`?name=`, never `profile=`),
+  `botTurnOnPlugin(name)` (`POST {name}`, 100 s timeout, returns `FeedOp` so 400/409/501/504
+  `detail` reaches the UI), and the write helpers: `botWorkAction(profile, ref, action, body)`
+  (`POST /workstreams/{ref}/{action}`), `botWorkSettings(profile)` / `saveBotWorkSettings(profile,
+  patch)` (`GET/POST /workstreams/settings`), `removeBotHold(profile, id)`,
+  `setBotHoldVisibility(profile, id, visibility, bots)`, `saveBotPolicy(category, level, bots)`
+  (all return `FeedOp` with the server's `detail` on refusal).
   They use a `botCall` catcher that does **not** flip the dashboard's `available=false` on a
   per-bot `404 Plugin not found` (that is the normal "plugin off for this bot" state, shown as an
   unavailable line in the overview). `profileQuery` omits `profile` for `default`.
 - `ConduitViewModel.kt`: state `botsSupported`, `showBots`, `bots`, `botsLoading`, `botsError`,
   `botsView` (grid|list), `botNotice`, `botOpError`, `botAvatars`, `botStatuses`,
   `botOverviewName`, `botDetails*`, `botWork*`, `botHolds*`, `botPolicy*`, `botPlugin*`,
-  `botBusy`, `botDeleteTarget`, `currentBotProfile`, `currentBotLabel`. Roster:
+  `botBusy`, `botDeleteTarget`, `currentBotProfile`, `currentBotLabel`, plus
+  `botsAdvanced: BotWorkSettingsUi` (nested data class for the JVM ctor slot cap: `ConduitUiState`
+  at 207/255 params: editTarget/editBusy, avatarBusy, workBusyRef, workSettings*/holdBusyId/
+  policyBusy). Roster:
   `loadBotRoster()` on connect (silent), from `loadSessions()` while unsupported, on Bots open and
   every 20 s while Bots/overview is open and foregrounded (`startBotsPolling`); `profiles.get_asset`
   avatars once per connection; `latest-preview` merged into `previews` for canonical chat ids.
+  `refreshBotStatuses` also fetches `GET /live-steps?profile=` for each visible bot (cap
+  `live-steps`) to compose the "replying" pill.
   Canonical open: `openBotChat(bot)` = one flight per bot (`botOpenFlight`) → `session.list
   {profile, title:"Bot Chat", limit:200, include_hidden:true}` → decision table; create uses
   `session.create {profile, title:"Bot Chat", hidden:true, follow_profile_config:true}` (authority
@@ -625,11 +637,24 @@ on `botsSupported` = a successful `profiles.list`, never a plugin capability) an
   `session.steer`, `slash.exec`, `session.interrupt`, `session.stats`, `commands.catalog`,
   `session.title`, `authorityMutate` rename; background fences/transcript resumes too); the chat
   title shows the bot's display label without writing it; `store.lastSession` is not set from
-  bot chats. Overview: `openBotOverview` loads `profiles.describe`, `/workstreams`, `/directory/holds`,
-  `/directory/policy`, `/profiles/plugin`; `turnOnBotPlugin`; `refreshBotOverview`;
-  `closeBotOverview`. Create: `createBot(name, description, provider, model)` → `profiles.create`
-  (slug from typed name; provider+model pinned only when both filled; `model_set:false` noted;
-  then `POST /profiles/plugin` in the background when `bot-plugin` exists). Delete:
+  bot chats. Overview: `openBotOverview` loads `profiles.describe`, `/workstreams`,
+  `/workstreams/settings`, `/directory/holds`, `/directory/policy`, `/profiles/plugin`;
+  `turnOnBotPlugin`; `refreshBotOverview`; `closeBotOverview`. Create: `createBot(name,
+  description, provider, model)` → `profiles.create` (slug from typed name; provider+model pinned
+  only when both filled; `model_set:false` noted; then `POST /profiles/plugin` in the background
+  when `bot-plugin` exists). Edit: `openBotEdit`/`closeBotEdit`/`saveBotEdit` →
+  `profiles.configure` with only changed sections (description, soul, provider+model pin,
+  `disabled_skills`, `enabled_toolsets`, `enabled_mcp_servers`; bot title edit merges
+  `ui_meta["hermes-bots"]` carrying unknown keys, strips image/pet/chat, sends
+  `ui_meta_expected_revisions`; `applied.ui_meta_conflicts` shown as retry; `confirm_required`
+  surfaced as message). Duplicate: `duplicateBot` → `profiles.create {name:"<name>-N",
+  clone_from, description}` then `profiles.configure` copies ui_meta with title "<title> (copy)"
+  dropping created/hidden/pinned/chat. Avatar: `setBotAvatar(name, bytes)` center-crops to 256×256
+  PNG, base64 data URL ≤2 MB → `profiles.set_asset {name, asset:"avatar", data}`;
+  `clearBotAvatar` sends `clear:true`. Work/Holds/Policy edits: `botWorkAction(ref, action,
+  text?/requestId?/choice?)`, `saveBotWorkSettings(patch)`, `removeBotHold(id)`,
+  `setBotHoldVisibility(id, level, bots)`, `saveBotPolicy(category, level, bots)` (refusal
+  `detail` → `botOpError`, success notices reload affected data). Delete:
   `askDeleteBot` → `deleteBot` → `DELETE /api/profiles/<encoded>` (30 s) with `apiErrorDetail`.
   Everything resets on `disconnect()`.
 - `ui/Bots.kt`: `BotsStrip` (Chats top row), `BotsScreen` (grid of 3 / list toggle, Pinned row +
@@ -637,29 +662,41 @@ on `botsSupported` = a successful `profiles.list`, never a plugin capability) an
   initials on `shownColor` (hsl/#hex parsed client-side), status pill, idle subtitle from
   latest-preview/roster preview/description/"Bot Chat", last-activity time, ⋯ menu Overview/Chat,
   long-press = Overview, New Bot dialog with slug preview & disabled Create until valid),
-  `BotOverviewScreen` (portrait + label + profile id + status, "Chat with <bot>", Conduit plugin
+  `BotOverviewScreen` (portrait + label + profile id + status, "Chat with <bot>", Edit (top bar),
+  Change/Set avatar + Remove avatar + Duplicate, Conduit plugin
   section: On / Off + Turn On when `can_turn_on` / host-steps copy when not / default-profile copy,
   Details: model, description, skills enabled/off, toolsets, MCP servers; Work: policy, counts,
-  work rows with approval/error/result/step; Holds: entries with category/relation/visibility/
-  summary/flag/needs-confirmation; Directory policy: host-wide category levels; Delete bot… with
-  confirm). `ui/ConduitApp.kt`: router `state.botOverviewName != null -> BotOverviewScreen`,
-  `state.showBots -> BotsScreen`; Chats overflow "Bots" gated on `botsSupported`; `BotsStrip`
-  above the search field; Chat overflow "Bot info" when the open chat is a Bot Chat.
+  work rows with approval/error/result/step + action chips for `actions` (Send dialog for `send`,
+  Approve/Deny with `request_id`, other allowed actions one tap) + Settings dialog editing
+  policy/coordination/after_restart/workstream_approvals/quick_steps/max_running (changed values
+  only); Holds: entries with category/relation/visibility/summary/flag/needs-confirmation +
+  Visibility dialog (private/selected/my_bots/category with bot multi-select) + Remove confirm;
+  Directory policy: host-wide category levels with Edit dialog (level + selected bots); Delete
+  bot… with confirm). `EditBotDialog` edits title, description, soul, provider/model, skills,
+  toolsets and MCP toggles (only changed sections; profile id read-only). `ui/ConduitApp.kt`:
+  router `state.botOverviewName != null -> BotOverviewScreen`, `state.showBots -> BotsScreen`;
+  Chats overflow "Bots" gated on `botsSupported`; `BotsStrip` above the search field; Chat
+  overflow "Bot info" when the open chat is a Bot Chat.
 - Verified on the phone (`hermes-web.gophernuttz.us`): roster (6 bots, avatars), Bot Chat opens for
   `analyst` and `default` with profile-scoped resume (model resolved per profile), overview shows
-  plugin Off + Turn On for analyst and Work/Holds data for default, policy table, New Bot dialog.
-- Deferred (not in this slice): Bots Home rooms/live-steps "replying" + live session registry (only
-  workstream counts + waiting count are composed); `/workstreams/{ref}/{action}` actions, work
-  settings (`/workstreams/settings`), voice adopt/call-ended; holds remove/visibility and policy
-  edit (read-only UI); edit bot (`profiles.configure` ui_meta/description/soul/skills/toolsets/MCP
-  or CAS retry), duplicate bot, avatar upload/clear (`profiles.set_asset`), bot section/category
-  editing, local bot order/categories sync (`bots.order`/`bots.categories`); create writes no
-  `ui_meta` title/soul/color and no `clone_from` choice (fresh profile, display label = slug);
-  Bot Chat hygiene filter on ordinary chat lists (modern gateways hide the row server-side);
+  plugin Off + Turn On for analyst and Work/Holds data for default, policy table, New Bot dialog;
+  slice #13 verified read-only: overview renders Edit / Change avatar / Remove avatar / Duplicate /
+  Work Settings; Edit Bot dialog and Policy Edit dialog open and cancel; Work settings dialog shows
+  live values (lookups / ask / continue / chats / 5 / max 4); Holds empty + full directory policy
+  rows render; no FATAL in logcat.
+- Deferred (not in this slice): Bots Home rooms + live session registry (only workstream counts +
+  waiting count + `/live-steps` "replying" inferred per visible bot; no WS session registry index,
+  no in-room status); voice adopt/call-ended (`POST /workstreams/adopt|call-ended`); model change
+  `confirm_expensive_model` resend (currently `confirm_required` message is surfaced and the edit
+  can be retried after the model is confirmed in Hermes); bot section/category editing, local bot
+  order/categories sync (`bots.order`/`bots.categories`); create writes no `ui_meta`
+  title/soul/color and no `clone_from` choice (fresh profile, display label = slug); Bot Chat
+  hygiene filter on ordinary chat lists (modern gateways hide the row server-side);
   `workstream_sessions` filtering out of the chat list; overview Artifacts row (artifacts screen
   exists, not embedded in the overview); non-authority `session.create` with `inline_images` etc.;
   open-flight join for a second tap on the same bot while the first is in flight (second tap is
-  ignored, not joined).
+  ignored, not joined); workstream coordination/question `answer` dialog (model supports the
+  call but only ref actions from `work` rows are rendered).
 
 ## Group Rooms / Group Chats (Android)
 
