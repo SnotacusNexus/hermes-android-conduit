@@ -156,7 +156,7 @@ reconnect + watchdog path is already what keeps the app reachable. Ops to expose
 - **Recovery / sideload** and anything before Android boots; **first install** when Conduit is not yet on the device.
 - **A bootlooping Magisk module**: `magisk --remove-modules` runs via adb (or volume-key safe mode) when the app cannot start — the device still boots, the app may not.
 - **Bricked / non-booting / kernel panic**, `dmesg` from early boot, ramdisk/UKI-style work, `fastboot getvar`.
-- **Play Integrity / attestation verdicts**: a root-hiding question, not a channel question; this device already fails all verdicts and adding a remote shell does not change that (and should not be "fixed" by the agent).
+- **Play Integrity / attestation verdicts**: a root-hiding question, not a channel question — see §9 (stealth ops group) for the root-hiding management that does belong to the device agent.
 - **Factory reset / `wipe`** — do not expose even over root; the vendor precedent is Gemini refusing factory reset, PIN change, and accessibility-permission grants (see §6).
 - **`adb root` / `remount`** is covered by Magisk `su`; system-server `cmd`/`dumpsys` are available through `su -c` while the app lives, not when it is dead.
 
@@ -338,8 +338,8 @@ that is the correct failure mode.
 **What NOT to build:** a local LLM agent on the phone; a full unattended GUI-agent loop (SOTA is
 ~66–73% on benchmarks; keep a human in the loop and let the host LLM do the planning); a Tasker
 replacement; an inbound public server on the phone; anything that touches bootloader/factory
-reset/PIN/accessibility grants; Play Integrity tampering (root verdicts are Alpha's existing state,
-not something the agent should manage); always-on screen recording.
+reset/PIN/accessibility grants (root-hiding management is explicitly in scope — see §9); always-on
+screen recording.
 
 **Unknowns to spike first:**
 1. WS vs long-poll round-trip and screenshot payload latency on cellular; PNG size (1080×2400) vs
@@ -360,3 +360,52 @@ reusing the pc_control model and the app's socket/FGS/updater), not as an on-dev
 It fixes the adb unreliability that is costing real time, and it turns the phone-data work already
 half-built for iOS into something Hermes can actually use on this rooted Moto. Keep adb for
 boot/recovery only; everything in the daily loop goes over the app's own socket.
+
+
+---
+
+## 9. Root stealth manager — the device agent as an active Magisk / root-hiding manager
+
+Owner direction (2026-12-17): whether a phone is rooted is nobody's business but its owner's — the
+carrier, banking apps and other apps do not need to know. So the device agent doubles as an *active
+stealth manager*: it reads and maintains the root-hiding stack on demand and can react when an app
+has cached a "rooted" verdict. Everything in this group runs through the same device channel and the
+same consent rules, is root-gated, and is audited.
+
+**What the phone has today** (measured): Magisk 30.7 (MAGISKSU) — 33 modules incl. Zygisk, LSPosed,
+Shamiko v1.2.1, Zygisk Assistant v2.1.4, sensitive_props v3, MagiskHidePropsConf, Tricky Store
+v1.4.1, Yurikey v3.0.6 (disabled), Play Integrity Fork; DenyList populated (~851 targets incl. 15
+banking apps, enforce off = Shamiko blacklist mode); Magisk app is hidden; Tricky Store currently
+feeds a revoked software keybox, so attestation-backed checks report compromised.
+
+**Ops to expose** (each a `conduit_phone_device` op, names provisional):
+
+| Op | What it does | How (su) |
+|---|---|---|
+| `stealth.status` | One-call report: Magisk version/denylist state, hidden Manager?, Zygisk on, Shamiko mode, Zygisk Assistant, Tricky Store keybox validity, PIF config digest, sensitive_props set, listed modules enabled/disabled | read `/data/adb/magisk.db` (sqlite), `/data/adb/modules/*`, `/data/adb/shamiko/*`, `/data/adb/tricky_store/*` |
+| `stealth.denylist ls/add/rm` | Read / edit the Magisk DenyList (per-app toggles, multi-process `pkg:process` entries) | `magisk --denylist ls/add/rm` (or sqlite on magisk.db) |
+| `stealth.module enable/disable` | Toggle a Magisk module without a GUI (e.g. PIF, Shamiko, Tricky Store); reboot flagged when required | create/remove `disable` file in `/data/adb/modules/<id>/` |
+| `stealth.hide_manager` | Check / toggle Magisk Manager's own hidden state | `magisk --sqlite` / read settings |
+| `stealth.app_reset <pkg>` | For an app that cached a root verdict: `pm clear` (+ optionally force-stop), then relaunch if given | `pm clear <pkg>`, `am force-stop <pkg>`, `monkey -p <pkg> 1` |
+| `stealth.verify` | Run/read a Play Integrity check after changes (the Play Integrity checker app on the phone, or a tiny probe) and report verdicts | launch the checker app + screenshot, or read its result |
+| `stealth.keybox` | Inspect Tricky Store keybox status / swap the keybox file (owner-supplied), report attestation result | `/data/adb/tricky_store/keybox.xml`, `target.txt` |
+| `stealth.props` | Review/set `sensitive_props` / PIF spoof fields (fingerprint, security patch, model) | `/data/adb/modules/*/` prop files |
+| `stealth.pif_refresh` | Refresh Play Integrity Fork's config/cache after a module or keybox change | PIF's action script / module dir |
+| `stealth.third_party` | Run a third-party helper's action if the owner wants (installed Magisk module `action.sh`, etc. — "apps like Lucky" do the same job the native ops do) | module `action.sh` / `service.sh` |
+
+**Design rules for the stealth group**
+- Default **off**: the whole root-stealth group is a separate per-capability opt-in (`device-stealth`)
+  from plain shell/screenshot; every destructive step (`app_reset`, `pm clear`, keybox swap) asks on
+  the phone (Allow / Don't Allow sheet + notification action) — same pattern as `pc_control`.
+- **Report first, change second**: `stealth.status` / `stealth.verify` are read-only and cheap; the
+  agent states what it found (e.g. "Tricky Store keybox revoked → BASIC/DEVICE/STRONG all red") before
+  proposing a change.
+- Never touch: bootloader lock state, factory reset, PIN/lockscreen, accessibility grants — the
+  same vendor-precedent lines from §6/§7.
+- Everything audited (op, args, before/after digest) in the device store; the on-screen bar says
+  "Hermes is managing root hiding" with Stop.
+- Stealth ops only manage the owner's own modules — they do not patch other apps' data or forge
+  attestation responses in transit.
+
+**Phasing**: this lands after Phase 1 (the channel + adb-equivalent ops), as **Phase 2b** — the
+`stealth.*` ops group; it can reuse `shell`, `screencap` and the audit/approval plumbing.
