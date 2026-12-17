@@ -158,6 +158,8 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showWorkspace -> WorkspaceScreen(state, vm)
                 state.showLocalLive -> LocalLiveScreen(state, vm)
                 state.showPulse -> PulseScreen(state, vm)
+                state.showTasks -> TasksScreen(state, vm)
+                state.showInbox -> InboxScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
@@ -334,6 +336,19 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             DropdownMenuItem(
                                 text = { Text("Local Live call") },
                                 onClick = { menu = false; vm.openLocalLive() },
+                            )
+                        }
+                        if (state.kanbanAvailable) {
+                            DropdownMenuItem(
+                                text = { Text("Tasks") },
+                                onClick = { menu = false; vm.openTasks() },
+                            )
+                        }
+                        if ("feeds" in state.capabilities) {
+                            val unread = state.feeds.sumOf { it.unread }
+                            DropdownMenuItem(
+                                text = { Text(if (unread > 0) "Inbox ($unread unread)" else "Inbox") },
+                                onClick = { menu = false; vm.openInbox() },
                             )
                         }
                         if ("pulse" in state.capabilities && "pulse_feed" in state.capabilities) {
@@ -612,6 +627,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             vm.clearSharedText()
         }
     }
+    LaunchedEffect(state.current?.id, state.capabilities) {
+        vm.loadChatKanbanTasks()
+    }
     LaunchedEffect(state.pendingDraft) {
         state.pendingDraft?.let { t ->
             draft = t
@@ -719,6 +737,18 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 DropdownMenuItem(
                                     text = { Text("Side question…") },
                                     onClick = { chatMenu = false; vm.openSideQuestion() },
+                                )
+                            }
+                            if (state.kanbanAvailable) {
+                                DropdownMenuItem(
+                                    text = { Text("Tasks") },
+                                    onClick = { chatMenu = false; vm.openTasks() },
+                                )
+                            }
+                            if ("feeds" in state.capabilities) {
+                                DropdownMenuItem(
+                                    text = { Text("Inbox") },
+                                    onClick = { chatMenu = false; vm.openInbox() },
                                 )
                             }
                         }

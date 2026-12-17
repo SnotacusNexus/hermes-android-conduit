@@ -20,6 +20,26 @@ import java.util.concurrent.TimeUnit
 
 class ApiException(val status: Int, message: String) : Exception("HTTP $status: $message")
 
+private val API_ERR_JSON = Json { ignoreUnknownKeys = true; isLenient = true }
+
+/**
+ * User-facing message out of an [ApiException]: FastAPI `{"detail":"…"}` (Kanban/feeds refusals
+ * like 400/409 are meant to be shown verbatim) or a Feeds `{"detail":"…","code":"…"}`, falling
+ * back to the raw body. `ApiException.message` is `"HTTP <status>: <body>"`.
+ */
+fun apiErrorDetail(e: ApiException): String {
+    val raw = e.message ?: return "HTTP ${e.status}"
+    val body = raw.substringAfter("HTTP ${e.status}: ", raw).trim()
+    val obj = runCatching { API_ERR_JSON.parseToJsonElement(body) as? JsonObject }.getOrNull()
+        ?: return body.ifBlank { "HTTP ${e.status}" }
+    val detail = obj["detail"]
+    val text = when (detail) {
+        is JsonPrimitive -> detail.content
+        else -> null
+    }
+    return text?.takeIf { it.isNotBlank() } ?: body.ifBlank { "HTTP ${e.status}" }
+}
+
 class RpcException(message: String) : Exception(message)
 
 class BinaryResponse(val bytes: ByteArray, val contentType: String?)
@@ -70,6 +90,17 @@ class HermesApi(baseUrl: String, private val token: String) {
         // OkHttp's newWebSocket() dials the plain http(s) URL and performs the upgrade
         // itself; a ws:// or wss:// scheme is rejected with "unexpected scheme".
         return httpUrl("/api/ws").newBuilder().addQueryParameter("ticket", ticket).build().toString()
+    }
+
+    /**
+     * WebSocket URL for an arbitrary plugin path (e.g. `/api/plugins/kanban/events`), with the
+     * single-use `ticket` and extra query params (`board`, `since`). Dial it with
+     * `api.client.newWebSocket(...)` like the other plugin sockets.
+     */
+    fun wsPathUrl(path: String, ticket: String, params: Map<String, String> = emptyMap()): String {
+        val b = httpUrl(path).newBuilder().addQueryParameter("ticket", ticket)
+        for ((k, v) in params) b.addQueryParameter(k, v)
+        return b.build().toString()
     }
 
     private fun Request.Builder.auth(): Request.Builder = apply {
@@ -138,6 +169,11 @@ class HermesApi(baseUrl: String, private val token: String) {
 
     suspend fun put(path: String, body: JsonObject, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(httpUrl(path)).put(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
+        executeJson(req, timeoutMs)
+    }
+
+    suspend fun patch(path: String, body: JsonObject, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(httpUrl(path)).patch(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
         executeJson(req, timeoutMs)
     }
 

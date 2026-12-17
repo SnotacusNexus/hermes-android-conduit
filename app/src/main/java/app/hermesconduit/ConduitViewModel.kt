@@ -19,13 +19,20 @@ import app.hermesconduit.model.ArtifactItem
 import app.hermesconduit.model.ArtifactPin
 import app.hermesconduit.model.CardAction
 import app.hermesconduit.model.ChatDoneMark
+import app.hermesconduit.model.ChatKanbanTask
 import app.hermesconduit.model.ChatLiveWork
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.ContextBaseline
+import app.hermesconduit.model.Feed
+import app.hermesconduit.model.FeedListener
+import app.hermesconduit.model.FeedReport
 import app.hermesconduit.model.GitBranches
 import app.hermesconduit.model.GitDiff
 import app.hermesconduit.model.GitLog
 import app.hermesconduit.model.GitStatus
+import app.hermesconduit.model.KanbanBoard
+import app.hermesconduit.model.KanbanBoardMeta
+import app.hermesconduit.model.KanbanTaskDetail
 import app.hermesconduit.model.LatestPreview
 import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.MutedChat
@@ -72,6 +79,7 @@ import app.hermesconduit.audio.LocalLivePlayer
 import app.hermesconduit.net.ConduitExtras
 import app.hermesconduit.net.AppUpdater
 import app.hermesconduit.net.UpdateRelease
+import app.hermesconduit.net.ConduitKanban
 import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
@@ -396,6 +404,37 @@ data class ConduitUiState(
     val pulseUndo: PulseUndo? = null,
     /** Text Do it / Ask (or share) leaves in the chat composer; ChatScreen consumes it once. */
     val pendingDraft: String? = null,
+    // ---- Tasks / Kanban (docs/CONTRACT_TASKS_FEEDS.md §2-§6) ----
+    val showTasks: Boolean = false,
+    /** False once the Kanban plugin answers 404/405/501 on GET /boards (Tasks entry hides). */
+    val kanbanAvailable: Boolean = true,
+    val kanbanBoards: List<KanbanBoardMeta> = emptyList(),
+    val kanbanBoardSlug: String? = null,
+    val kanbanBoard: KanbanBoard? = null,
+    val kanbanBoardLoading: Boolean = false,
+    val kanbanTaskDetail: KanbanTaskDetail? = null,
+    val kanbanTaskDetailId: String? = null,
+    val kanbanDetailLoading: Boolean = false,
+    val kanbanBusy: Boolean = false,
+    val kanbanError: String? = null,
+    val kanbanChatTasks: List<ChatKanbanTask> = emptyList(),
+    val kanbanChatTasksSupported: Boolean = true,
+    // ---- Inbox / Feeds (docs/CONTRACT_TASKS_FEEDS.md §7; feeds-only on this host) ----
+    val showInbox: Boolean = false,
+    /** "feeds" (feed list) or "reports" (reports list for a feed / All unread). */
+    val feedView: String = "feeds",
+    val feeds: List<Feed> = emptyList(),
+    val feedsLoading: Boolean = false,
+    val feedListener: FeedListener? = null,
+    val feedReports: List<FeedReport> = emptyList(),
+    val feedReportsNext: String? = null,
+    val feedReportsLoading: Boolean = false,
+    val feedReportsMore: Boolean = false,
+    val feedReportsFeedId: String? = null,
+    val feedReportsUnreadOnly: Boolean = false,
+    val feedReport: FeedReport? = null,
+    val feedBusy: Boolean = false,
+    val feedError: String? = null,
     // ---- in-app update (download portal) ----
     val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
@@ -619,6 +658,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var pulseSeenMarked: Boolean = false
     private var extras: ConduitExtras? = null
     private var surfaces: ConduitSurfaces? = null
+    private var kanban: ConduitKanban? = null
+    private var kanbanPollJob: Job? = null
+    private var feedsPollJob: Job? = null
     private var terminalSocket: PluginTerminalSocket? = null
     private var terminalEnd: Int = 0
     private var liveJob: Job? = null
@@ -705,6 +747,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 extras = extrasClient
                 surfaces = ConduitSurfaces(api, extrasClient)
                 pulse = PulseClient(api, extrasClient)
+                kanban = ConduitKanban(api)
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client
@@ -741,6 +784,20 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     _state.update { it.copy(capabilities = caps) }
                     if (caps.isNotEmpty()) refreshChatExtras()
                     if (caps.contains("board-checklists")) _state.value.current?.id?.let { loadChecklistTicks(it) }
+                    if (caps.contains("feeds")) loadFeeds(silent = true)
+                }
+                launch {
+                    // Probe the Kanban plugin (no conduit_push cap): GET /boards 404/405/501 hides Tasks.
+                    val kb = kanban
+                    if (kb != null) {
+                        val res = kb.boards()
+                        _state.update {
+                            it.copy(
+                                kanbanAvailable = kb.available,
+                                kanbanBoards = res?.boards ?: it.kanbanBoards,
+                            )
+                        }
+                    }
                 }
                 loadSessions()
             } catch (e: Exception) {
@@ -755,9 +812,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         rpc = null
         stopLivePolling()
         stopPulsePolling()
+        stopTasksPolling()
+        stopFeedsPolling()
         extras = null
         surfaces = null
         pulse = null
+        kanban = null
         terminalSocket?.close()
         terminalSocket = null
         stopConnectionService()
@@ -779,6 +839,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 showPulse = false, pulseFeed = null, pulseState = null, pulseLearned = null,
                 pulseLeftOut = emptyList(), pulseMemory = emptyList(), pulseError = null,
                 pulseUndo = null, pulseBusy = false, pendingDraft = null,
+                showTasks = false, kanbanAvailable = true, kanbanBoards = emptyList(),
+                kanbanBoardSlug = null, kanbanBoard = null, kanbanBoardLoading = false,
+                kanbanTaskDetail = null, kanbanTaskDetailId = null, kanbanDetailLoading = false,
+                kanbanBusy = false, kanbanError = null, kanbanChatTasks = emptyList(),
+                kanbanChatTasksSupported = true,
+                showInbox = false, feedView = "feeds", feeds = emptyList(), feedsLoading = false,
+                feedListener = null, feedReports = emptyList(), feedReportsNext = null,
+                feedReportsLoading = false, feedReportsMore = false, feedReportsFeedId = null,
+                feedReportsUnreadOnly = false, feedReport = null, feedBusy = false, feedError = null,
                 pagePreview = null, mediaDataUrl = null, wsFile = null, wsGitDiff = null,
             )
         }
@@ -4430,6 +4499,657 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         if (!inForeground) {
             val text = e.content ?: e.text
             if (!text.isNullOrBlank()) notify("Hermes replied", text.take(200), 1003)
+        }
+    }
+
+    // ======================================================================
+    // Tasks / Kanban (docs/CONTRACT_TASKS_FEEDS.md): /api/plugins/kanban/* belongs to Hermes'
+    // own dashboard plugin — no conduit_push capability gate. Reachability is probed with
+    // GET /boards; 404/405/501 flips kanbanAvailable=false and the Tasks entry hides. Polling
+    // fallback mirrors iOS: board every 8 s, open task detail every 4 s (no WS stream yet).
+    // ======================================================================
+
+    fun openTasks() {
+        _state.update { it.copy(showTasks = true, kanbanError = null) }
+        val st = _state.value
+        if (st.kanbanBoards.isEmpty()) {
+            loadKanbanBoards()
+        } else if (st.kanbanBoard == null) {
+            loadKanbanBoard()
+        }
+        loadChatKanbanTasks()
+        startTasksPolling()
+    }
+
+    fun closeTasks() {
+        stopTasksPolling()
+        _state.update {
+            it.copy(
+                showTasks = false,
+                kanbanTaskDetail = null,
+                kanbanTaskDetailId = null,
+                kanbanDetailLoading = false,
+                kanbanBusy = false,
+                kanbanError = null,
+            )
+        }
+    }
+
+    fun clearKanbanError() = _state.update { it.copy(kanbanError = null) }
+
+    fun refreshTasks() {
+        loadKanbanBoards()
+        _state.value.kanbanTaskDetailId?.let { loadKanbanTask(it) }
+        loadChatKanbanTasks()
+    }
+
+    private fun startTasksPolling() {
+        kanbanPollJob?.cancel()
+        kanbanPollJob = viewModelScope.launch {
+            var tick = 0
+            while (isActive) {
+                delay(4_000)
+                val st = _state.value
+                if (!st.showTasks || !st.connected) break
+                if (!inForeground || st.kanbanBusy) continue
+                tick++
+                val detailId = st.kanbanTaskDetailId
+                if (detailId != null) loadKanbanTask(detailId, silent = true)
+                if (tick % 2 == 0) loadKanbanBoard()
+            }
+        }
+    }
+
+    private fun stopTasksPolling() {
+        kanbanPollJob?.cancel()
+        kanbanPollJob = null
+    }
+
+    fun loadKanbanBoards() {
+        val k = kanban ?: return
+        viewModelScope.launch {
+            if (_state.value.kanbanBoard == null) _state.update { it.copy(kanbanBoardLoading = true) }
+            val res = k.boards()
+            if (res == null) {
+                _state.update { it.copy(kanbanBoardLoading = false, kanbanAvailable = k.available) }
+                return@launch
+            }
+            val boards = res.boards
+            val st = _state.value
+            val selected = st.kanbanBoardSlug?.takeIf { slug -> boards.any { it.slug == slug } }
+                ?: res.current?.takeIf { c -> boards.any { it.slug == c } }
+                ?: boards.firstOrNull()?.slug
+            val changed = selected != null && selected != st.kanbanBoardSlug
+            _state.update {
+                it.copy(
+                    kanbanBoards = boards,
+                    kanbanBoardSlug = selected,
+                    kanbanAvailable = k.available,
+                    kanbanBoardLoading = false,
+                    kanbanBoard = if (changed) null else it.kanbanBoard,
+                )
+            }
+            if (selected != null && (changed || _state.value.kanbanBoard == null)) loadKanbanBoard(selected)
+        }
+    }
+
+    fun selectKanbanBoard(slug: String) {
+        val st = _state.value
+        if (st.kanbanBoardSlug == slug && st.kanbanBoard != null) return
+        _state.update {
+            it.copy(
+                kanbanBoardSlug = slug,
+                kanbanBoard = null,
+                kanbanBoardLoading = true,
+                kanbanTaskDetail = null,
+                kanbanTaskDetailId = null,
+                kanbanError = null,
+            )
+        }
+        loadKanbanBoard(slug)
+    }
+
+    fun loadKanbanBoard(slugOverride: String? = null) {
+        val k = kanban ?: return
+        val slug = slugOverride ?: _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            if (_state.value.kanbanBoard == null) _state.update { it.copy(kanbanBoardLoading = true) }
+            val b = k.board(slug)
+            val cur = _state.value
+            if (b != null && cur.kanbanBoardSlug == slug) {
+                _state.update {
+                    it.copy(kanbanBoard = b, kanbanBoardLoading = false, kanbanAvailable = k.available)
+                }
+            } else {
+                _state.update {
+                    if (it.kanbanBoardSlug == slug) it.copy(kanbanBoardLoading = false, kanbanAvailable = k.available)
+                    else it.copy(kanbanAvailable = k.available)
+                }
+            }
+        }
+    }
+
+    fun openKanbanTask(taskId: String) {
+        _state.update { it.copy(kanbanTaskDetailId = taskId, kanbanTaskDetail = null, kanbanError = null) }
+        loadKanbanTask(taskId)
+    }
+
+    fun closeKanbanTask() {
+        _state.update {
+            it.copy(kanbanTaskDetail = null, kanbanTaskDetailId = null, kanbanDetailLoading = false, kanbanError = null)
+        }
+    }
+
+    fun loadKanbanTask(taskId: String, silent: Boolean = false) {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            if (!silent) _state.update { it.copy(kanbanDetailLoading = true) }
+            val d = k.task(slug, taskId)
+            val cur = _state.value
+            if (d != null) {
+                if (cur.kanbanTaskDetailId == taskId) {
+                    _state.update {
+                        it.copy(kanbanTaskDetail = d, kanbanDetailLoading = false, kanbanAvailable = k.available)
+                    }
+                }
+            } else {
+                _state.update {
+                    if (it.kanbanTaskDetailId == taskId) it.copy(kanbanDetailLoading = false, kanbanAvailable = k.available)
+                    else it.copy(kanbanAvailable = k.available)
+                }
+            }
+        }
+    }
+
+    fun createKanbanTask(title: String, bodyText: String?, status: String? = null, onDone: (Boolean) -> Unit = {}) {
+        val k = kanban ?: return onDone(false)
+        val slug = _state.value.kanbanBoardSlug
+        val t = title.trim()
+        if (t.isEmpty()) {
+            _state.update { it.copy(kanbanError = "A task needs a title") }
+            return onDone(false)
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val payload = buildJsonObject {
+                put("title", t)
+                if (!bodyText.isNullOrBlank()) put("body", bodyText)
+            }
+            val res = k.createTask(slug, payload)
+            val created = res.value
+            if (res.error != null || created == null) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't create the task",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                onDone(false)
+                return@launch
+            }
+            var warning: String? = null
+            if (status != null && status != created.status) {
+                val moved = k.patchTask(slug, created.id, buildJsonObject { put("status", status) })
+                if (moved.error != null) warning = "Task was created but could not move to $status: ${moved.error}"
+            }
+            _state.update { it.copy(kanbanBusy = false, kanbanError = warning, kanbanAvailable = k.available) }
+            loadKanbanBoard(slug)
+            onDone(true)
+        }
+    }
+
+    /** PATCH one task with only the changed keys; 400/409 `detail` strings land in kanbanError verbatim. */
+    fun editKanbanTask(taskId: String, patch: JsonObject, onDone: (Boolean) -> Unit = {}) {
+        val k = kanban ?: return onDone(false)
+        if (patch.isEmpty()) return onDone(true)
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.patchTask(slug, taskId, patch)
+            if (res.error != null) {
+                _state.update {
+                    it.copy(kanbanBusy = false, kanbanError = res.error, kanbanAvailable = k.available)
+                }
+                onDone(false)
+                return@launch
+            }
+            _state.update { it.copy(kanbanBusy = false, kanbanAvailable = k.available) }
+            loadKanbanBoard(slug)
+            if (_state.value.kanbanTaskDetailId == taskId) loadKanbanTask(taskId)
+            onDone(true)
+        }
+    }
+
+    fun deleteKanbanTask(taskId: String, onDone: (Boolean) -> Unit = {}) {
+        val k = kanban ?: return onDone(false)
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.deleteTask(slug, taskId)
+            if (res.error != null || res.value != true) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't delete the task",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                onDone(false)
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanTaskDetail = null,
+                    kanbanTaskDetailId = null,
+                    kanbanDetailLoading = false,
+                )
+            }
+            loadKanbanBoard(slug)
+            onDone(true)
+        }
+    }
+
+    fun commentKanbanTask(taskId: String, bodyText: String, onDone: (Boolean) -> Unit = {}) {
+        val k = kanban ?: return onDone(false)
+        val t = bodyText.trim()
+        if (t.isEmpty()) return onDone(false)
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.addComment(slug, taskId, t, "conduit")
+            if (res.error != null) {
+                _state.update {
+                    it.copy(kanbanBusy = false, kanbanError = res.error, kanbanAvailable = k.available)
+                }
+                onDone(false)
+                return@launch
+            }
+            _state.update { it.copy(kanbanBusy = false, kanbanAvailable = k.available) }
+            loadKanbanTask(taskId)
+            loadKanbanBoard(slug)
+            onDone(true)
+        }
+    }
+
+    /** Chat's Kanban tasks line (`GET /sessions/kanban-tasks?session_id=`, cap `chat-kanban-tasks`). */
+    fun loadChatKanbanTasks() {
+        val e = extras ?: return
+        val sid = _state.value.current?.id ?: return
+        if (!e.has("chat-kanban-tasks")) return
+        viewModelScope.launch {
+            val res = e.chatKanbanTasks(sid)
+            if (res == null) return@launch
+            _state.update { st ->
+                if (st.current?.id != sid) st
+                else st.copy(kanbanChatTasks = res.tasks, kanbanChatTasksSupported = res.supported)
+            }
+        }
+    }
+
+    /** Tap on a chat's task (Tasks screen "This chat" section or chat menu): open it on its board. */
+    fun openChatKanbanTask(task: ChatKanbanTask) {
+        _state.update {
+            it.copy(
+                showTasks = true,
+                kanbanError = null,
+                kanbanBoardSlug = task.board,
+                kanbanBoard = if (it.kanbanBoardSlug == task.board) it.kanbanBoard else null,
+                kanbanTaskDetailId = task.id,
+                kanbanTaskDetail = null,
+            )
+        }
+        startTasksPolling()
+        loadKanbanBoard(task.board)
+        loadKanbanTask(task.id)
+    }
+
+    // ======================================================================
+    // Inbox / Feeds (docs/CONTRACT_TASKS_FEEDS.md §7): conduit_push `/feeds*` gated on the
+    // `feeds` capability. `inbox.list` is -32601 on this host, so the Inbox is feeds-only.
+    // ======================================================================
+
+    fun openInbox() {
+        _state.update {
+            it.copy(
+                showInbox = true,
+                feedError = null,
+                feedReport = null,
+                feedView = "feeds",
+                feedReportsFeedId = null,
+                feedReportsUnreadOnly = false,
+            )
+        }
+        loadFeeds()
+        startFeedsPolling()
+    }
+
+    fun closeInbox() {
+        stopFeedsPolling()
+        _state.update {
+            it.copy(
+                showInbox = false,
+                feedReport = null,
+                feedError = null,
+                feedView = "feeds",
+                feedReportsFeedId = null,
+                feedReports = emptyList(),
+                feedReportsNext = null,
+            )
+        }
+    }
+
+    fun clearFeedError() = _state.update { it.copy(feedError = null) }
+
+    private fun startFeedsPolling() {
+        feedsPollJob?.cancel()
+        feedsPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(60_000)
+                val st = _state.value
+                if (!st.showInbox || !st.connected) break
+                if (!inForeground) continue
+                loadFeeds(silent = true)
+            }
+        }
+    }
+
+    private fun stopFeedsPolling() {
+        feedsPollJob?.cancel()
+        feedsPollJob = null
+    }
+
+    fun loadFeeds(silent: Boolean = false) {
+        val e = extras ?: return
+        if (!e.has("feeds")) return
+        viewModelScope.launch {
+            if (!silent) _state.update { it.copy(feedsLoading = true) }
+            val listing = e.feeds()
+            if (listing == null) {
+                _state.update { it.copy(feedsLoading = false) }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    feeds = listing.feeds,
+                    feedListener = listing.listener ?: it.feedListener,
+                    feedsLoading = false,
+                )
+            }
+        }
+    }
+
+    fun openFeedReports(feedId: String?, unreadOnly: Boolean = false) {
+        _state.update {
+            it.copy(
+                feedView = "reports",
+                feedReportsFeedId = feedId,
+                feedReportsUnreadOnly = unreadOnly,
+                feedReports = emptyList(),
+                feedReportsNext = null,
+                feedError = null,
+            )
+        }
+        loadFeedReports(reset = true)
+    }
+
+    fun closeFeedReports() {
+        _state.update {
+            it.copy(
+                feedView = "feeds",
+                feedReportsFeedId = null,
+                feedReportsUnreadOnly = false,
+                feedReports = emptyList(),
+                feedReportsNext = null,
+                feedReportsLoading = false,
+                feedReportsMore = false,
+            )
+        }
+    }
+
+    fun toggleFeedReportsUnread() {
+        _state.update {
+            it.copy(
+                feedReportsUnreadOnly = !it.feedReportsUnreadOnly,
+                feedReports = emptyList(),
+                feedReportsNext = null,
+            )
+        }
+        loadFeedReports(reset = true)
+    }
+
+    fun loadFeedReports(reset: Boolean = false) {
+        val e = extras ?: return
+        if (!e.has("feeds")) return
+        val st = _state.value
+        if (!reset && (st.feedReportsNext == null || st.feedReportsLoading || st.feedReportsMore)) return
+        val feedId = st.feedReportsFeedId
+        val unread = st.feedReportsUnreadOnly
+        val unmuted = feedId == null
+        val before = if (reset) null else st.feedReportsNext
+        viewModelScope.launch {
+            if (reset) {
+                _state.update { it.copy(feedReportsLoading = true, feedReportsMore = false, feedError = null) }
+            } else {
+                _state.update { it.copy(feedReportsMore = true) }
+            }
+            val page = e.feedReports(feedId = feedId, unread = unread, unmuted = unmuted, before = before)
+            if (page == null) {
+                _state.update { it.copy(feedReportsLoading = false, feedReportsMore = false) }
+                return@launch
+            }
+            _state.update { cur ->
+                if (cur.feedReportsFeedId != feedId || cur.feedReportsUnreadOnly != unread) cur
+                else cur.copy(
+                    feedReports = if (reset) page.reports
+                    else cur.feedReports + page.reports.filter { r -> cur.feedReports.none { it.id == r.id } },
+                    feedReportsNext = page.next,
+                    feedReportsLoading = false,
+                    feedReportsMore = false,
+                )
+            }
+        }
+    }
+
+    private fun adjustFeedCounts(r: FeedReport, read: Boolean) {
+        _state.update { st ->
+            st.copy(
+                feeds = st.feeds.map { f ->
+                    if (f.id != r.feed) f
+                    else f.copy(
+                        unread = (if (read) f.unread - 1 else f.unread + 1).coerceAtLeast(0),
+                        criticalUnread = if (r.severity == "critical") {
+                            (if (read) f.criticalUnread - 1 else f.criticalUnread + 1).coerceAtLeast(0)
+                        } else f.criticalUnread,
+                    )
+                }
+            )
+        }
+    }
+
+    /** Open a report: mark read on open, fetch the full report, refresh feed counts. */
+    fun openFeedReport(r: FeedReport) {
+        val e = extras ?: return
+        if (!e.has("feeds")) return
+        if (!r.read) {
+            _state.update { st ->
+                st.copy(
+                    feedReport = r.copy(read = true),
+                    feedReports = st.feedReports.map { if (it.id == r.id) it.copy(read = true) else it },
+                )
+            }
+            viewModelScope.launch {
+                val op = e.markFeedReports(listOf(r.id), true)
+                if (op.error != null) {
+                    _state.update { it.copy(feedError = op.error) }
+                } else {
+                    adjustFeedCounts(r, read = true)
+                    loadFeeds(silent = true)
+                }
+            }
+        } else {
+            _state.update { it.copy(feedReport = r) }
+        }
+        viewModelScope.launch {
+            val full = e.feedReport(r.id)
+            if (full != null) {
+                _state.update { st ->
+                    if (st.feedReport?.id == r.id) {
+                        st.copy(feedReport = full.copy(read = st.feedReport?.read ?: full.read))
+                    } else st
+                }
+            }
+        }
+    }
+
+    fun closeFeedReport() = _state.update { it.copy(feedReport = null) }
+
+    fun setFeedReportRead(r: FeedReport, read: Boolean) {
+        val e = extras ?: return
+        if (!e.has("feeds")) return
+        if (r.read == read) return
+        _state.update { st ->
+            st.copy(
+                feedReport = st.feedReport?.let { if (it.id == r.id) it.copy(read = read) else it },
+                feedReports = st.feedReports.map { if (it.id == r.id) it.copy(read = read) else it },
+            )
+        }
+        viewModelScope.launch {
+            val op = e.markFeedReports(listOf(r.id), read)
+            if (op.error != null) {
+                _state.update { it.copy(feedError = op.error) }
+            } else {
+                adjustFeedCounts(r, read)
+                loadFeeds(silent = true)
+            }
+        }
+    }
+
+    /** Mark all read for one feed, or (feedId null) every non-muted feed up to what was shown. */
+    fun markAllFeedsRead(feedId: String?) {
+        val e = extras ?: return
+        if (!e.has("feeds")) return
+        val st = _state.value
+        val upTo = st.feedReports
+            .filter { feedId == null || it.feed == feedId }
+            .mapNotNull { it.at }
+            .maxOrNull()
+            ?: st.feedReport?.at
+        val unmuted = feedId == null
+        viewModelScope.launch {
+            _state.update { it.copy(feedBusy = true, feedError = null) }
+            val op = e.markFeedsReadAll(feedId = feedId, upTo = upTo, unmuted = unmuted)
+            if (op.error != null) {
+                _state.update { it.copy(feedBusy = false, feedError = op.error) }
+                return@launch
+            }
+            _state.update { s ->
+                val mutedIds = s.feeds.filter { it.muted }.map { it.id }.toSet()
+                s.copy(
+                    feedBusy = false,
+                    feedReports = s.feedReports.map { r ->
+                        val affected = if (feedId == null) r.feed !in mutedIds else r.feed == feedId
+                        if (affected) r.copy(read = true) else r
+                    },
+                    feeds = s.feeds.map { f ->
+                        when {
+                            feedId == null && !f.muted -> f.copy(unread = 0, criticalUnread = 0)
+                            f.id == feedId -> f.copy(unread = 0, criticalUnread = 0)
+                            else -> f
+                        }
+                    },
+                    feedReport = s.feedReport?.let { r ->
+                        val affected = if (feedId == null) r.feed !in mutedIds else r.feed == feedId
+                        if (affected) r.copy(read = true) else r
+                    },
+                    feedReportsNext = s.feedReportsNext,
+                )
+            }
+            loadFeeds(silent = true)
+        }
+    }
+
+    fun createFeed(name: String, push: String = "badge", onDone: (Boolean) -> Unit = {}) {
+        val e = extras ?: return onDone(false)
+        if (!e.has("feeds")) {
+            _state.update { it.copy(feedError = "Inbox isn't available on this host.") }
+            return onDone(false)
+        }
+        val n = name.trim()
+        if (n.isEmpty()) {
+            _state.update { it.copy(feedError = "A feed needs a name") }
+            return onDone(false)
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(feedBusy = true, feedError = null) }
+            val op = e.createFeed(n, push)
+            if (op.error != null) {
+                _state.update { it.copy(feedBusy = false, feedError = op.error) }
+                onDone(false)
+                return@launch
+            }
+            _state.update {
+                it.copy(feedBusy = false, feedListener = op.value?.listener ?: it.feedListener)
+            }
+            loadFeeds()
+            onDone(true)
+        }
+    }
+
+    fun deleteFeed(feedId: String, onDone: (Boolean) -> Unit = {}) {
+        val e = extras ?: return onDone(false)
+        if (!e.has("feeds")) {
+            _state.update { it.copy(feedError = "Inbox isn't available on this host.") }
+            return onDone(false)
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(feedBusy = true, feedError = null) }
+            val op = e.deleteFeed(feedId)
+            if (op.error != null) {
+                _state.update { it.copy(feedBusy = false, feedError = op.error) }
+                onDone(false)
+                return@launch
+            }
+            _state.update { st ->
+                st.copy(
+                    feedBusy = false,
+                    feeds = st.feeds.filterNot { it.id == feedId },
+                    feedReports = if (st.feedReportsFeedId == feedId) emptyList() else st.feedReports,
+                    feedReportsNext = if (st.feedReportsFeedId == feedId) null else st.feedReportsNext,
+                    feedReportsFeedId = if (st.feedReportsFeedId == feedId) null else st.feedReportsFeedId,
+                    feedView = if (st.feedReportsFeedId == feedId) "feeds" else st.feedView,
+                )
+            }
+            loadFeeds(silent = true)
+            onDone(true)
+        }
+    }
+
+    /** PATCH a feed's settings (pin / mute / name / push / …); the host echoes the updated row. */
+    fun updateFeed(feedId: String, patch: JsonObject, onDone: (Boolean) -> Unit = {}) {
+        val e = extras ?: return onDone(false)
+        if (!e.has("feeds")) return onDone(false)
+        if (patch.isEmpty()) return onDone(true)
+        viewModelScope.launch {
+            _state.update { it.copy(feedBusy = true, feedError = null) }
+            val op = e.updateFeed(feedId, patch)
+            if (op.error != null) {
+                _state.update { it.copy(feedBusy = false, feedError = op.error) }
+                onDone(false)
+                return@launch
+            }
+            val updated = op.value
+            _state.update { st ->
+                st.copy(
+                    feedBusy = false,
+                    feeds = if (updated != null) st.feeds.map { if (it.id == feedId) updated else it } else st.feeds,
+                )
+            }
+            loadFeeds(silent = true)
+            onDone(true)
         }
     }
 

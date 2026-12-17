@@ -2,9 +2,24 @@ package app.hermesconduit.net
 
 import android.net.Uri
 import app.hermesconduit.model.ChatDoneMark
+import app.hermesconduit.model.ChatKanbanTasks
 import app.hermesconduit.model.ChatLiveWork
 import app.hermesconduit.model.ContextBaseline
+import app.hermesconduit.model.Feed
+import app.hermesconduit.model.FeedListener
+import app.hermesconduit.model.FeedListing
+import app.hermesconduit.model.FeedReport
+import app.hermesconduit.model.FeedReportsPage
 import app.hermesconduit.model.HistoryPage
+import app.hermesconduit.model.isValidFeedId
+import app.hermesconduit.model.isValidReportId
+import app.hermesconduit.model.parseChatKanbanTasks
+import app.hermesconduit.model.parseFeed
+import app.hermesconduit.model.parseFeedListener
+import app.hermesconduit.model.parseFeedListing
+import app.hermesconduit.model.parseFeedReport
+import app.hermesconduit.model.parseFeedReportOne
+import app.hermesconduit.model.parseFeedReportsPage
 import app.hermesconduit.model.LatestPreview
 import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.MutedChat
@@ -29,6 +44,8 @@ import app.hermesconduit.model.parseReviewRound
 import app.hermesconduit.model.parseSessionUsage
 import app.hermesconduit.model.parseTicks
 import app.hermesconduit.model.arr
+import app.hermesconduit.model.int
+import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -43,6 +60,12 @@ data class DoneUpdate(val ok: Boolean, val mark: ChatDoneMark?)
 
 /** Result of POST /boards/taps: ok=false on failure; id is the tap id to drop if the chat message fails. */
 data class TapResult(val ok: Boolean, val id: String?)
+
+/** Result of a feeds mutation: `value` on success, or the user-facing `detail` on 4xx/5xx. */
+data class FeedOp<T>(val value: T?, val error: String?)
+
+/** Answer to POST /feeds: the created feed (with `path`) + listener status after the create. */
+data class FeedCreate(val feed: Feed?, val listener: FeedListener?)
 
 /**
  * REST client for the conduit_push dashboard plugin's chat-extras routes
@@ -326,6 +349,128 @@ class ConduitExtras(private val api: HermesApi) {
         if (!has("review-cards") || id.isBlank()) return@call null
         val q = "id=" + Uri.encode(id) + (round?.let { "&round=$it" } ?: "")
         parseReviewRound(api.get(path("boards/reviews") + "?" + q, timeoutMs = 25_000))
+    }
+
+    // ------------------------------------------------ feeds / Inbox (CONTRACT_TASKS_FEEDS §7)
+
+    /**
+     * Classify a feeds mutation into [FeedOp]. Capability-gated on `feeds`; 404 `Plugin not
+     * found` flips [available] off like the reads. 400/404/409/410/413/429/503 `detail`
+     * strings are shown verbatim (the plugin's refusals are written for people).
+     */
+    private suspend fun <T> feedMutate(block: suspend () -> T?): FeedOp<T> {
+        if (!has("feeds")) return FeedOp(null, null)
+        return try {
+            val v = block()
+            if (v == null) FeedOp(null, "Unexpected answer from the host") else FeedOp(v, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if (e.status == 404 && (e.message ?: "").contains("Plugin not found")) available = false
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
+    private fun feedQuery(vararg pairs: Pair<String, String?>): String {
+        val parts = pairs.mapNotNull { (k, v) ->
+            v?.takeIf { it.isNotEmpty() }?.let { Uri.encode(k) + "=" + Uri.encode(it) }
+        }
+        return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+    }
+
+    /** `GET /feeds` — feeds, profile, listener status. Null when absent/failed. */
+    suspend fun feeds(): FeedListing? = call {
+        if (!has("feeds")) return@call null
+        parseFeedListing(api.get(path("feeds"), timeoutMs = 15_000))
+    }
+
+    /** `POST /feeds` — name (≤60) + push; the first feed turns the listener on. */
+    suspend fun createFeed(name: String, push: String = "badge"): FeedOp<FeedCreate> = feedMutate {
+        val body = buildJsonObject {
+            put("name", name.trim().take(60))
+            put("push", push)
+        }
+        val res = api.post(path("feeds"), body, timeoutMs = 20_000) ?: return@feedMutate null
+        FeedCreate(
+            feed = res.obj("feed")?.let(::parseFeed),
+            listener = parseFeedListener(res.obj("listener")),
+        )
+    }
+
+    /** `PATCH /feeds/{id}` — any subset of name/group/pinned/muted/push/keep_days/keep_reports. */
+    suspend fun updateFeed(feedId: String, patch: JsonObject): FeedOp<Feed> = feedMutate {
+        if (!isValidFeedId(feedId)) return@feedMutate null
+        val res = api.patch(path("feeds/$feedId"), patch, timeoutMs = 20_000) ?: return@feedMutate null
+        res.obj("feed")?.let(::parseFeed)
+    }
+
+    /** `DELETE /feeds/{id}` — returns the deleted feed id. */
+    suspend fun deleteFeed(feedId: String): FeedOp<String> = feedMutate {
+        if (!isValidFeedId(feedId)) return@feedMutate null
+        val res = api.delete(path("feeds/$feedId"), timeoutMs = 20_000) ?: return@feedMutate null
+        res.str("deleted")?.takeIf { it.isNotBlank() } ?: feedId
+    }
+
+    /** `GET /feeds/reports` — newest first; pass the previous page's `next` as [before]. */
+    suspend fun feedReports(
+        feedId: String? = null,
+        unread: Boolean = false,
+        unmuted: Boolean = false,
+        severity: String? = null,
+        before: String? = null,
+        limit: Int = 50,
+    ): FeedReportsPage? = call {
+        if (!has("feeds")) return@call null
+        if (feedId != null && !isValidFeedId(feedId)) return@call null
+        val q = feedQuery(
+            "feed" to feedId,
+            "unread" to if (unread) "true" else null,
+            "unmuted" to if (unmuted) "true" else null,
+            "severity" to severity,
+            "before" to before,
+            "limit" to limit.coerceIn(1, 200).toString(),
+        )
+        parseFeedReportsPage(api.get(path("feeds/reports") + q, timeoutMs = 15_000))
+    }
+
+    /** `GET /feeds/reports/{id}` — one report. */
+    suspend fun feedReport(reportId: String): FeedReport? = call {
+        if (!has("feeds") || !isValidReportId(reportId)) return@call null
+        parseFeedReportOne(api.get(path("feeds/reports/$reportId"), timeoutMs = 15_000))
+    }
+
+    /** `POST /feeds/reports/mark` — read/unread up to 500 report ids; value = changed rows. */
+    suspend fun markFeedReports(ids: List<String>, read: Boolean): FeedOp<Int> = feedMutate {
+        val valid = ids.filter(::isValidReportId).distinct().take(500)
+        if (valid.isEmpty()) return@feedMutate null
+        val body = buildJsonObject {
+            put("ids", buildJsonArray { for (id in valid) add(JsonPrimitive(id)) })
+            put("read", read)
+        }
+        val res = api.post(path("feeds/reports/mark"), body, timeoutMs = 20_000) ?: return@feedMutate null
+        res.int("changed") ?: 0
+    }
+
+    /** `POST /feeds/reports/read-all` — all unread of a feed (or every feed when null) ≤ [upTo]. */
+    suspend fun markFeedsReadAll(feedId: String? = null, upTo: Double? = null, unmuted: Boolean = false): FeedOp<Int> = feedMutate {
+        if (feedId != null && !isValidFeedId(feedId)) return@feedMutate null
+        val body = buildJsonObject {
+            if (feedId != null) put("feed", feedId)
+            if (upTo != null) put("up_to", upTo)
+            if (unmuted) put("unmuted", true)
+        }
+        val res = api.post(path("feeds/reports/read-all"), body, timeoutMs = 20_000) ?: return@feedMutate null
+        res.int("changed") ?: 0
+    }
+
+    // ---------------------------------------- chat's Kanban tasks line (CONTRACT_TASKS_FEEDS §6)
+
+    /** `GET /sessions/kanban-tasks?session_id=` — tasks a chat handed to the board (cap `chat-kanban-tasks`). */
+    suspend fun chatKanbanTasks(sessionId: String): ChatKanbanTasks? = call {
+        if (!has("chat-kanban-tasks") || sessionId.isBlank()) return@call null
+        parseChatKanbanTasks(api.get(path("sessions/kanban-tasks") + "?" + sid(sessionId), timeoutMs = 10_000))
     }
 
     private companion object {

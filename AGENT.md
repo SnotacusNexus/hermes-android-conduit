@@ -396,6 +396,92 @@ screen renders an "unavailable" card instead of crashing when a cap is missing.
   the open list with a "Held for the brief" tag; `POST /pulse/backfill` and `POST /pulse/asks`
   with a chosen time are not wired in the UI.
 
+## Tasks/Kanban + Feeds/Inbox (Android)
+
+Contract: `docs/CONTRACT_TASKS_FEEDS.md`. Two namespaces with different gating:
+
+- **Tasks** lives on Hermes' own Kanban dashboard plugin `/api/plugins/kanban/*` — **no**
+  conduit_push capability string. Reachability is the `GET /boards` probe; a 404/405/501 (or
+  `Plugin not found`) flips `kanbanAvailable=false`, which hides the "Tasks" menu entry;
+  `TasksScreen` also renders an "unavailable" line if the probe failed in some other way.
+  Boards are shared/cross-profile (never send `profile`; board selection is client-side;
+  `/boards/{slug}/switch` is never called). Every board/task call sends `?board=<slug>` once
+  selected; ids go through a `.`/`..`/slash reject + URL-encode guard.
+- **Feeds/Inbox** lives on conduit_push `/feeds*`, gated on the `feeds` capability;
+  `inbox.list` is `-32601` on this host so there is no scheduled-jobs half (feeds-only Inbox).
+  The `/sessions/kanban-tasks` chat line is gated on `chat-kanban-tasks`.
+
+What landed:
+
+- `net/HermesApi.kt`: added `patch(path, body, timeoutMs)`, `wsPathUrl(path, ticket, params)`
+  (for a future `/api/plugins/kanban/events` socket), and `apiErrorDetail(ApiException)` which
+  pulls FastAPI `{"detail":"…"}` (or feeds `{"detail","code"}`) out for verbatim display.
+- `net/ConduitKanban.kt`: `ConduitKanban(api)` — `BASE=/api/plugins/kanban`, no conduit_push
+  gate, `available`/`checked` flags. Reads (`boards()`, `board(slug)`, `task(slug, id)`) swallow
+  errors; mutations (`createTask`, `patchTask`, `deleteTask`, `addComment`) return
+  `KanbanOp(value, error)` so 400/409 details reach the UI. 20 s timeouts.
+- `net/ConduitExtras.kt`: feeds methods gated on `feeds` — `feeds()`, `createFeed`,
+  `updateFeed`, `deleteFeed`, `feedReports(feedId, unread, unmuted, severity, before, limit)`,
+  `feedReport(id)` (reads via `call{}`), and `markFeedReports`, `markFeedsReadAll` returning
+  `FeedOp(value, error)` so refusals show verbatim; `chatKanbanTasks(sessionId)` gated on
+  `chat-kanban-tasks` (10 s). Mutations use 20 s, reads 15 s.
+- `model/Kanban.kt`: `KanbanBoardMeta`/`KanbanBoards`, `KanbanTask` (all nullable except
+  id/status, title defaults `"Untitled task"`; board rollups `link_counts/comment_count/progress`
+  nullable), `KanbanColumn`/`KanbanBoard`, `KanbanTaskDetail` (+ comment/event/attachment/run/
+  link-task/child-result), `ChatKanbanTask`/`ChatKanbanTasks` (key = `board/id`),
+  `KANBAN_STATUS_ORDER`, `kanbanStatusLabel`. Malformed rows dropped.
+- `model/Feeds.kt`: `Feed`/`FeedLatest`/`FeedListener`/`FeedListing`, `FeedReport`/`FeedLink`
+  (feed ids validated `^f_[0-9a-f]{12}$`, report ids `^r_[0-9a-f]{16}$`, malformed dropped),
+  `FeedReportsPage`, `FEED_PUSH_SETTINGS`. `token` is held but never rendered/logged.
+- `ConduitViewModel.kt`: state `showTasks`, `kanbanAvailable`, `kanbanBoards`,
+  `kanbanBoardSlug`, `kanbanBoard`, `kanbanBoardLoading`, `kanbanTaskDetail`,
+  `kanbanTaskDetailId`, `kanbanDetailLoading`, `kanbanBusy`, `kanbanError`, `kanbanChatTasks`,
+  `kanbanChatTasksSupported`; `showInbox`, `feedView` ("feeds"/"reports"), `feeds`,
+  `feedsLoading`, `feedListener`, `feedReports`, `feedReportsNext`, `feedReportsLoading`,
+  `feedReportsMore`, `feedReportsFeedId`, `feedReportsUnreadOnly`, `feedReport`, `feedBusy`,
+  `feedError`. Connect: creates `ConduitKanban`, probes `/boards`, preloads feeds when the cap
+  exists. Actions: `openTasks/closeTasks/refreshTasks`, `loadKanbanBoards/selectKanbanBoard/
+  loadKanbanBoard`, `openKanbanTask/closeKanbanTask/loadKanbanTask`, `createKanbanTask`
+  (POST then PATCH if a target status was picked), `editKanbanTask` (PATCH only changed keys;
+  never sends `status:"running"`), `deleteKanbanTask`, `commentKanbanTask` (author `conduit`),
+  `loadChatKanbanTasks`, `openChatKanbanTask`; `openInbox/closeInbox`, `loadFeeds`,
+  `openFeedReports/closeFeedReports/toggleFeedReportsUnread/loadFeedReports` (reset + `before=next`
+  paging), `openFeedReport` (marks read on open, fetches full, updates counts),
+  `setFeedReportRead`, `markAllFeedsRead` (up_to = newest shown; unmuted for All unread),
+  `createFeed`, `deleteFeed`, `updateFeed`. Polling: Tasks screen 4 s tick (detail every tick,
+  board every other = 8 s, skipped while `kanbanBusy`/background); Inbox 60 s feed poll.
+  All new state reset on `disconnect()` and poll jobs cancelled there.
+- `ui/Tasks.kt`: `TasksScreen` — board chips, lanes with task rows (status dot, assignee,
+  priority, comment/link counts, progress, summary), "This chat" section (chat tasks with
+  board name + status, tap opens on its board), add-task dialog (title + body), task detail
+  (fields, body Markdown, result, latest summary, last failure, linked tasks, child results,
+  attachment names/sizes, comments + post box, runs), edit dialog (title/body/status — no
+  `running`), delete confirm. Top-bar back returns detail → board → caller.
+- `ui/Inbox.kt`: `InboxScreen` — All unread row (counts, critical dot, Mark all read),
+  pinned/folder/loose/muted sections, feed row menu (mark all read, unread only, pin/unpin,
+  mute/unmute, delete confirm), New Feed dialog (name + push), listener status line; reports
+  page with "Unread only" toggle, per-row read/unread state, Mark all read, Load more (paging
+  by `next`); report detail (severity/feed/time, title, Mark read/unread, Markdown body via
+  `renderMarkdown`, http(s)-only link buttons).
+- `ui/ConduitApp.kt`: router branches `showTasks -> TasksScreen`, `showInbox -> InboxScreen`;
+  "Tasks" in the Chats overflow (gated `state.kanbanAvailable`) and the Chat overflow;
+  "Inbox" (with unread count from preloaded feeds) gated on `feeds` in both menus; ChatScreen
+  `LaunchedEffect(current?.id, capabilities)` calls `loadChatKanbanTasks()`.
+
+Deferred (not in this slice): live events WebSocket `/api/plugins/kanban/events`
+(`wsPathUrl` helper exists; polling 8 s board / 4 s detail is the fallback) and the full iOS
+event-stream policy (coalescing, backoff, 1008 handling); Kanban advanced actions (reclaim,
+reassign endpoint, specify/decompose/estimate, bulk update, workflow labels + `/workflow`
+manual-move allow-list, board create/edit/archive, profiles/projects/orchestration/model
+options, worker log, attachments upload/download, diagnostics, workers, dispatch nudge, home
+channels, run inspect/terminate, task events list); task detail keeps no unsaved inline draft
+(edits go through a dialog, so the 4 s poll can replace the detail safely); Feeds settings
+sheet (rename/group/push/keep_days/keep_reports), rotate token, feed address/token + copy
+test command, listener enable/port/bind admin (`PUT /feeds/listener`), severity filter and
+`q` search on reports, scheduled-jobs Inbox (`inbox.list`/`inbox.read` — unsupported on this
+host); chat composer "tasks line" above the input (only the Tasks screen "This chat" section
++ chat menu entry exist) and 15 s chat-task polling while open tasks exist.
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response
