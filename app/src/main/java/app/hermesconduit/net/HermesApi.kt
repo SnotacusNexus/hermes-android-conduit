@@ -24,6 +24,11 @@ class RpcException(message: String) : Exception(message)
 
 class BinaryResponse(val bytes: ByteArray, val contentType: String?)
 
+/** Raw text response (e.g. `GET /pages/{id}/html`, which is text/html not JSON). */
+class TextResponse(val body: String, val contentType: String?, val headers: Map<String, String>) {
+    fun header(name: String): String? = headers[name.lowercase()]
+}
+
 /**
  * REST + WebSocket transport for a Hermes dashboard/gateway.
  *
@@ -139,6 +144,20 @@ class HermesApi(baseUrl: String, private val token: String) {
     suspend fun delete(path: String, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(httpUrl(path)).delete().auth().build()
         executeJson(req, timeoutMs)
+    }
+
+    /** Raw text GET (Live Page HTML, etc). Throws [ApiException] on non-2xx like the JSON helpers. */
+    suspend fun getText(path: String, timeoutMs: Long = 0): TextResponse = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(httpUrl(path)).get().auth().build()
+        val call = client.newCall(req)
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiException(resp.code, text.take(300))
+            val headers = LinkedHashMap<String, String>()
+            for (name in resp.headers.names()) headers[name.lowercase()] = resp.header(name) ?: ""
+            TextResponse(text, resp.header("Content-Type"), headers)
+        }
     }
 
     /** Fetch raw bytes for card media/images (same dashboard gets auth; external hosts do not). */

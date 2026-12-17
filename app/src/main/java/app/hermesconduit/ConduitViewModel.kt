@@ -15,22 +15,35 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.hermesconduit.data.ConnectionStore
+import app.hermesconduit.model.ArtifactItem
+import app.hermesconduit.model.ArtifactPin
 import app.hermesconduit.model.CardAction
 import app.hermesconduit.model.ChatDoneMark
 import app.hermesconduit.model.ChatLiveWork
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.ContextBaseline
+import app.hermesconduit.model.GitBranches
+import app.hermesconduit.model.GitDiff
+import app.hermesconduit.model.GitLog
+import app.hermesconduit.model.GitStatus
 import app.hermesconduit.model.LatestPreview
 import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.MutedChat
+import app.hermesconduit.model.PageMeta
+import app.hermesconduit.model.PageSummary
 import app.hermesconduit.model.Prediction
 import app.hermesconduit.model.ReplySpeed
+import app.hermesconduit.model.ResolveResult
+import app.hermesconduit.model.ReviewChangeSet
 import app.hermesconduit.model.ReviewRound
 import app.hermesconduit.model.RichCard
 import app.hermesconduit.model.RichDiff
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.SessionUsage
 import app.hermesconduit.model.StreamEvent
+import app.hermesconduit.model.TerminalRow
+import app.hermesconduit.model.WorkspaceEntry
+import app.hermesconduit.model.WorkspaceSearchResult
 import app.hermesconduit.model.boardForTool
 import app.hermesconduit.model.bool
 import app.hermesconduit.model.arr
@@ -43,13 +56,17 @@ import app.hermesconduit.model.jsonText
 import app.hermesconduit.model.messageFromRow
 import app.hermesconduit.model.messagesFromRows
 import app.hermesconduit.model.parseSessionRow
+import app.hermesconduit.model.parseWorkspaceEntry
 import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
 import app.hermesconduit.model.tapMessage
 import app.hermesconduit.net.ConduitExtras
+import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
+import app.hermesconduit.net.PluginTerminalSocket
 import app.hermesconduit.net.ServerRequest
+import android.net.Uri
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -101,6 +118,15 @@ data class ProjectInfo(val id: String, val name: String, val path: String)
 data class FsEntry(val name: String, val path: String, val isDir: Boolean)
 
 data class FsFile(val path: String, val text: String, val truncated: Boolean)
+
+/** File open in the workspace editor; [mtime] is sent back as `expected_mtime` on save. */
+data class WorkspaceFile(
+    val path: String,
+    val text: String,
+    val truncated: Boolean,
+    val mtime: Double?,
+    val binary: Boolean = false,
+)
 
 data class Toolset(
     val name: String,
@@ -252,6 +278,58 @@ data class ConduitUiState(
     val checklistTicks: Map<String, List<String>> = emptyMap(),
     val diffCache: Map<String, RichDiff> = emptyMap(),
     val reviewRounds: Map<String, ReviewRound> = emptyMap(),
+    // ---- rich surfaces: artifacts / Live Pages / workspace / host terminals ----
+    val showArtifacts: Boolean = false,
+    val artifacts: List<ArtifactItem> = emptyList(),
+    val artifactsNextBefore: Long? = null,
+    val artifactsLoading: Boolean = false,
+    val artifactsLoadingMore: Boolean = false,
+    val artifactsKind: String = "all",
+    val artifactsQuery: String = "",
+    val artifactPins: List<ArtifactPin> = emptyList(),
+    val mediaDataUrl: String? = null,
+    val showPages: Boolean = false,
+    val pages: List<PageSummary> = emptyList(),
+    val pagesLoading: Boolean = false,
+    val pagesMeta: PageMeta? = null,
+    val pagePreview: PreviewPayload? = null,
+    val pagePreviewLoading: Boolean = false,
+    val pageVersion: Int? = null,
+    val showWorkspace: Boolean = false,
+    val wsRoot: String = "",
+    val wsMode: String = "files",
+    val wsPath: String = "",
+    val wsEntries: List<WorkspaceEntry> = emptyList(),
+    val wsLoading: Boolean = false,
+    val wsTruncated: Boolean = false,
+    val wsQuery: String = "",
+    val wsSearch: WorkspaceSearchResult? = null,
+    val wsSearching: Boolean = false,
+    val wsRecent: List<WorkspaceEntry> = emptyList(),
+    val wsFile: WorkspaceFile? = null,
+    val wsFileLoading: Boolean = false,
+    val wsSaving: Boolean = false,
+    val wsGitStatus: GitStatus? = null,
+    val wsGitLog: GitLog? = null,
+    val wsGitBranches: GitBranches? = null,
+    val wsGitDiff: GitDiff? = null,
+    val wsGitDiffPath: String? = null,
+    val wsGitLoading: Boolean = false,
+    val wsReviews: List<ReviewChangeSet> = emptyList(),
+    val wsReviewsLoading: Boolean = false,
+    val wsResolveResult: ResolveResult? = null,
+    val wsError: String? = null,
+    val showPluginTerminals: Boolean = false,
+    val pluginTerminals: List<TerminalRow> = emptyList(),
+    val pluginTerminalsLoading: Boolean = false,
+    val pluginTerminalsAvailable: Boolean = true,
+    val pluginTerminalsReason: String? = null,
+    val pluginTerminalEnabled: Boolean = false,
+    val pluginTerminal: TerminalRow? = null,
+    val pluginTerminalOutput: String = "",
+    val pluginTerminalConnected: Boolean = false,
+    val pluginTerminalExited: Boolean = false,
+    val pluginTerminalExitCode: Int? = null,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -324,6 +402,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var rpc: HermesRpc? = null
     private var api: HermesApi? = null
     private var extras: ConduitExtras? = null
+    private var surfaces: ConduitSurfaces? = null
+    private var terminalSocket: PluginTerminalSocket? = null
+    private var terminalEnd: Int = 0
     private var liveJob: Job? = null
     private var liveSid: String? = null
     private var historyRows = 0
@@ -394,6 +475,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 this@ConduitViewModel.api = api
                 val extrasClient = ConduitExtras(api)
                 extras = extrasClient
+                surfaces = ConduitSurfaces(api, extrasClient)
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client
@@ -443,6 +525,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         rpc = null
         stopLivePolling()
         extras = null
+        surfaces = null
+        terminalSocket?.close()
+        terminalSocket = null
         stopConnectionService()
         eventJob?.cancel()
         closedJob?.cancel()
@@ -455,6 +540,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 contextBaseline = null, predictions = emptyList(), muteTarget = null,
                 showSideQuestion = false, checklistTicks = emptyMap(),
                 diffCache = emptyMap(), reviewRounds = emptyMap(),
+                showArtifacts = false, showPages = false, showWorkspace = false,
+                showPluginTerminals = false, pluginTerminal = null, pluginTerminalOutput = "",
+                pagePreview = null, mediaDataUrl = null, wsFile = null, wsGitDiff = null,
             )
         }
     }
@@ -2470,6 +2558,778 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 msgs[idx] = msgs[idx].copy(text = msgs[idx].text + text)
             }
             st.copy(messages = msgs)
+        }
+    }
+
+    // ======================================================================
+    // Rich surfaces: artifacts / Live Pages / workspace / host terminals
+    // (docs/CONTRACT_CARDS.md §3-§5). Every call is capability-gated in
+    // ConduitSurfaces; absent caps leave the screens empty / hidden.
+    // ======================================================================
+
+    // -------------------------------------------------- artifacts (§3)
+
+    fun openArtifacts() {
+        _state.update { it.copy(showArtifacts = true) }
+        loadArtifacts(reset = true)
+        loadArtifactPins()
+    }
+
+    fun closeArtifacts() = _state.update { it.copy(showArtifacts = false, mediaDataUrl = null) }
+
+    fun setArtifactQuery(q: String) = _state.update { it.copy(artifactsQuery = q) }
+
+    fun setArtifactKind(kind: String) {
+        _state.update { it.copy(artifactsKind = kind) }
+        loadArtifacts(reset = true, kind = kind)
+    }
+
+    fun searchArtifacts() = loadArtifacts(reset = true, query = _state.value.artifactsQuery)
+
+    fun loadArtifacts(reset: Boolean = true, kind: String? = null, query: String? = null) {
+        val s = surfaces ?: return
+        val st = _state.value
+        val k = kind ?: st.artifactsKind
+        val q = query ?: st.artifactsQuery
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    artifactsLoading = reset && it.artifacts.isEmpty(),
+                    artifactsLoadingMore = !reset,
+                    artifactsKind = k,
+                    artifactsQuery = q,
+                )
+            }
+            val before = if (reset) null else _state.value.artifactsNextBefore
+            val page = s.artifacts(
+                before = before,
+                kind = k.takeIf { it != "all" },
+                query = q.takeIf { it.isNotBlank() },
+            )
+            if (page == null) {
+                _state.update { it.copy(artifactsLoading = false, artifactsLoadingMore = false) }
+                return@launch
+            }
+            _state.update { state ->
+                val base = if (reset) emptyList() else state.artifacts
+                state.copy(
+                    artifacts = (base + page.items).distinctBy { it.idKey },
+                    artifactsNextBefore = page.nextBefore,
+                    artifactsLoading = false,
+                    artifactsLoadingMore = false,
+                )
+            }
+        }
+    }
+
+    fun loadMoreArtifacts() = loadArtifacts(reset = false)
+
+    fun loadArtifactPins() {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            val pins = s.pins() ?: return@launch
+            _state.update { it.copy(artifactPins = pins) }
+        }
+    }
+
+    fun isArtifactPinned(key: String): Boolean = _state.value.artifactPins.any { it.idKey == key }
+
+    fun togglePinArtifact(item: ArtifactItem) {
+        val s = surfaces ?: return
+        val key = item.idKey
+        val existing = _state.value.artifactPins.any { it.idKey == key }
+        viewModelScope.launch {
+            if (existing) {
+                if (s.unpinArtifact(key)) {
+                    _state.update { st -> st.copy(artifactPins = st.artifactPins.filterNot { it.idKey == key }) }
+                }
+            } else {
+                val pin = s.pinArtifact(item.raw) ?: return@launch
+                _state.update { st ->
+                    st.copy(artifactPins = listOf(pin) + st.artifactPins.filterNot { it.idKey == key })
+                }
+            }
+        }
+    }
+
+    fun unpinArtifactByKey(key: String) {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            if (s.unpinArtifact(key)) {
+                _state.update { st -> st.copy(artifactPins = st.artifactPins.filterNot { it.idKey == key }) }
+            }
+        }
+    }
+
+    fun openArtifact(item: ArtifactItem) = openArtifactPath(item.path, item.kind, item.name)
+
+    fun openArtifactPath(path: String?, kind: String, name: String) {
+        val api = api ?: return
+        if (path.isNullOrBlank()) return
+        val lower = name.lowercase()
+        val imageLike = kind == "image" || lower.endsWith(".png") || lower.endsWith(".jpg") ||
+            lower.endsWith(".jpeg") || lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".bmp")
+        val htmlLike = kind == "page" || lower.endsWith(".html") || lower.endsWith(".htm")
+        val mediaLike = kind == "video" || kind == "audio"
+        viewModelScope.launch {
+            try {
+                when {
+                    imageLike -> {
+                        val res = api.get("/api/fs/read-data-url?path=" + Uri.encode(path), timeoutMs = 30_000)
+                        val dataUrl = res?.str("dataUrl") ?: res?.str("data_url")
+                        if (dataUrl != null) _state.update { it.copy(mediaDataUrl = dataUrl, error = null) }
+                        else _state.update { it.copy(error = "Couldn't load image") }
+                    }
+                    mediaLike -> _state.update {
+                        it.copy(error = "Audio/video playback isn't supported here yet — the file is at $path")
+                    }
+                    htmlLike -> {
+                        val res = api.get("/api/fs/read-data-url?path=" + Uri.encode(path), timeoutMs = 30_000)
+                        val dataUrl = res?.str("dataUrl") ?: res?.str("data_url")
+                            ?: throw IllegalStateException("no dataUrl in response")
+                        _state.update { it.copy(preview = PreviewPayload(name, decodeDataUrl(dataUrl))) }
+                    }
+                    else -> {
+                        val res = api.get("/api/fs/read-text?path=" + Uri.encode(path), timeoutMs = 30_000)
+                        val bin = res?.bool("binary") ?: false
+                        val text = if (bin) "[binary file]" else res?.str("text") ?: ""
+                        val html = "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'></head>" +
+                            "<body><pre style='white-space:pre-wrap;word-break:break-word;font-family:monospace;font-size:13px;padding:8px'>" +
+                            escapeHtml(text) + "</pre></body></html>"
+                        _state.update { it.copy(preview = PreviewPayload(name, html)) }
+                    }
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "Couldn't open artifact") }
+            }
+        }
+    }
+
+    fun closeMedia() = _state.update { it.copy(mediaDataUrl = null) }
+
+    private fun escapeHtml(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
+    // -------------------------------------------------- Live Pages (§4)
+
+    fun openPages() {
+        _state.update { it.copy(showPages = true) }
+        loadPages()
+    }
+
+    fun closePages() = _state.update { it.copy(showPages = false, pagePreview = null, pagesMeta = null) }
+
+    fun loadPages() {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(pagesLoading = true) }
+            val list = s.pages()
+            _state.update { it.copy(pagesLoading = false, pages = list ?: it.pages) }
+        }
+    }
+
+    fun togglePageMeta(id: String) {
+        val s = surfaces ?: return
+        if (_state.value.pagesMeta?.id == id) {
+            _state.update { it.copy(pagesMeta = null) }
+            return
+        }
+        viewModelScope.launch {
+            val meta = s.pageMeta(id)
+            if (meta != null) _state.update { it.copy(pagesMeta = meta) }
+        }
+    }
+
+    fun openLivePage(id: String, version: Int? = null) {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    pagePreviewLoading = true,
+                    pagePreview = PreviewPayload("Page $id", ""),
+                    pageVersion = version,
+                )
+            }
+            val meta = _state.value.pagesMeta?.takeIf { it.id == id } ?: s.pageMeta(id)
+            val html = s.pageHtml(id, version)
+            if (html == null) {
+                _state.update { it.copy(pagePreviewLoading = false, pagePreview = null, error = "Couldn't load page $id") }
+                return@launch
+            }
+            val title = meta?.title?.ifBlank { id } ?: id
+            _state.update { st ->
+                st.copy(
+                    pagePreviewLoading = false,
+                    pagePreview = PreviewPayload(title, html.body),
+                    pagesMeta = meta ?: st.pagesMeta,
+                )
+            }
+        }
+    }
+
+    fun closePagePreview() = _state.update { it.copy(pagePreview = null) }
+
+    fun deletePage(id: String) {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            if (s.deletePage(id)) {
+                _state.update { st ->
+                    val wasMeta = st.pagesMeta?.id == id
+                    st.copy(
+                        pages = st.pages.filterNot { it.id == id },
+                        pagesMeta = if (wasMeta) null else st.pagesMeta,
+                        pagePreview = if (wasMeta) null else st.pagePreview,
+                    )
+                }
+            } else {
+                _state.update { it.copy(error = "Couldn't delete page $id") }
+            }
+        }
+    }
+
+    // -------------------------------------------------- workspace (§5.1-5.5)
+
+    fun openWorkspace() {
+        _state.update { it.copy(showWorkspace = true) }
+        val st = _state.value
+        if (st.wsRoot.isNotBlank()) {
+            refreshWorkspace()
+            return
+        }
+        val api = api ?: return
+        viewModelScope.launch {
+            val cwd = try {
+                api.get("/api/fs/default-cwd", timeoutMs = 15_000)?.str("cwd")
+            } catch (_: Exception) {
+                null
+            } ?: "/"
+            _state.update { it.copy(wsRoot = cwd, wsPath = cwd) }
+            loadWorkspaceDir(cwd)
+        }
+    }
+
+    fun closeWorkspace() = _state.update {
+        it.copy(showWorkspace = false, wsFile = null, wsGitDiff = null, wsResolveResult = null)
+    }
+
+    fun setWorkspaceRoot(root: String) {
+        val r = root.trim()
+        if (r.isBlank()) return
+        _state.update { it.copy(wsRoot = r, wsPath = r, wsResolveResult = null) }
+        refreshWorkspace()
+    }
+
+    fun setWorkspaceMode(mode: String) {
+        _state.update { it.copy(wsMode = mode) }
+        refreshWorkspace()
+    }
+
+    fun refreshWorkspace() {
+        val st = _state.value
+        if (st.wsRoot.isBlank()) return
+        when (st.wsMode) {
+            "search" -> if (st.wsQuery.isNotBlank()) searchWorkspace() else _state.update { it.copy(wsSearch = null) }
+            "recent" -> loadWorkspaceRecent()
+            "git" -> loadWorkspaceGit()
+            "reviews" -> loadWorkspaceReviews()
+            else -> loadWorkspaceDir(st.wsPath.ifBlank { st.wsRoot })
+        }
+    }
+
+    fun loadWorkspaceDir(path: String) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank()) return
+        val target = path.ifBlank { root }
+        viewModelScope.launch {
+            _state.update { it.copy(wsLoading = true, wsPath = target, wsError = null) }
+            val listing = s.wsList(root, target)
+            if (listing == null) {
+                _state.update { it.copy(wsLoading = false, wsEntries = emptyList(), wsError = "Can't list $target") }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    wsLoading = false,
+                    wsEntries = listing.entries,
+                    wsTruncated = listing.truncated,
+                    wsPath = listing.path.ifBlank { target },
+                )
+            }
+        }
+    }
+
+    fun workspaceOpen(entry: WorkspaceEntry) {
+        if (entry.isDirectory) loadWorkspaceDir(entry.path) else openWorkspaceFile(entry.path, entry.mtime)
+    }
+
+    fun openWorkspaceFile(path: String, mtime: Double? = null) {
+        val api = api ?: return
+        viewModelScope.launch {
+            _state.update {
+                it.copy(wsFileLoading = true, wsFile = WorkspaceFile(path, "", false, mtime), wsError = null)
+            }
+            try {
+                val res = api.get("/api/fs/read-text?path=" + Uri.encode(path), timeoutMs = 25_000)
+                val bin = res?.bool("binary") ?: false
+                val text = res?.str("text") ?: ""
+                _state.update {
+                    it.copy(
+                        wsFileLoading = false,
+                        wsFile = WorkspaceFile(path, if (bin) "" else text, res?.bool("truncated") ?: false, mtime, bin),
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(wsFileLoading = false, wsFile = null, wsError = e.message ?: "Couldn't open $path") }
+            }
+        }
+    }
+
+    fun closeWorkspaceFile() = _state.update { it.copy(wsFile = null) }
+
+    fun saveWorkspaceFile(path: String, content: String) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        val mtime = _state.value.wsFile?.mtime
+        viewModelScope.launch {
+            _state.update { it.copy(wsSaving = true) }
+            val body = buildJsonObject {
+                put("root", root)
+                put("path", path)
+                put("content", content)
+                if (mtime != null) put("expected_mtime", mtime)
+            }
+            val res = s.wsAction("save", body)
+            if (res == null || res.bool("ok") == false) {
+                _state.update {
+                    it.copy(wsSaving = false, wsError = "Save failed (the file may have changed on the host; reopen it)")
+                }
+                return@launch
+            }
+            val entry = res.obj("entry")?.let(::parseWorkspaceEntry)
+            _state.update { st ->
+                st.copy(
+                    wsSaving = false,
+                    wsError = null,
+                    wsFile = st.wsFile?.copy(text = content, mtime = entry?.mtime ?: mtime, truncated = false),
+                )
+            }
+            loadWorkspaceDir(_state.value.wsPath.ifBlank { root })
+        }
+    }
+
+    private fun wsCreate(action: String, name: String) {
+        val s = surfaces ?: return
+        val st = _state.value
+        val root = st.wsRoot
+        if (root.isBlank() || name.isBlank()) return
+        val dir = st.wsPath.ifBlank { root }
+        viewModelScope.launch {
+            val body = buildJsonObject {
+                put("root", root)
+                put("path", dir)
+                put("name", name.trim())
+            }
+            val res = s.wsAction(action, body)
+            if (res == null || res.bool("ok") == false) {
+                _state.update { it.copy(wsError = "Couldn't create ${name.trim()}") }
+                return@launch
+            }
+            _state.update { it.copy(wsError = null) }
+            loadWorkspaceDir(dir)
+        }
+    }
+
+    fun workspaceNewFile(name: String) = wsCreate("new-file", name)
+    fun workspaceMkdir(name: String) = wsCreate("mkdir", name)
+
+    fun workspaceMove(entry: WorkspaceEntry, name: String, toFolder: String) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank() || name.isBlank() || toFolder.isBlank()) return
+        viewModelScope.launch {
+            val body = buildJsonObject {
+                put("root", root)
+                put("path", entry.path)
+                put("to", toFolder.trim())
+                put("name", name.trim())
+            }
+            val res = s.wsAction("move", body)
+            if (res == null || res.bool("ok") == false) {
+                _state.update { it.copy(wsError = "Couldn't move ${entry.name}") }
+                return@launch
+            }
+            _state.update { it.copy(wsError = null) }
+            loadWorkspaceDir(_state.value.wsPath.ifBlank { root })
+        }
+    }
+
+    fun workspaceDuplicate(entry: WorkspaceEntry) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank()) return
+        viewModelScope.launch {
+            val body = buildJsonObject {
+                put("root", root)
+                put("path", entry.path)
+            }
+            val res = s.wsAction("duplicate", body)
+            if (res == null || res.bool("ok") == false) {
+                _state.update { it.copy(wsError = "Couldn't duplicate ${entry.name}") }
+                return@launch
+            }
+            _state.update { it.copy(wsError = null) }
+            loadWorkspaceDir(_state.value.wsPath.ifBlank { root })
+        }
+    }
+
+    fun workspaceDelete(entry: WorkspaceEntry) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank()) return
+        viewModelScope.launch {
+            val body = buildJsonObject {
+                put("root", root)
+                put("path", entry.path)
+            }
+            val res = s.wsAction("delete", body)
+            if (res == null || res.bool("ok") == false) {
+                _state.update { it.copy(wsError = "Couldn't delete ${entry.name}") }
+                return@launch
+            }
+            _state.update { st ->
+                st.copy(wsError = null, wsFile = if (st.wsFile?.path == entry.path) null else st.wsFile)
+            }
+            loadWorkspaceDir(_state.value.wsPath.ifBlank { root })
+        }
+    }
+
+    fun setWorkspaceQuery(q: String) = _state.update { it.copy(wsQuery = q) }
+
+    fun searchWorkspace(contents: Boolean = true) {
+        val s = surfaces ?: return
+        val st = _state.value
+        if (st.wsRoot.isBlank() || st.wsQuery.isBlank()) {
+            _state.update { it.copy(wsSearch = null) }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(wsSearching = true, wsError = null) }
+            val res = s.wsSearch(st.wsRoot, st.wsQuery.trim(), contents)
+            _state.update {
+                it.copy(
+                    wsSearching = false,
+                    wsSearch = res,
+                    wsError = if (res == null) "Search failed" else null,
+                )
+            }
+        }
+    }
+
+    fun loadWorkspaceRecent() {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank()) return
+        viewModelScope.launch {
+            _state.update { it.copy(wsLoading = true, wsError = null) }
+            val recent = s.wsRecent(root)
+            _state.update {
+                it.copy(
+                    wsLoading = false,
+                    wsRecent = recent?.entries ?: emptyList(),
+                    wsError = if (recent == null) "Couldn't list recent files" else null,
+                )
+            }
+        }
+    }
+
+    fun resolveWorkspace(query: String) {
+        val s = surfaces ?: return
+        val q = query.trim()
+        if (q.isBlank()) return
+        val sid = _state.value.current?.id
+        viewModelScope.launch {
+            val res = s.wsResolve(q, listOfNotNull(sid))
+            _state.update { it.copy(wsResolveResult = res, wsError = if (res == null) "Couldn't resolve $q" else null) }
+            val p = res?.path ?: return@launch
+            if (res.isDirectory) {
+                val curRoot = _state.value.wsRoot
+                val inside = curRoot.isNotBlank() && (p == curRoot || p.startsWith(curRoot.trimEnd('/') + "/"))
+                if (inside) {
+                    loadWorkspaceDir(p)
+                } else {
+                    _state.update { it.copy(wsRoot = p, wsPath = p, wsMode = "files") }
+                    loadWorkspaceDir(p)
+                }
+            } else {
+                openWorkspaceFile(p)
+            }
+        }
+    }
+
+    fun clearWorkspaceResolve() = _state.update { it.copy(wsResolveResult = null) }
+
+    fun clearWorkspaceError() = _state.update { it.copy(wsError = null) }
+
+    // -------------------------------------------------- workspace git (§5.6, read views)
+
+    fun loadWorkspaceGit() {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank()) return
+        viewModelScope.launch {
+            _state.update { it.copy(wsGitLoading = true, wsError = null) }
+            val status = s.gitStatus(root)
+            val log = if (status?.repo == true) s.gitLog(root, limit = 50) else null
+            val branches = if (status?.repo == true) s.gitBranches(root) else null
+            _state.update {
+                it.copy(
+                    wsGitLoading = false,
+                    wsGitStatus = status,
+                    wsGitLog = log,
+                    wsGitBranches = branches,
+                    wsError = if (status == null) "Couldn't read git status" else null,
+                )
+            }
+        }
+    }
+
+    fun loadGitDiff(path: String, staged: Boolean = false) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        viewModelScope.launch {
+            _state.update { it.copy(wsGitDiffPath = path) }
+            val diff = s.gitDiff(root, path, staged)
+            _state.update { it.copy(wsGitDiff = diff, wsError = if (diff == null) "Couldn't load diff for $path" else null) }
+        }
+    }
+
+    fun closeGitDiff() = _state.update { it.copy(wsGitDiff = null, wsGitDiffPath = null) }
+
+    // -------------------------------------------------- review changes (§5.9)
+
+    fun loadWorkspaceReviews() {
+        val s = surfaces ?: return
+        val sid = _state.value.current?.id
+        viewModelScope.launch {
+            _state.update { it.copy(wsReviewsLoading = true, wsError = null) }
+            val revs = s.reviewChanges(listOfNotNull(sid))
+            _state.update {
+                it.copy(
+                    wsReviewsLoading = false,
+                    wsReviews = revs ?: emptyList(),
+                    wsError = if (revs == null) "Couldn't load review changes" else null,
+                )
+            }
+        }
+    }
+
+    // -------------------------------------------------- host terminals (§5.8)
+
+    fun openPluginTerminals() {
+        _state.update { it.copy(showPluginTerminals = true) }
+        loadPluginTerminals()
+    }
+
+    fun closePluginTerminals() {
+        closePluginTerminal()
+        _state.update { it.copy(showPluginTerminals = false) }
+    }
+
+    fun loadPluginTerminals() {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(pluginTerminalsLoading = true) }
+            val res = s.terminals(null)
+            if (res == null) {
+                _state.update {
+                    it.copy(
+                        pluginTerminalsLoading = false,
+                        pluginTerminals = emptyList(),
+                        pluginTerminalsAvailable = false,
+                        pluginTerminalsReason = "Host terminals aren't available",
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    pluginTerminalsLoading = false,
+                    pluginTerminals = res.terminals,
+                    pluginTerminalsAvailable = res.available,
+                    pluginTerminalsReason = res.reason,
+                    pluginTerminalEnabled = res.enabled,
+                )
+            }
+        }
+    }
+
+    fun createPluginTerminal(title: String) {
+        val s = surfaces ?: return
+        val api = api ?: return
+        viewModelScope.launch {
+            var root = _state.value.wsRoot
+            if (root.isBlank()) {
+                root = try {
+                    api.get("/api/fs/default-cwd", timeoutMs = 15_000)?.str("cwd")
+                } catch (_: Exception) {
+                    null
+                } ?: "/"
+            }
+            val row = s.createTerminal(root, title.ifBlank { null }) ?: run {
+                _state.update { it.copy(pluginTerminalsReason = "Couldn't create a terminal") }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    pluginTerminals = listOf(row) + it.pluginTerminals.filterNot { t -> t.id == row.id },
+                    pluginTerminalsReason = null,
+                )
+            }
+            openPluginTerminal(row)
+        }
+    }
+
+    fun renamePluginTerminal(id: String, title: String) {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            val row = s.renameTerminal(id, title) ?: return@launch
+            _state.update { st ->
+                st.copy(
+                    pluginTerminals = st.pluginTerminals.map { if (it.id == id) row else it },
+                    pluginTerminal = if (st.pluginTerminal?.id == id) row else st.pluginTerminal,
+                )
+            }
+        }
+    }
+
+    fun deletePluginTerminal(id: String) {
+        val s = surfaces ?: return
+        viewModelScope.launch {
+            if (s.deleteTerminal(id)) {
+                if (_state.value.pluginTerminal?.id == id) closePluginTerminal()
+                _state.update { st -> st.copy(pluginTerminals = st.pluginTerminals.filterNot { it.id == id }) }
+            }
+        }
+    }
+
+    fun openPluginTerminal(row: TerminalRow) {
+        val api = api ?: return
+        closePluginTerminal()
+        terminalEnd = row.end
+        _state.update {
+            it.copy(
+                pluginTerminal = row,
+                pluginTerminalOutput = "",
+                pluginTerminalConnected = true,
+                pluginTerminalExited = row.exited,
+                pluginTerminalExitCode = row.exitCode,
+            )
+        }
+        viewModelScope.launch {
+            try {
+                val sock = PluginTerminalSocket(api, row.id, row.end, terminalListener)
+                terminalSocket = sock
+                sock.connect()
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(pluginTerminalConnected = false, pluginTerminalsReason = e.message ?: "Terminal socket failed")
+                }
+            }
+        }
+    }
+
+    private val terminalListener = object : PluginTerminalSocket.Listener {
+        override fun onOpen() {
+            _state.update { it.copy(pluginTerminalConnected = true) }
+        }
+
+        override fun onHello(row: TerminalRow?, start: Int, end: Int) {
+            val clear = start > terminalEnd && terminalEnd > 0
+            if (end > 0) terminalEnd = end
+            _state.update { st ->
+                st.copy(
+                    pluginTerminal = row ?: st.pluginTerminal,
+                    pluginTerminalConnected = true,
+                    pluginTerminalOutput = if (clear) "" else st.pluginTerminalOutput,
+                )
+            }
+        }
+
+        override fun onOutput(text: String, end: Int) {
+            if (end > 0) terminalEnd = end
+            appendTerminalOutput(text)
+        }
+
+        override fun onExit(code: Int?, end: Int) {
+            if (end > 0) terminalEnd = end
+            _state.update { st ->
+                val id = st.pluginTerminal?.id
+                st.copy(
+                    pluginTerminalExited = true,
+                    pluginTerminalExitCode = code,
+                    pluginTerminals = st.pluginTerminals.map { t ->
+                        if (t.id == id) t.copy(exited = true, exitCode = code) else t
+                    },
+                )
+            }
+        }
+
+        override fun onClosed(reason: String) {
+            _state.update { it.copy(pluginTerminalConnected = false, pluginTerminalsReason = reason) }
+        }
+    }
+
+    private fun appendTerminalOutput(chunk: String) {
+        if (chunk.isEmpty()) return
+        val clean = stripAnsi(chunk)
+        if (clean.isEmpty()) return
+        _state.update { st ->
+            var out = st.pluginTerminalOutput + clean
+            if (out.length > 64_000) out = out.takeLast(64_000)
+            st.copy(pluginTerminalOutput = out)
+        }
+    }
+
+    /** Crude ANSI/VT stripper: the terminal is rendered as plain monospace text, not a VT emulator. */
+    private fun stripAnsi(input: String): String {
+        val ansi = Regex("\u001B\\[[0-9;?]*[ -/]*[@-~]")
+        val osc = Regex("\u001B\\][^\u0007\u001B]*(?:\u0007|\u001B\\\\)")
+        val single = Regex("\u001B[@-Z\\\\-_]")
+        val out = input.replace(ansi, "").replace(osc, "").replace(single, "")
+            .replace("\r\n", "\n").replace("\r", "\n")
+        val sb = StringBuilder(out.length)
+        for (ch in out) {
+            if (ch == '\n' || ch == '\t' || ch.code >= 0x20) sb.append(ch)
+        }
+        return sb.toString()
+    }
+
+    fun sendPluginTerminalInput(text: String) {
+        val sock = terminalSocket ?: return
+        sock.sendInput(if (text.endsWith("\n")) text else text + "\n")
+    }
+
+    fun sendPluginTerminalCtrlC() {
+        terminalSocket?.sendInput("\u0003")
+    }
+
+    fun clearPluginTerminalOutput() = _state.update { it.copy(pluginTerminalOutput = "") }
+
+    fun closePluginTerminal() {
+        terminalSocket?.close()
+        terminalSocket = null
+        _state.update {
+            it.copy(
+                pluginTerminal = null,
+                pluginTerminalOutput = "",
+                pluginTerminalConnected = false,
+                pluginTerminalExited = false,
+                pluginTerminalExitCode = null,
+            )
         }
     }
 

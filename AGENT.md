@@ -231,6 +231,51 @@ Contract: `docs/CONTRACT_CARDS.md` (card schema v7). Cards are the structured re
   (single-decision quick picks and per-decision approve/skip marks work), local steps ticks are
   in-memory only.
 
+## conduit_push rich surfaces (Android): artifacts, Live Pages, workspace, host terminals
+
+Contract: `docs/CONTRACT_CARDS.md` §3-§5. All routes are on the plugin base
+`/api/plugins/conduit_push` and capability-gated (absent caps hide the chats overflow entry and
+the screen renders an "unavailable" line instead of crashing).
+
+- `model/Surfaces.kt`: defensive parsers/types for `ArtifactItem`/`ArtifactPin`, `PageSummary`/
+  `PageMeta`/`PageVersion`, `WorkspaceEntry`/listing/search/recent/`ResolveResult`, git status/
+  diff/log/branches, `ReviewChangeSet`, `TerminalRow`/`PluginTerminalList`/`TerminalSettings`,
+  plus `parsePageDirective` (`::page{id="…" v="…"}`, quoted or bare attrs, skips fenced code) and
+  `stripPageDirectiveText`.
+- `net/ConduitSurfaces.kt`: capability-gated REST client over the signed-in `HermesApi`
+  (artifacts + pins GET/POST/DELETE, pages list/meta/html/delete/data, workspace list/search/
+  recent/resolve + actions `mkdir|new-file|save|move|duplicate|delete`, git status/diff/log/
+  branches, `review-changes`, terminals list/create/rename/delete/settings). Errors swallowed →
+  null/false like `ConduitExtras`.
+- `net/HermesApi.kt`: added `getText(path, timeoutMs)` returning raw body + headers (`/pages/{id}/html`
+  is text/html, not JSON) and `TextResponse`.
+- `net/TerminalSocket.kt`: `PluginTerminalSocket` — OkHttp WebSocket to
+  `/terminals/socket?id=&since=&ticket=` (mints a ws ticket), JSON `hello`/`output`(base64)/`exit`
+  frames in, `input`/`resize` out, close-code reasons mapped.
+- `ConduitViewModel.kt`: state + actions for all of the above (`openArtifacts`, artifacts paging by
+  `before`, pins toggle, artifact open via `/api/fs/read-data-url` (images/html) or
+  `/api/fs/read-text` (text in a `<pre>` preview); `openPages`, `openLivePage(id, v?)`,
+  `togglePageMeta`, `deletePage`; workspace root/mode, dir listing, file open in editor + save
+  with `expected_mtime`, resolve (navigates to the file/folder), search/recent, create/move/
+  duplicate/delete actions, git status/diff/log/branches read views, review-changes; host
+  terminal list/create/delete/rename, one active terminal with ANSI-stripped output buffer capped
+  at 64k chars, input + Ctrl-C; `ws*`/host-terminal state reset on disconnect).
+- `ui/Surfaces.kt`: `ArtifactsScreen` (kind chips, search, paging, pin/unpin, pinned view, link
+  copy, image viewer via root `ImageViewerDialog`), `PagesScreen` (list, versions expand,
+  open/delete), `WorkspaceScreen` (root field, Files/Search/Recent/Git/Reviews tabs, resolve
+  field, entry menu, editor, git diff dialog), `PluginTerminalsScreen` (+ `PluginTerminalView`).
+- `ui/ConduitApp.kt`: chats overflow entries Artifacts / Live Pages / Workspace / Host terminals
+  (capability-gated, next to Files/Projects); root-level preview dialogs (`pagePreview` sandboxed
+  WebView: no file/content access, no DOM storage; `mediaDataUrl` image viewer); `::page` button
+  in `MessageBubble` opens the page via `openLivePage`; `PreviewDialog` gained `sandboxed`.
+- Not implemented (deferred): host dev-server preview (`workspace-preview`, `/workspace/preview/…`
+  — iOS has no client either; needs a WebView request interceptor + `X-Conduit-Page-Headers`);
+  git write actions (init/stage/unstage/discard/commit/switch/pull/push/fetch — read views only);
+  artifact audio/video playback and `/api/fs/download` streaming >16 MB; Live Page
+  `window.hermes.storage` JS bridge + page-data editing UI (client methods exist); `/api/media`
+  fallback for gateway-local media; terminal is plain ANSI-stripped text (no VT emulator, no
+  viewport resize, no enable/disable settings toggle in UI); `::conduit-board` line placement.
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response

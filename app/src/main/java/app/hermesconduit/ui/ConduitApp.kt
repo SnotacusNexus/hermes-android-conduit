@@ -115,6 +115,8 @@ import app.hermesconduit.model.latestLiveRows
 import app.hermesconduit.model.LatestPreview
 import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.SessionRow
+import app.hermesconduit.model.parsePageDirective
+import app.hermesconduit.model.stripPageDirectiveText
 
 @Composable
 fun ConduitApp(vm: ConduitViewModel) {
@@ -131,6 +133,11 @@ fun ConduitApp(vm: ConduitViewModel) {
             state.muteTarget?.let { target ->
                 MuteDialog(target, onCancel = { vm.cancelMute() }) { muteS -> vm.setChatMuted(target, muteS) }
             }
+            // Live Page / artifact previews are global so both chat directives and the page list use them.
+            state.pagePreview?.let { p ->
+                PreviewDialog(p, state.pagePreviewLoading, sandboxed = true) { vm.closePagePreview() }
+            }
+            state.mediaDataUrl?.let { url -> ImageViewerDialog(url) { vm.closeMedia() } }
             when {
                 !state.connected -> ConnectionScreen(state, vm)
                 state.showCron -> CronScreen(state, vm)
@@ -139,7 +146,11 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showSkills -> SkillsScreen(state, vm)
                 state.showTools -> ToolsScreen(state, vm)
                 state.showTerminal -> TerminalScreen(state, vm)
+                state.showPluginTerminals -> PluginTerminalsScreen(state, vm)
                 state.showFiles -> FilesScreen(state, vm)
+                state.showArtifacts -> ArtifactsScreen(state, vm)
+                state.showPages -> PagesScreen(state, vm)
+                state.showWorkspace -> WorkspaceScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
@@ -286,6 +297,32 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             text = { Text("Projects") },
                             onClick = { menu = false; vm.openProjects() },
                         )
+                        if ("artifacts" in state.capabilities || "artifact-pins" in state.capabilities) {
+                            DropdownMenuItem(
+                                text = { Text("Artifacts") },
+                                onClick = { menu = false; vm.openArtifacts() },
+                            )
+                        }
+                        if ("pages" in state.capabilities) {
+                            DropdownMenuItem(
+                                text = { Text("Live Pages") },
+                                onClick = { menu = false; vm.openPages() },
+                            )
+                        }
+                        if ("workspace-files" in state.capabilities || "workspace-git" in state.capabilities ||
+                            "review-changes" in state.capabilities
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Workspace") },
+                                onClick = { menu = false; vm.openWorkspace() },
+                            )
+                        }
+                        if ("terminals" in state.capabilities) {
+                            DropdownMenuItem(
+                                text = { Text("Host terminals") },
+                                onClick = { menu = false; vm.openPluginTerminals() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Settings") },
                             onClick = { menu = false; vm.openSettings() },
@@ -829,6 +866,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         onLoadDiff = { vm.loadDiff(it) },
                         onLoadReview = { id, round -> vm.loadReviewRound(id, round) },
                         onOpenHtml = { title, html -> htmlPreview = PreviewPayload(title, html) },
+                        onOpenPage = { id, v -> vm.openLivePage(id, v) },
                     )
                 }
             }
@@ -932,6 +970,7 @@ private fun MessageBubble(
     onLoadDiff: ((String) -> Unit)? = null,
     onLoadReview: ((String, Int?) -> Unit)? = null,
     onOpenHtml: ((String, String) -> Unit)? = null,
+    onOpenPage: ((String, Int?) -> Unit)? = null,
 ) {
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
@@ -979,6 +1018,7 @@ private fun MessageBubble(
             val previewPath = remember(m.key) {
                 Regex("::preview\\{file=\"([^\"]+)\"\\}").find(m.text)?.groupValues?.get(1)
             }
+            val pageDirective = remember(m.key) { parsePageDirective(m.text) }
             val attachedImagePath = remember(m.key) {
                 Regex("\\[Image attached at: ([^\\]]+)\\]").find(m.text)?.groupValues?.get(1)
             }
@@ -1002,9 +1042,9 @@ private fun MessageBubble(
                     onLongClick = { menu = true },
                 ),
             ) {
-                val displayText = if (previewPath != null)
-                    m.text.replace(Regex("::preview\\{file=\"([^\"]+)\"\\}"), "").trim()
-                else m.text
+                val displayText = stripPageDirectiveText(
+                    m.text.replace(Regex("::preview\\{file=\"([^\"]+)\"\\}"), "")
+                ).trim()
                 val cleanedText = displayText
                     .replace(Regex("(?m)^\\s*::conduit-board\\{[^}]*\\}\\s*$"), "")
                     .trim()
@@ -1022,6 +1062,11 @@ private fun MessageBubble(
             if (previewPath != null && onPreview != null) {
                 TextButton(onClick = { onPreview(previewPath) }) {
                     Text("▶ Preview " + previewPath.substringAfterLast('/'))
+                }
+            }
+            if (pageDirective != null && onOpenPage != null) {
+                TextButton(onClick = { onOpenPage(pageDirective.id, pageDirective.v) }) {
+                    Text("▶ Page " + pageDirective.id + (pageDirective.v?.let { " v$it" } ?: ""))
                 }
             }
             val board = m.board
@@ -1738,7 +1783,7 @@ private fun TerminalScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 
 @Composable
-internal fun PreviewDialog(p: PreviewPayload, loading: Boolean, onClose: () -> Unit) {
+internal fun PreviewDialog(p: PreviewPayload, loading: Boolean, sandboxed: Boolean = false, onClose: () -> Unit) {
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -1760,7 +1805,14 @@ internal fun PreviewDialog(p: PreviewPayload, loading: Boolean, onClose: () -> U
                         factory = { ctx ->
                             WebView(ctx).apply {
                                 settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
+                                if (sandboxed) {
+                                    // Live Page HTML is untrusted: no file/content access, no DOM storage.
+                                    settings.allowFileAccess = false
+                                    settings.allowContentAccess = false
+                                    settings.domStorageEnabled = false
+                                } else {
+                                    settings.domStorageEnabled = true
+                                }
                                 settings.useWideViewPort = true
                                 settings.loadWithOverviewMode = true
                                 loadDataWithBaseURL(null, p.html, "text/html", "utf-8", null)
