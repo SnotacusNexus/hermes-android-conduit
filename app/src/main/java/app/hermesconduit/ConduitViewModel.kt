@@ -178,6 +178,7 @@ data class ConduitUiState(
     val preview: PreviewPayload? = null,
     val previewLoading: Boolean = false,
     val showSettings: Boolean = false,
+    val imgData: Map<String, String> = emptyMap(),
     val showVoice: Boolean = false,
     val voiceOn: Boolean = false,
     val voiceTts: Boolean = false,
@@ -890,6 +891,22 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(fsSaving = false, fsFile = FsFile(path, content, false)) }
             } catch (e: Exception) {
                 _state.update { it.copy(fsSaving = false, error = e.message ?: "save failed") }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ chat images
+
+    /** Fetch an image the transcript points at ([Image attached at: …]) as a data URL. */
+    fun loadImage(path: String) {
+        if (_state.value.imgData.containsKey(path)) return
+        val api = api ?: return
+        viewModelScope.launch {
+            try {
+                val res = api.get("/api/fs/read-data-url?path=" + android.net.Uri.encode(path))
+                val dataUrl = res?.str("dataUrl") ?: return@launch
+                _state.update { it.copy(imgData = it.imgData + (path to dataUrl)) }
+            } catch (_: Exception) {
             }
         }
     }

@@ -33,7 +33,8 @@ Checked boxes are in the code today.
 - [x] Camera capture (FileProvider cache Uri → `TakePicture` → `image.attach_bytes`)
 - [x] Audio file attachment (paperclip → Audio → `file.attach`)
 - [ ] Paste-to-attachment — text paste works in the composer; clipboard images deferred
-- [ ] Image mosaic, viewer, swipe, save/share — deferred
+- [x] Chat image rendering: `[Image attached at: <path>]` → thumbnail via `/api/fs/read-data-url`, tap → full-screen viewer
+- [ ] Image mosaic/swipe, save/share
 - [x] Steer (mid-turn `session.steer`), stop with generation fence, context meter (`session.stats`), Usage dialog, Compress Now (`session.mutate operation=compress`)
 - [x] Queue strip (queued admissions from `session.info`/resume/receipt, ✕ → `prompt.cancel`)
 - [ ] Cost ($) — blocked: session.stats exposes no cost field

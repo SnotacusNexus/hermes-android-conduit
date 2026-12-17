@@ -82,6 +82,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.foundation.Image
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import android.webkit.WebView
@@ -369,6 +372,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var draft by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var chatQuery by remember { mutableStateOf("") }
+    var viewerUrl by remember { mutableStateOf<String?>(null) }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -440,6 +444,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     if (state.showModelPicker) ModelPickerDialog(state, vm)
     state.preview?.let { p ->
         PreviewDialog(p, state.previewLoading) { vm.closePreview() }
+    }
+    viewerUrl?.let { url ->
+        ImageViewerDialog(url) { viewerUrl = null }
     }
     if (state.showStats) StatsDialog(state, vm)
     Scaffold(
@@ -611,7 +618,14 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 state = listState,
             ) {
                 items(shownMessages, key = { it.key }) { m ->
-                    MessageBubble(m, onBranch = { vm.branchFrom(m) }, onPreview = { vm.openPreview(it) })
+                    MessageBubble(
+                        m,
+                        onBranch = { vm.branchFrom(m) },
+                        onPreview = { vm.openPreview(it) },
+                        imgData = state.imgData,
+                        onLoadImage = { vm.loadImage(it) },
+                        onViewImage = { viewerUrl = it },
+                    )
                 }
             }
         }
@@ -620,7 +634,14 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null, onPreview: ((String) -> Unit)? = null) {
+private fun MessageBubble(
+    m: ChatMessage,
+    onBranch: (() -> Unit)? = null,
+    onPreview: ((String) -> Unit)? = null,
+    imgData: Map<String, String> = emptyMap(),
+    onLoadImage: ((String) -> Unit)? = null,
+    onViewImage: ((String) -> Unit)? = null,
+) {
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
     var menu by remember { mutableStateOf(false) }
@@ -666,6 +687,21 @@ private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null, onPrev
             }
             val previewPath = remember(m.key) {
                 Regex("::preview\\{file=\"([^\"]+)\"\\}").find(m.text)?.groupValues?.get(1)
+            }
+            val attachedImagePath = remember(m.key) {
+                Regex("\\[Image attached at: ([^\\]]+)\\]").find(m.text)?.groupValues?.get(1)
+            }
+            if (attachedImagePath != null) {
+                LaunchedEffect(attachedImagePath) { onLoadImage?.invoke(attachedImagePath) }
+                val dataUrl = imgData[attachedImagePath]
+                if (dataUrl != null) {
+                    DataUrlImage(
+                        dataUrl = dataUrl,
+                        modifier = Modifier
+                            .heightIn(max = 260.dp)
+                            .clickable { onViewImage?.invoke(dataUrl) },
+                    )
+                }
             }
             if (m.text.isNotBlank() || m.streaming) Surface(
                 color = bg,
@@ -1611,6 +1647,40 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+        }
+    }
+}
+
+
+@Composable
+private fun DataUrlImage(dataUrl: String, modifier: Modifier = Modifier) {
+    val bmp = remember(dataUrl) {
+        runCatching {
+            val b64 = dataUrl.substringAfter(",", "")
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+        }.getOrNull()
+    }
+    if (bmp != null) {
+        Image(
+            bitmap = bmp,
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = ContentScale.Fit,
+        )
+    }
+}
+
+@Composable
+private fun ImageViewerDialog(dataUrl: String, onClose: () -> Unit) {
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxSize().clickable { onClose() }, contentAlignment = Alignment.Center) {
+                DataUrlImage(dataUrl, Modifier.fillMaxSize())
+            }
         }
     }
 }
