@@ -8,6 +8,7 @@ import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.StreamEvent
 import app.hermesconduit.model.bool
+import app.hermesconduit.model.int
 import app.hermesconduit.model.messageFromRow
 import app.hermesconduit.model.parseSessionRow
 import app.hermesconduit.model.obj
@@ -47,6 +48,8 @@ data class ClarifyQuestion(
 
 data class ClarifyRequest(val requestId: String, val sessionId: String, val questions: List<ClarifyQuestion>)
 
+data class ModelChoice(val provider: String, val providerName: String, val model: String)
+
 data class ConduitUiState(
     val baseUrl: String = "",
     val username: String = "",
@@ -62,6 +65,10 @@ data class ConduitUiState(
     val busy: Boolean = false,
     val approval: ApprovalRequest? = null,
     val clarify: ClarifyRequest? = null,
+    val model: String? = null,
+    val modelOptions: List<ModelChoice> = emptyList(),
+    val loadingModels: Boolean = false,
+    val showModelPicker: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -78,6 +85,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
 
     private var rpc: HermesRpc? = null
+    private var revision = 0
+    private var generation = 0
     private var eventJob: Job? = null
     private var closedJob: Job? = null
     private var requestJob: Job? = null
@@ -209,7 +218,17 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val msgs = (res.jsonObject["messages"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) }
                     ?: emptyList()
-                _state.update { it.copy(messages = msgs) }
+                val info = res.jsonObject["info"] as? JsonObject
+                val curModel = info?.str("model")
+                val curProv = info?.str("provider")
+                revision = res.jsonObject.int("revision") ?: revision
+                generation = res.jsonObject.int("execution_generation") ?: generation
+                _state.update {
+                    it.copy(
+                        messages = msgs,
+                        model = curModel?.let { m -> if (!curProv.isNullOrBlank()) "$curProv/$m" else m },
+                    )
+                }
                 // Approvals/clarify requests still waiting (reconnect snapshot).
                 (res.jsonObject["open_requests"] as? JsonArray)?.forEach { el ->
                     val o = el as? JsonObject ?: return@forEach
@@ -257,6 +276,91 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ model
+
+    fun openModelPicker() {
+        _state.update { it.copy(showModelPicker = true) }
+        loadModelOptions()
+    }
+
+    fun closeModelPicker() = _state.update { it.copy(showModelPicker = false) }
+
+    fun loadModelOptions() {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingModels = true, error = null) }
+            try {
+                val res = client.call("model.options", buildJsonObject {
+                    put("explicit_only", true)
+                    put("session_id", cur.id)
+                }, timeoutMs = 60_000)
+                val r = res.jsonObject
+                val choices = (r["providers"] as? JsonArray)?.flatMap { el ->
+                    val p = el as? JsonObject ?: return@flatMap emptyList()
+                    val slug = p.str("slug") ?: return@flatMap emptyList()
+                    val name = p.str("name") ?: slug
+                    (p["models"] as? JsonArray)?.mapNotNull { mEl ->
+                        val m = (mEl as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        ModelChoice(slug, name, m)
+                    } ?: emptyList()
+                } ?: emptyList()
+                val curModel = r.str("model")
+                val curProv = r.str("provider")
+                _state.update {
+                    it.copy(
+                        modelOptions = choices,
+                        loadingModels = false,
+                        model = if (curModel != null) "$curProv/$curModel" else it.model,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingModels = false, error = e.message) }
+            }
+        }
+    }
+
+    fun pickModel(c: ModelChoice) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                if (client.sessionAuthority.value) {
+                    var res = client.call("session.mutate", mutateModelParams(cur.id, c))
+                    if ((res.jsonObject.bool("confirm_required") == true)) {
+                        val token = res.jsonObject.str("confirm") ?: ""
+                        res = client.call("session.mutate", mutateModelParams(cur.id, c, token))
+                    }
+                    val obj = res.jsonObject
+                    revision = obj.int("revision") ?: revision
+                    generation = obj.int("execution_generation") ?: generation
+                } else {
+                    client.call("config.set", buildJsonObject {
+                        put("key", "model")
+                        put("session_id", cur.id)
+                        put("value", "${c.model} --provider ${c.provider} --session")
+                    })
+                }
+                _state.update { it.copy(model = "${c.provider}/${c.model}", showModelPicker = false, error = null) }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "model switch failed") }
+            }
+        }
+    }
+
+    private fun mutateModelParams(sessionId: String, c: ModelChoice, confirmToken: String? = null) = buildJsonObject {
+        put("session_id", sessionId)
+        put("request_id", UUID.randomUUID().toString())
+        put("operation", "model")
+        put("expected_revision", revision)
+        put("expected_generation", generation)
+        putJsonObject("payload") {
+            put("model", c.model)
+            put("provider", c.provider)
+            if (confirmToken != null) put("confirm", confirmToken)
         }
     }
 

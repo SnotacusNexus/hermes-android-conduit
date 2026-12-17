@@ -42,7 +42,7 @@ Checked boxes are in the code today.
 ## Host surfaces
 
 - [ ] Profiles (multi-dashboard, combined dashboards)
-- [ ] Model picker (`model.options`, `model.set`), providers, plan limits
+- [x] Model picker (`model.options` → `session.mutate` operation=model on the authority, `config.set` otherwise)
 - [ ] Cron jobs, Kanban, terminals (Code tab), skills, MCP servers
 - [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
 

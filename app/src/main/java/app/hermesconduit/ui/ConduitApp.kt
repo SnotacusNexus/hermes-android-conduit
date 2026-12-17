@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -245,6 +246,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     state.clarify?.let { c ->
         ClarifyDialog(c) { answers -> vm.respondClarify(answers) }
     }
+    if (state.showModelPicker) ModelPickerDialog(state, vm)
     Scaffold(
         topBar = {
             TopAppBar(
@@ -255,6 +257,13 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    TextButton(onClick = { vm.openModelPicker() }) {
+                        Text(
+                            state.model?.substringAfterLast('/') ?: "Model",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                        )
+                    }
                     if (state.busy) {
                         IconButton(onClick = { vm.interrupt() }) {
                             Icon(Icons.Filled.Stop, contentDescription = "Stop")
@@ -408,5 +417,32 @@ private fun ClarifyDialog(c: ClarifyRequest, onDone: (Map<String, String>) -> Un
         },
         confirmButton = { TextButton(onClick = { onDone(answers.toMap()) }) { Text("Send") } },
         dismissButton = { TextButton(onClick = { onDone(emptyMap()) }) { Text("Skip") } },
+    )
+}
+
+
+@Composable
+private fun ModelPickerDialog(state: ConduitUiState, vm: ConduitViewModel) {
+    AlertDialog(
+        onDismissRequest = { vm.closeModelPicker() },
+        title = { Text("Model") },
+        text = {
+            if (state.loadingModels) {
+                CircularProgressIndicator()
+            } else {
+                LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
+                    items(state.modelOptions) { c ->
+                        val label = "${c.provider}/${c.model}"
+                        TextButton(onClick = { vm.pickModel(c) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = if (label == state.model) "✓ $label" else label,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { vm.closeModelPicker() }) { Text("Close") } },
     )
 }
