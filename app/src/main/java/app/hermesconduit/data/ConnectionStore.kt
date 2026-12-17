@@ -67,7 +67,13 @@ class ConnectionStore(context: Context) {
         get() = prefs.getBoolean(KEY_PREDICT, false)
         set(v) = prefs.edit().putBoolean(KEY_PREDICT, v).apply()
 
+    /** Unix millis of the last successful in-app update check (daily auto-check throttle). */
+    var updateLastCheck: Long
+        get() = prefs.getLong(KEY_UPDATE_CHECK, 0L)
+        set(v) = prefs.edit().putLong(KEY_UPDATE_CHECK, v).apply()
+
     companion object {
+        private const val KEY_UPDATE_CHECK = "update_last_check"
         private const val KEY_URL = "base_url"
         private const val KEY_USER = "username"
         private const val KEY_PASS = "password"

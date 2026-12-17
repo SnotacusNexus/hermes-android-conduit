@@ -333,6 +333,34 @@ frame: `{"jsonrpc":"2.0","id":"srq-…","result":{…}}`.
 - `request.cancel` event carries the withdrawn id in payload.id (`StreamEvent.messageId`).
 - Unknown methods get `-32601` so the gateway stops waiting.
 
+## In-app update (Settings → Check for updates)
+
+- Source: the public download portal `https://download.gophernuttz.us` (no auth):
+  `GET /api/files` → `{files:[{name,size_bytes,modified_timestamp,modified,size}],...}` and
+  `GET /download/<filename>` serves the APK (Range supported). New builds are published on the
+  host as `hermes-conduit-<version>-debug-<date>.apk` + `hermes-conduit-latest.apk` in
+  `/var/www/downloads` → `https://download.gophernuttz.us/download/hermes-conduit-latest.apk`.
+- `net/AppUpdater.kt`: OkHttp fetch of `/api/files` (picks `hermes-conduit-latest.apk` if present,
+  else the newest `hermes-conduit-*.apk` by `modified_timestamp`) + streaming download to
+  `cacheDir/updates/hermes-conduit-update.apk` with throttled progress callbacks.
+- `ConduitViewModel`: compares the release `modified_timestamp` (ms) with the installed package's
+  `lastUpdateTime` → `updateStatus` is "Update available (18.3 MB)" or "Up to date" (errors are
+  shown in the status line, never crash). `maybeAutoCheckUpdates()` runs a silent check once per
+  24 h on ViewModel init (`ConnectionStore.updateLastCheck`), setting `updateAvailable` which
+  shows an "Update available" banner at the top of the Chats list (tap → Settings).
+- `ui/ConduitApp.kt` Settings → About has an Updates section: status line, "Check for updates"
+  button, and a "Download (18.3 MB)" button when an update is available with a
+  `LinearProgressIndicator` + bytes/total line while downloading.
+- Install: `REQUEST_INSTALL_PACKAGES` permission in the manifest. Download button checks
+  `packageManager.canRequestPackageInstalls()` — if false it opens
+  `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` for this package and tells the user to allow
+  "Install unknown apps" then tap Check again. When the APK is ready a `LaunchedEffect` on
+  `updateInstallPath` launches `ACTION_VIEW` with the existing FileProvider URI
+  (`${applicationId}.fileprovider`, `cache-path updates/` in `file_paths.xml`), type
+  `application/vnd.android.package-archive`, `FLAG_GRANT_READ_URI_PERMISSION`.
+- Test note: comparing against `lastUpdateTime` means a build installed *after* the portal file's
+  mtime reports "Up to date" — publish a newer APK (newer mtime) to see "Update available".
+
 ## Waydroid testing notes
 
 - The guest needs a default route in the `eth0` table + DNS when its connectivity service has no

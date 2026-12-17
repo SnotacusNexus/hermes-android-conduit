@@ -63,6 +63,8 @@ import app.hermesconduit.model.tapMessage
 import app.hermesconduit.audio.LocalLiveMic
 import app.hermesconduit.audio.LocalLivePlayer
 import app.hermesconduit.net.ConduitExtras
+import app.hermesconduit.net.AppUpdater
+import app.hermesconduit.net.UpdateRelease
 import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
@@ -357,6 +359,16 @@ data class ConduitUiState(
     val localLiveError: String? = null,
     val localLivePartial: String = "",
     val localLiveTranscript: List<LocalLiveLine> = emptyList(),
+    // ---- in-app update (download portal) ----
+    val updateChecking: Boolean = false,
+    val updateDownloading: Boolean = false,
+    val updateAvailable: Boolean = false,
+    val updateStatus: String = "",
+    val updateProgress: Float? = null,
+    val updateProgressText: String = "",
+    val updateInstallPath: String? = null,
+    val updateReleaseName: String = "",
+    val updateReleaseSize: String = "",
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -390,7 +402,143 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         ) {
             connect()
         }
+        maybeAutoCheckUpdates()
     }
+
+    // ---- in-app update (https://download.gophernuttz.us) ----
+    private var updateJob: Job? = null
+    private var updateRelease: UpdateRelease? = null
+
+    private fun installedUpdateMillis(): Long = runCatching {
+        val app = getApplication<Application>()
+        app.packageManager.getPackageInfo(app.packageName, 0).lastUpdateTime
+    }.getOrDefault(0L)
+
+    /** Auto-check once per day on launch; sets `updateAvailable` for the chats banner. */
+    fun maybeAutoCheckUpdates() {
+        val since = System.currentTimeMillis() - store.updateLastCheck
+        if (store.updateLastCheck > 0L && since < 24L * 60 * 60 * 1000) return
+        if (_state.value.updateChecking || _state.value.updateDownloading) return
+        checkForUpdates(silent = true)
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        if (_state.value.updateChecking || _state.value.updateDownloading) return
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    updateChecking = true,
+                    updateStatus = if (silent && it.updateStatus.isNotBlank()) it.updateStatus else "Checking for updates…",
+                )
+            }
+            try {
+                val rel = AppUpdater.fetchLatest()
+                if (rel == null) {
+                    _state.update {
+                        it.copy(
+                            updateChecking = false,
+                            updateAvailable = false,
+                            updateStatus = "No builds found on the download portal.",
+                        )
+                    }
+                    return@launch
+                }
+                store.updateLastCheck = System.currentTimeMillis()
+                updateRelease = rel
+                val newer = rel.modifiedMillis > installedUpdateMillis()
+                if (newer) {
+                    _state.update {
+                        it.copy(
+                            updateChecking = false,
+                            updateAvailable = true,
+                            updateReleaseName = rel.name,
+                            updateReleaseSize = rel.sizeLabel,
+                            updateStatus = "Update available (" + rel.sizeLabel + ")",
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            updateChecking = false,
+                            updateAvailable = false,
+                            updateReleaseName = rel.name,
+                            updateReleaseSize = rel.sizeLabel,
+                            updateStatus = "Up to date",
+                        )
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        updateChecking = false,
+                        updateStatus = if (silent) it.updateStatus else "Couldn't check for updates: " + (e.message ?: "no network"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun setUpdateNotice(msg: String) = _state.update { it.copy(updateStatus = msg) }
+
+    fun downloadUpdate() {
+        val rel = updateRelease ?: run {
+            _state.update { it.copy(updateStatus = "Check for updates first.") }
+            return
+        }
+        if (_state.value.updateDownloading) return
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            val app = getApplication<Application>()
+            val dir = java.io.File(app.cacheDir, "updates").apply { mkdirs() }
+            val dest = java.io.File(dir, "hermes-conduit-update.apk")
+            runCatching { dest.delete() }
+            _state.update {
+                it.copy(
+                    updateDownloading = true,
+                    updateProgress = 0f,
+                    updateProgressText = "Starting download…",
+                    updateInstallPath = null,
+                    updateStatus = "Downloading update…",
+                )
+            }
+            try {
+                AppUpdater.download(rel, dest) { done, total ->
+                    _state.update {
+                        it.copy(
+                            updateProgress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null,
+                            updateProgressText = "Downloading… " + AppUpdater.formatBytes(done) +
+                                (if (total > 0) " / " + AppUpdater.formatBytes(total) else ""),
+                        )
+                    }
+                }
+                _state.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateProgress = 1f,
+                        updateProgressText = "Downloaded " + rel.sizeLabel,
+                        updateStatus = "Update ready to install",
+                        updateInstallPath = dest.absolutePath,
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        updateDownloading = false,
+                        updateProgress = null,
+                        updateProgressText = "",
+                        updateStatus = "Download failed: " + (e.message ?: "error"),
+                    )
+                }
+            }
+        }
+    }
+
+    fun consumeUpdateInstall() = _state.update { it.copy(updateInstallPath = null) }
 
     /** App shortcut (NEW_CHAT / ASK): create a chat now, or as soon as we connect. */
     fun requestNewChat() {

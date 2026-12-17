@@ -62,7 +62,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Scaffold
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.FileProvider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -353,6 +358,24 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
             }
             var query by remember { mutableStateOf("") }
+            if (state.updateAvailable) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    modifier = Modifier.fillMaxWidth().clickable { vm.openSettings() },
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "Update available" + if (state.updateReleaseSize.isNotBlank()) " (" + state.updateReleaseSize + ")" else "",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text("Open Settings", style = MaterialTheme.typography.labelMedium)
+                    }
+                }
+            }
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -2055,6 +2078,35 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    val ctx = LocalContext.current
+    // Launch the Android package installer once a downloaded APK is ready.
+    LaunchedEffect(state.updateInstallPath) {
+        val path = state.updateInstallPath ?: return@LaunchedEffect
+        val apk = java.io.File(path)
+        if (!apk.exists()) {
+            vm.setUpdateNotice("Downloaded file is missing; tap Check for updates again.")
+            vm.consumeUpdateInstall()
+            return@LaunchedEffect
+        }
+        if (!ctx.packageManager.canRequestPackageInstalls()) {
+            vm.setUpdateNotice("Allow 'Install unknown apps' for Hermes Conduit, then tap Check again.")
+            runCatching {
+                ctx.startActivity(
+                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName))
+                )
+            }
+            vm.consumeUpdateInstall()
+            return@LaunchedEffect
+        }
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", apk)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching { ctx.startActivity(intent) }
+            .onFailure { vm.setUpdateNotice("Couldn't open installer: " + (it.message ?: "error")) }
+        vm.consumeUpdateInstall()
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -2142,6 +2194,51 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.height(20.dp))
+            Text("Updates", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            if (state.updateStatus.isNotBlank()) {
+                Text(
+                    state.updateStatus,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (state.updateAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+            }
+            if (state.updateDownloading) {
+                val p = state.updateProgress
+                if (p != null) {
+                    LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(state.updateProgressText, style = MaterialTheme.typography.bodySmall)
+                Spacer(Modifier.height(8.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(
+                    onClick = { vm.checkForUpdates() },
+                    enabled = !state.updateChecking && !state.updateDownloading,
+                ) { Text(if (state.updateChecking) "Checking…" else "Check for updates") }
+                if (state.updateAvailable && !state.updateDownloading) {
+                    Spacer(Modifier.width(12.dp))
+                    Button(onClick = {
+                        if (!ctx.packageManager.canRequestPackageInstalls()) {
+                            vm.setUpdateNotice("Allow 'Install unknown apps' for Hermes Conduit, then tap Check again.")
+                            runCatching {
+                                ctx.startActivity(
+                                    Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.packageName))
+                                )
+                            }
+                        } else {
+                            vm.downloadUpdate()
+                        }
+                    }) {
+                        Text(if (state.updateReleaseSize.isNotBlank()) "Download (" + state.updateReleaseSize + ")" else "Download")
+                    }
+                }
+            }
         }
     }
 }
