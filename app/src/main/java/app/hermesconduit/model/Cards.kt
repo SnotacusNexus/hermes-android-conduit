@@ -7,7 +7,10 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.put
 
 /**
  * Rich cards (docs/CONTRACT_CARDS.md, card schema v7).
@@ -214,6 +217,18 @@ data class RichReview(
     val settled: List<ReviewSettled> = emptyList(),
 )
 
+/**
+ * One mark on one decision: what GET /boards/reviews returns under `marks.decisions` and what
+ * POST /boards/taps `action:"review"` carries in its `marks[]` array (contract §2.2/§2.4).
+ * `mark` is `approve|change|skip`; `approve` needs an option, `skip` carries none.
+ */
+data class ReviewMarkEntry(
+    val decision: String,
+    val mark: String,
+    val option: String? = null,
+    val note: String? = null,
+)
+
 /** Response shape of GET /boards/reviews (`review` object, not the card's smaller review). */
 data class ReviewRound(
     val id: String,
@@ -223,7 +238,15 @@ data class ReviewRound(
     val forRef: String? = null,
     val decisions: List<ReviewDecision> = emptyList(),
     val pages: Map<String, String> = emptyMap(),
-)
+    /** Marks already sent on this round (empty until answered). */
+    val marks: List<ReviewMarkEntry> = emptyList(),
+    /** The round-level note sent with the marks, if any. */
+    val note: String? = null,
+) {
+    val wasSent: Boolean get() = marks.isNotEmpty() || note != null
+
+    fun markFor(decisionId: String): ReviewMarkEntry? = marks.firstOrNull { it.decision == decisionId }
+}
 
 data class ComposedItem(
     val kind: String,
@@ -925,6 +948,19 @@ fun parseReviewRound(o: JsonObject?): ReviewRound? {
         val html = (v as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return@forEach
         pages[k] = html
     }
+    val given = r.obj("marks")
+    val marks = given?.arr("decisions")?.mapNotNull { el ->
+        val m = el as? JsonObject ?: return@mapNotNull null
+        val decision = m.str("decision")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+        val mark = m.str("mark")?.takeIf { it in REVIEW_MARKS } ?: return@mapNotNull null
+        ReviewMarkEntry(
+            decision = decision,
+            mark = mark,
+            option = m.str("option")?.takeIf { it.isNotBlank() },
+            note = m.str("note")?.takeIf { it.isNotBlank() }?.take(REVIEW_NOTE_MAX),
+        )
+    } ?: emptyList()
+    val roundNote = given?.str("note")?.takeIf { it.isNotBlank() }?.take(REVIEW_NOTE_MAX)
     return ReviewRound(
         id = id,
         round = r.int("round") ?: 1,
@@ -933,5 +969,37 @@ fun parseReviewRound(o: JsonObject?): ReviewRound? {
         forRef = r.str("for"),
         decisions = decisions,
         pages = pages,
+        marks = marks,
+        note = roundNote,
     )
 }
+
+/** Review mark kinds the plugin stores (`review_store.MARKS`) and the note cap (`MAX_VALUE_CHARS`). */
+val REVIEW_MARKS: Set<String> = setOf("approve", "change", "skip")
+const val REVIEW_NOTE_MAX: Int = 2_000
+
+/** Whether a mark can be sent: an approval names its option; change/skip may omit it. */
+fun ReviewMarkEntry.isComplete(): Boolean =
+    decision.isNotBlank() && mark in REVIEW_MARKS &&
+        (mark != "approve" || !option.isNullOrBlank())
+
+/** Build the `review` object POST /boards/taps carries for a set of marks (contract §2.4). */
+fun reviewTapBody(round: Int, label: String, marks: List<ReviewMarkEntry>, note: String?): JsonObject =
+    buildJsonObject {
+        put("round", round)
+        put("label", label)
+        put("marks", buildJsonArray {
+            for (m in marks) {
+                if (!m.isComplete()) continue
+                add(buildJsonObject {
+                    put("decision", m.decision)
+                    put("mark", m.mark)
+                    if (m.mark != "skip" && !m.option.isNullOrBlank()) put("option", m.option)
+                    val n = m.note?.trim()
+                    if (!n.isNullOrEmpty()) put("note", n.take(REVIEW_NOTE_MAX))
+                })
+            }
+        })
+        val rn = note?.trim()
+        if (!rn.isNullOrEmpty()) put("note", rn.take(REVIEW_NOTE_MAX))
+    }

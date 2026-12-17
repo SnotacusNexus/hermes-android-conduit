@@ -114,6 +114,7 @@ import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.CardAction
 import app.hermesconduit.model.RichCard
 import app.hermesconduit.model.RichDiff
+import app.hermesconduit.model.ReviewMarkEntry
 import app.hermesconduit.model.ReviewRound
 import app.hermesconduit.model.cardsAvailable
 import app.hermesconduit.model.latestLiveRows
@@ -969,9 +970,10 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         onCardTap = { card, action, values -> vm.tapCard(card, action, values) },
                         onCardSend = { vm.sendPrompt(it) },
                         onChecklistToggle = { card, key, item, ticked -> vm.toggleChecklist(card, key, item, ticked) },
-                        onReviewMark = { card, decision, mark, option, note -> vm.sendReviewMark(card, decision, mark, option, note) },
+                        onReviewSubmit = { card, marks, note, onDone -> vm.sendReviewMarks(card, marks, note, onDone) },
                         onLoadDiff = { vm.loadDiff(it) },
                         onLoadReview = { id, round -> vm.loadReviewRound(id, round) },
+                        onRefreshReview = { id, round -> vm.refreshReviewRound(id, round) },
                         onOpenHtml = { title, html -> htmlPreview = PreviewPayload(title, html) },
                         onOpenPage = { id, v -> vm.openLivePage(id, v) },
                     )
@@ -1073,9 +1075,10 @@ private fun MessageBubble(
     onCardTap: ((RichCard, CardAction, Map<String, String>) -> Unit)? = null,
     onCardSend: ((String) -> Unit)? = null,
     onChecklistToggle: ((RichCard, String, String, Boolean) -> Unit)? = null,
-    onReviewMark: ((RichCard, String, String, String?, String?) -> Unit)? = null,
+    onReviewSubmit: ((RichCard, List<ReviewMarkEntry>, String?, (String?) -> Unit) -> Unit)? = null,
     onLoadDiff: ((String) -> Unit)? = null,
     onLoadReview: ((String, Int?) -> Unit)? = null,
+    onRefreshReview: ((String, Int?) -> Unit)? = null,
     onOpenHtml: ((String, String) -> Unit)? = null,
     onOpenPage: ((String, Int?) -> Unit)? = null,
 ) {
@@ -1189,9 +1192,13 @@ private fun MessageBubble(
                     onTap = { card, action, values -> onCardTap?.invoke(card, action, values) },
                     onSend = { text -> onCardSend?.invoke(text) },
                     onChecklist = { card, key, item, ticked -> onChecklistToggle?.invoke(card, key, item, ticked) },
-                    onReviewMark = { card, decision, mark, option, note -> onReviewMark?.invoke(card, decision, mark, option, note) },
+                    onReviewSubmit = { card, marks, note, onDone ->
+                        val cb = onReviewSubmit
+                        if (cb != null) cb(card, marks, note, onDone) else onDone("Not connected to the host")
+                    },
                     onLoadDiff = { id -> onLoadDiff?.invoke(id) },
                     onLoadReview = { id, round -> onLoadReview?.invoke(id, round) },
+                    onRefreshReview = { id, round -> onRefreshReview?.invoke(id, round) },
                 )
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {

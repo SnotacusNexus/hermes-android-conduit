@@ -82,8 +82,11 @@ import app.hermesconduit.model.PulseState
 import app.hermesconduit.model.ReplySpeed
 import app.hermesconduit.model.ResolveResult
 import app.hermesconduit.model.ReviewChangeSet
+import app.hermesconduit.model.ReviewMarkEntry
 import app.hermesconduit.model.ReviewRound
 import app.hermesconduit.model.RichCard
+import app.hermesconduit.model.isComplete
+import app.hermesconduit.model.reviewTapBody
 import app.hermesconduit.model.RichDiff
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.SessionUsage
@@ -1382,34 +1385,42 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Send review marks through POST /boards/taps with action "review" (§2.2/§2.4). A quick pick
-     * (one decision, approve) sends "<label> <option_id> · <option_label>" per the contract.
+     * Send review marks through POST /boards/taps with action "review" (§2.2/§2.4), all marks in
+     * one pass. A quick pick (one decision, approve) sends "<label> <option_id> · <option_label>"
+     * per the contract; several decisions send `label` + card title and the review sheet's marks.
+     * [onDone] gets null on success, or the server's `detail` verbatim on refusal/failure; on
+     * success the round is read again from GET /boards/reviews so sent marks show settled.
      */
-    fun sendReviewMark(
+    fun sendReviewMarks(
         card: RichCard,
-        decisionId: String,
-        mark: String,
-        optionId: String? = null,
+        marks: List<ReviewMarkEntry>,
         note: String? = null,
+        onDone: (String?) -> Unit = {},
     ) {
-        val ex = extras ?: return
-        val cur = _state.value.current ?: return
-        val review = card.review ?: return
-        if (!ex.has("card-taps")) return
-        val label = if (review.decisions.size == 1) "Picked" else "Sent review"
-        val markObj = buildJsonObject {
-            put("decision", decisionId)
-            put("mark", mark)
-            if (!optionId.isNullOrBlank()) put("option", optionId)
+        val ex = extras
+        val cur = _state.value.current
+        val review = card.review
+        val complete = marks.filter { it.isComplete() }
+        if (ex == null || cur == null || review == null) {
+            onDone("Not connected to the host")
+            return
         }
-        val reviewBody = buildJsonObject {
-            put("round", review.round)
-            put("label", label)
-            put("marks", buildJsonArray { add(markObj) })
-            if (!note.isNullOrBlank()) put("note", note.trim().take(2000))
+        if (complete.isEmpty()) {
+            onDone("Mark at least one decision to send")
+            return
         }
-        val message = if (mark == "approve" && !optionId.isNullOrBlank() && review.decisions.size == 1) {
+        if (!ex.has("card-taps")) {
+            onDone("Card taps are not available on this host")
+            return
+        }
+        val quick = review.decisions.size == 1
+        val label = if (quick) "Picked" else "Sent review"
+        val reviewBody = reviewTapBody(review.round, label, complete, note)
+        val message = if (quick && complete.size == 1 && complete[0].mark == "approve" &&
+            !complete[0].option.isNullOrBlank()
+        ) {
             val decision = review.decisions.first()
+            val optionId = complete[0].option!!
             val option = decision.options.firstOrNull { it.id == optionId }
             val optLabel = option?.label ?: optionId
             val text = "$label $optionId · $optLabel"
@@ -1424,9 +1435,37 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 action = "review",
                 review = reviewBody,
             )
-            val tapId = res.id ?: return@launch
-            sendPromptInternal(message, tapId, cur.id)
+            if (!res.ok || res.id == null) {
+                onDone(res.error ?: "Could not send the review")
+                return@launch
+            }
+            sendPromptInternal(message, res.id, cur.id)
+            onDone(null)
+            val refreshed = ex.reviewRound(review.id, review.round)
+            if (refreshed != null) {
+                val keys = setOf("${review.id}:${review.round}", "${review.id}:${refreshed.round}")
+                _state.update { st ->
+                    st.copy(reviewRounds = st.reviewRounds + keys.associateWith { refreshed })
+                }
+            }
         }
+    }
+
+    /**
+     * Send a single review mark (quick pick / legacy callers). Kept for convenience; the review
+     * sheet calls [sendReviewMarks] with every decision in one POST.
+     */
+    fun sendReviewMark(
+        card: RichCard,
+        decisionId: String,
+        mark: String,
+        optionId: String? = null,
+        note: String? = null,
+    ) {
+        sendReviewMarks(
+            card = card,
+            marks = listOf(ReviewMarkEntry(decision = decisionId, mark = mark, option = optionId, note = note)),
+        )
     }
 
     /** Optimistic checklist tick, then POST /boards/checklists with a single `change`. */
@@ -1478,6 +1517,27 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             val r = ex.reviewRound(id, round) ?: return@launch
             _state.update { it.copy(reviewRounds = it.reviewRounds + (key to r)) }
+        }
+    }
+
+    /**
+     * GET /boards/reviews again, replacing any kept round (sheet open / after Submit): the host
+     * may have advanced the round or another device may have answered it. Stored under the
+     * requested key and the round the host returned.
+     */
+    fun refreshReviewRound(id: String, round: Int? = null) {
+        val ex = extras ?: return
+        if (!ex.has("review-cards") || id.isBlank()) return
+        viewModelScope.launch {
+            val r = ex.reviewRound(id, round) ?: return@launch
+            val keys = buildSet {
+                add("$id:${r.round}")
+                add("$id:${round ?: 0}")
+                if (round != null) add("$id:$round")
+            }
+            _state.update { st ->
+                st.copy(reviewRounds = st.reviewRounds + keys.associateWith { r })
+            }
         }
     }
 

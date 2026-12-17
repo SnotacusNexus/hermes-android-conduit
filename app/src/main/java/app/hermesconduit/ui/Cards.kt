@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -48,16 +49,20 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import app.hermesconduit.model.CardAction
 import app.hermesconduit.model.CardPlace
 import app.hermesconduit.model.CardSource
 import app.hermesconduit.model.ComposedItem
 import app.hermesconduit.model.ComposedSection
 import app.hermesconduit.model.ReviewDecision
+import app.hermesconduit.model.ReviewMarkEntry
 import app.hermesconduit.model.ReviewRound
 import app.hermesconduit.model.RichCard
 import app.hermesconduit.model.RichBoard
 import app.hermesconduit.model.RichDiff
+import app.hermesconduit.model.RichReview
 import app.hermesconduit.model.cardTypeAllowed
 import app.hermesconduit.model.cardsAvailable
 import app.hermesconduit.model.checklistKey
@@ -82,9 +87,10 @@ fun RichBoardView(
     onTap: (RichCard, CardAction, Map<String, String>) -> Unit,
     onSend: (String) -> Unit,
     onChecklist: (RichCard, String, String, Boolean) -> Unit,
-    onReviewMark: (RichCard, String, String, String?, String?) -> Unit,
+    onReviewSubmit: (RichCard, List<ReviewMarkEntry>, String?, (String?) -> Unit) -> Unit,
     onLoadDiff: (String) -> Unit,
     onLoadReview: (String, Int?) -> Unit,
+    onRefreshReview: (String, Int?) -> Unit,
 ) {
     if (!cardsAvailable(capabilities)) return
 
@@ -150,9 +156,10 @@ fun RichBoardView(
                 onTap = onTap,
                 onSend = onSend,
                 onChecklist = onChecklist,
-                onReviewMark = onReviewMark,
+                onReviewSubmit = onReviewSubmit,
                 onLoadDiff = onLoadDiff,
                 onLoadReview = onLoadReview,
+                onRefreshReview = onRefreshReview,
             )
         } else {
             shown.forEachIndexed { i, c ->
@@ -169,9 +176,10 @@ fun RichBoardView(
                     onTap = onTap,
                     onSend = onSend,
                     onChecklist = onChecklist,
-                    onReviewMark = onReviewMark,
+                    onReviewSubmit = onReviewSubmit,
                     onLoadDiff = onLoadDiff,
                     onLoadReview = onLoadReview,
+                    onRefreshReview = onRefreshReview,
                 )
             }
         }
@@ -214,9 +222,10 @@ private fun RichCardView(
     onTap: (RichCard, CardAction, Map<String, String>) -> Unit,
     onSend: (String) -> Unit,
     onChecklist: (RichCard, String, String, Boolean) -> Unit,
-    onReviewMark: (RichCard, String, String, String?, String?) -> Unit,
+    onReviewSubmit: (RichCard, List<ReviewMarkEntry>, String?, (String?) -> Unit) -> Unit,
     onLoadDiff: (String) -> Unit,
     onLoadReview: (String, Int?) -> Unit,
+    onRefreshReview: (String, Int?) -> Unit,
 ) {
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
@@ -284,7 +293,10 @@ private fun RichCardView(
                 "progress" -> CardProgressBody(card)
                 "callout" -> CardCalloutBody(card)
                 "diff" -> CardDiffBody(card, cardKey, diffCache, onLoadDiff)
-                "review" -> CardReviewBody(card, capabilities, reviewRounds, imgData, onLoadImage, onLoadReview, onReviewMark, onOpenHtml, ctx)
+                "review" -> CardReviewBody(
+                    card, capabilities, reviewRounds, imgData, onLoadImage, onLoadReview,
+                    onRefreshReview, onReviewSubmit, onOpenHtml, ctx,
+                )
                 "composed" -> CardComposedBody(card, cardKey, fieldValues, imgData, onLoadImage, doAction)
                 else -> Text("Unsupported card: ${card.type}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -827,12 +839,19 @@ private fun CardReviewBody(
     imgData: Map<String, String>,
     onLoadImage: (String) -> Unit,
     onLoadReview: (String, Int?) -> Unit,
-    onReviewMark: (RichCard, String, String, String?, String?) -> Unit,
+    onRefreshReview: (String, Int?) -> Unit,
+    onReviewSubmit: (RichCard, List<ReviewMarkEntry>, String?, (String?) -> Unit) -> Unit,
     onOpenHtml: (String, String) -> Unit,
     ctx: Context,
 ) {
     val rv = card.review ?: return
     val round = reviewRounds["${rv.id}:${rv.round}"] ?: reviewRounds["${rv.id}:0"]
+    val sent = round?.wasSent == true
+    var sheetOpen by remember(rv.id, rv.round) { mutableStateOf(false) }
+    // One decision is a quick pick marked in the chat; several open the review sheet.
+    LaunchedEffect(rv.id, rv.round) {
+        if ("review-cards" in capabilities && round == null) onLoadReview(rv.id, rv.round)
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             "Round ${rv.round}" + (rv.forRef?.let { " · for $it" } ?: "") + (round?.rounds?.let { " of $it" } ?: ""),
@@ -842,33 +861,131 @@ private fun CardReviewBody(
         for (s in rv.settled) {
             Text("Settled: ${s.title} — ${s.mark}" + (s.choice?.let { " ($it)" } ?: ""), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        for (d in rv.decisions) DecisionRow(d, card, rv, round, capabilities, imgData, onLoadImage, onLoadReview, onReviewMark, onOpenHtml, ctx)
+        if (rv.decisions.size == 1) {
+            DecisionRow(rv.decisions.first(), card, rv, round, capabilities, imgData, onLoadImage, onReviewSubmit, onOpenHtml, ctx)
+        } else {
+            for (d in rv.decisions) ReviewDecisionSummary(d, round)
+            round?.note?.takeIf { it.isNotBlank() }?.let { n ->
+                Text("Round note: $n", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if ("review-cards" in capabilities) {
+                    Button(onClick = { sheetOpen = true }) {
+                        Text(if (sent) "Review" else "Review & mark")
+                    }
+                }
+                if (sent) {
+                    Text("Sent", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
         if (round == null && "review-cards" in capabilities) {
             TextButton(onClick = { onLoadReview(rv.id, rv.round) }) { Text("Load review pages") }
         }
     }
+    if (sheetOpen) {
+        ReviewSheet(
+            card = card,
+            rv = rv,
+            round = round ?: reviewRounds["${rv.id}:0"],
+            capabilities = capabilities,
+            imgData = imgData,
+            onLoadImage = onLoadImage,
+            onOpenHtml = onOpenHtml,
+            onRefreshReview = onRefreshReview,
+            onReviewSubmit = onReviewSubmit,
+            onDismiss = { sheetOpen = false },
+            ctx = ctx,
+        )
+    }
 }
 
+@Composable
+private fun ReviewMarkBadge(m: ReviewMarkEntry, decision: ReviewDecision) {
+    val word = when (m.mark) {
+        "approve" -> "Approve"
+        "change" -> "Change"
+        else -> "Skip"
+    }
+    val color = when (m.mark) {
+        "approve" -> Color(0xFF2E7D32)
+        "change" -> Color(0xFFEF6C00)
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    val option = if (m.mark == "skip") null else m.option?.let { id ->
+        decision.options.firstOrNull { it.id == id }?.let { "$id · ${it.label}" } ?: id
+    }
+    Text(
+        listOfNotNull(word, option).joinToString(" "),
+        style = MaterialTheme.typography.labelSmall,
+        fontWeight = FontWeight.SemiBold,
+        color = color,
+    )
+}
+
+/** One decision's row on a multi-decision card: title and sent mark, or its option ids. */
+@Composable
+private fun ReviewDecisionSummary(d: ReviewDecision, round: ReviewRound?) {
+    val mark = round?.markFor(d.id)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(d.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+            if (mark == null) {
+                Text(
+                    d.options.joinToString(" · ") { it.id },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else if (!mark.note.isNullOrBlank()) {
+                Text(mark.note!!, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        if (mark != null) ReviewMarkBadge(mark, d)
+    }
+}
+
+/** Single-decision quick pick: tapping an option approves it in one tap (unchanged behavior). */
 @Composable
 private fun DecisionRow(
     d: ReviewDecision,
     card: RichCard,
-    rv: app.hermesconduit.model.RichReview,
+    rv: RichReview,
     round: ReviewRound?,
     capabilities: Set<String>,
     imgData: Map<String, String>,
     onLoadImage: (String) -> Unit,
-    onLoadReview: (String, Int?) -> Unit,
-    onReviewMark: (RichCard, String, String, String?, String?) -> Unit,
+    onReviewSubmit: (RichCard, List<ReviewMarkEntry>, String?, (String?) -> Unit) -> Unit,
     onOpenHtml: (String, String) -> Unit,
     ctx: Context,
 ) {
+    val sentMark = round?.markFor(d.id)
+    val sent = round?.wasSent == true
+    val canPick = !sent && "card-taps" in capabilities
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Text(d.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
         d.text?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        if (sent && sentMark != null) {
+            ReviewMarkBadge(sentMark, d)
+            sentMark.note?.takeIf { it.isNotBlank() }?.let { n ->
+                Text(n, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
         for (o in d.options) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                OutlinedButton(onClick = { onReviewMark(card, d.id, "approve", o.id, null) }) {
+                OutlinedButton(
+                    enabled = canPick,
+                    onClick = {
+                        onReviewSubmit(
+                            card,
+                            listOf(ReviewMarkEntry(decision = d.id, mark = "approve", option = o.id)),
+                            null,
+                        ) { err -> if (err != null) Toast.makeText(ctx, err, Toast.LENGTH_LONG).show() }
+                    },
+                ) {
                     Text(o.label + (if (o.recommended) " ★" else ""), maxLines = 2)
                 }
                 o.text?.let { Text("  $it", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
@@ -884,7 +1001,256 @@ private fun DecisionRow(
                 CardImage(o.url, imgData, onLoadImage, Modifier.heightIn(max = 160.dp))
             }
         }
-        TextButton(onClick = { onReviewMark(card, d.id, "skip", null, null) }) { Text("Skip") }
+        if (sentMark?.mark != "skip") {
+            TextButton(
+                enabled = canPick,
+                onClick = {
+                    onReviewSubmit(
+                        card,
+                        listOf(ReviewMarkEntry(decision = d.id, mark = "skip")),
+                        null,
+                    ) { err -> if (err != null) Toast.makeText(ctx, err, Toast.LENGTH_LONG).show() }
+                },
+            ) { Text("Skip") }
+        }
+    }
+}
+
+@Composable
+private fun ReviewSheet(
+    card: RichCard,
+    rv: RichReview,
+    round: ReviewRound?,
+    capabilities: Set<String>,
+    imgData: Map<String, String>,
+    onLoadImage: (String) -> Unit,
+    onOpenHtml: (String, String) -> Unit,
+    onRefreshReview: (String, Int?) -> Unit,
+    onReviewSubmit: (RichCard, List<ReviewMarkEntry>, String?, (String?) -> Unit) -> Unit,
+    onDismiss: () -> Unit,
+    ctx: Context,
+) {
+    val sent = round?.wasSent == true
+    val canSend = "review-cards" in capabilities && "card-taps" in capabilities
+    val editable = !sent && canSend
+    val kinds = remember(rv.id, rv.round) { mutableStateMapOf<String, String>() }
+    val chosen = remember(rv.id, rv.round) { mutableStateMapOf<String, String>() }
+    val notes = remember(rv.id, rv.round) { mutableStateMapOf<String, String>() }
+    var roundNote by remember(rv.id, rv.round) { mutableStateOf("") }
+    var error by remember(rv.id, rv.round) { mutableStateOf<String?>(null) }
+    var submitting by remember(rv.id, rv.round) { mutableStateOf(false) }
+
+    // The sheet always asks the host for the round afresh: another device may have sent it, or
+    // the host may have moved to the next round since the card drew.
+    LaunchedEffect(rv.id, rv.round) {
+        if ("review-cards" in capabilities) onRefreshReview(rv.id, rv.round)
+    }
+
+    fun defaultChoice(d: ReviewDecision): String =
+        d.options.firstOrNull { it.recommended }?.id ?: d.options.firstOrNull()?.id ?: ""
+
+    fun choiceFor(d: ReviewDecision): String {
+        chosen[d.id]?.let { c -> if (d.options.any { it.id == c }) return c }
+        if (!editable) {
+            round?.markFor(d.id)?.option?.let { m -> if (d.options.any { it.id == m }) return m }
+        }
+        return defaultChoice(d)
+    }
+
+    fun toggleMark(d: ReviewDecision, kind: String) {
+        val prev = kinds[d.id]
+        if (prev == kind && notes[d.id].isNullOrBlank()) {
+            kinds.remove(d.id)
+            return
+        }
+        kinds[d.id] = kind
+        if (kind != "skip") chosen[d.id] = choiceFor(d)
+    }
+
+    fun collectMarks(): List<ReviewMarkEntry> = rv.decisions.mapNotNull { d ->
+        val k = kinds[d.id] ?: return@mapNotNull null
+        val opt = if (k == "skip") null else choiceFor(d).takeIf { it.isNotBlank() }
+        if (k == "approve" && opt.isNullOrBlank()) return@mapNotNull null
+        val n = notes[d.id]?.trim()?.takeIf { it.isNotEmpty() }?.take(2000)
+        ReviewMarkEntry(decision = d.id, mark = k, option = opt, note = n)
+    }
+
+    val ready = rv.decisions.any { d ->
+        val k = kinds[d.id] ?: return@any false
+        k != "approve" || choiceFor(d).isNotBlank()
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            tonalElevation = 6.dp,
+            modifier = Modifier.fillMaxWidth().padding(16.dp).heightIn(max = 680.dp),
+        ) {
+            Column(Modifier.padding(16.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            card.title ?: "Review",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "Review · Round ${rv.round}" +
+                                (round?.rounds?.let { " of $it" } ?: "") +
+                                (rv.forRef?.let { " · for $it" } ?: ""),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = onDismiss) { Text("Close") }
+                }
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    for (d in rv.decisions) {
+                        val shownChoice = choiceFor(d)
+                        val sentMark = round?.markFor(d.id)
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(d.title, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                            d.text?.let {
+                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            for (o in d.options) {
+                                val selected = shownChoice == o.id
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .let { m -> if (editable) m.clickable { chosen[d.id] = o.id } else m },
+                                ) {
+                                    Text(
+                                        (if (selected) "● " else "○ ") + o.id + " · " + o.label +
+                                            (if (o.recommended) " ★" else ""),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    o.text?.takeIf { it.isNotBlank() }?.let {
+                                        Text(it, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    if (o.kind == "image" && !o.url.isNullOrBlank()) {
+                                        TextButton(onClick = { openExternal(ctx, o.url) }) { Text("Image") }
+                                    }
+                                    val html = round?.pages?.get("${d.id}/${o.id}")
+                                    if (!html.isNullOrBlank()) {
+                                        TextButton(onClick = { onOpenHtml("${card.title ?: "Review"} · ${o.label}", html) }) { Text("Page") }
+                                    }
+                                }
+                                if (o.kind == "image" && !o.url.isNullOrBlank()) {
+                                    CardImage(o.url, imgData, onLoadImage, Modifier.heightIn(max = 140.dp))
+                                }
+                            }
+                            if (editable) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for (kind in listOf("approve", "change", "skip")) {
+                                        val on = kinds[d.id] == kind
+                                        val word = when (kind) {
+                                            "approve" -> "Approve"
+                                            "change" -> "Change"
+                                            else -> "Skip"
+                                        }
+                                        if (on) {
+                                            Button(onClick = { toggleMark(d, kind) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                                                Text(word, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        } else {
+                                            OutlinedButton(onClick = { toggleMark(d, kind) }, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
+                                                Text(word, style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+                                    }
+                                }
+                                kinds[d.id]?.takeIf { it != "skip" }?.let {
+                                    Text(
+                                        "Option: " + d.options.firstOrNull { o -> o.id == choiceFor(d) }?.let { o -> "${o.id} · ${o.label}" }.orEmpty(),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                OutlinedTextField(
+                                    value = notes[d.id] ?: "",
+                                    onValueChange = { v -> if (v.length <= 2000) notes[d.id] = v },
+                                    label = { Text("Note on this decision (optional)") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            } else if (sentMark != null) {
+                                ReviewMarkBadge(sentMark, d)
+                                sentMark.note?.takeIf { it.isNotBlank() }?.let { n ->
+                                    Text(n, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            } else if (sent) {
+                                Text("Not marked", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Divider()
+                    }
+                    if (editable) {
+                        OutlinedTextField(
+                            value = roundNote,
+                            onValueChange = { v -> if (v.length <= 2000) roundNote = v },
+                            label = { Text("Note on this round (optional)") },
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    } else if (!round?.note.isNullOrBlank()) {
+                        Text(
+                            "Round note: ${round?.note}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (round == null && "review-cards" in capabilities) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("The options couldn't be loaded yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = { onRefreshReview(rv.id, rv.round) }) { Text("Try again") }
+                        }
+                    }
+                    error?.let { e ->
+                        Text(e, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (editable) {
+                        if (!canSend) {
+                            Text("Sending is unavailable on this host", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            Button(
+                                enabled = ready && !submitting && round != null,
+                                onClick = {
+                                    val entries = collectMarks()
+                                    if (entries.isEmpty()) return@Button
+                                    error = null
+                                    submitting = true
+                                    val note = roundNote.trim().takeIf { it.isNotEmpty() }?.take(2000)
+                                    onReviewSubmit(card, entries, note) { err ->
+                                        submitting = false
+                                        if (err != null) error = err else onDismiss()
+                                    }
+                                },
+                            ) { Text(if (submitting) "Submitting…" else "Submit") }
+                        }
+                    } else if (sent) {
+                        Text("Sent", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else if ("card-taps" !in capabilities) {
+                        Text("Sending is unavailable on this host", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
     }
 }
 

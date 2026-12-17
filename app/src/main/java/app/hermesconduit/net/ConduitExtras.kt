@@ -58,8 +58,11 @@ import kotlinx.serialization.json.putJsonObject
 /** Result of POST /chats/done: ok=false on failure; mark=null when the chat is open/unmarked. */
 data class DoneUpdate(val ok: Boolean, val mark: ChatDoneMark?)
 
-/** Result of POST /boards/taps: ok=false on failure; id is the tap id to drop if the chat message fails. */
-data class TapResult(val ok: Boolean, val id: String?)
+/**
+ * Result of POST /boards/taps: ok=false on failure; id is the tap id to drop if the chat message
+ * fails; error is the server's refusal detail verbatim (e.g. "review.round is not this round").
+ */
+data class TapResult(val ok: Boolean, val id: String?, val error: String? = null)
 
 /** Result of a feeds mutation: `value` on success, or the user-facing `detail` on 4xx/5xx. */
 data class FeedOp<T>(val value: T?, val error: String?)
@@ -310,9 +313,9 @@ class ConduitExtras(private val api: HermesApi) {
         values: JsonObject? = null,
         review: JsonObject? = null,
     ): TapResult {
-        if (!has("card-taps") || action.isBlank()) return TapResult(false, null)
+        if (!has("card-taps") || action.isBlank()) return TapResult(false, null, "Card taps are not available on this host")
         val ids = sessions.filter { it.isNotBlank() }.distinct().take(4)
-        if (ids.isEmpty()) return TapResult(false, null)
+        if (ids.isEmpty()) return TapResult(false, null, "No chat to send this to")
         return try {
             val body = buildJsonObject {
                 put("sessions", buildJsonArray { for (id in ids) add(JsonPrimitive(id)) })
@@ -322,12 +325,14 @@ class ConduitExtras(private val api: HermesApi) {
                 if (review != null) put("review", review)
             }
             val res = api.post(path("boards/taps"), body, timeoutMs = 20_000)
-            TapResult(res?.bool("ok") == true, res?.str("id"))
+            if (res == null) TapResult(false, null, "No answer from the host")
+            else if (res.bool("ok") == true) TapResult(true, res.str("id"))
+            else TapResult(false, null, res.str("detail") ?: "The host refused the tap")
         } catch (e: ApiException) {
             if (e.status == 404 && (e.message ?: "").contains("Plugin not found")) available = false
-            TapResult(false, null)
-        } catch (_: Exception) {
-            TapResult(false, null)
+            TapResult(false, null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            TapResult(false, null, e.message ?: "Could not reach the host")
         }
     }
 

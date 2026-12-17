@@ -214,22 +214,36 @@ Contract: `docs/CONTRACT_CARDS.md` (card schema v7). Cards are the structured re
   tool id), stores the parsed board on the tool row; new state `checklistTicks`, `diffCache`,
   `reviewRounds`; actions `tapCard` (POST `/boards/taps` then send the tap message; drops the tap
   via DELETE `/boards/taps` if chat switched / staged attachment / submit failed),
-  `sendReviewMark` (action `"review"`), `toggleChecklist` (optimistic + POST `/boards/checklists`),
-  `loadDiff` (GET `/boards/diffs`), `loadReviewRound` (GET `/boards/reviews`), `loadCardImage`
-  (https via `HermesApi.getBinary` or `MEDIA:` via `/api/fs/read-data-url`).
+  `sendReviewMarks` (POST `/boards/taps` action `"review"` with every mark + per-decision notes +
+  round note in one pass; callback gets the server `detail` verbatim on refusal/failure, and on
+  success the round is re-read via GET `/boards/reviews`), `sendReviewMark` (single-mark wrapper),
+  `toggleChecklist` (optimistic + POST `/boards/checklists`), `loadDiff` (GET `/boards/diffs`),
+  `loadReviewRound` (GET `/boards/reviews`, cached), `refreshReviewRound` (same GET, replaces the
+  kept round), `loadCardImage` (https via `HermesApi.getBinary` or `MEDIA:` via
+  `/api/fs/read-data-url`).
+- `model/Cards.kt` review models: `ReviewRound` now parses the host's saved `marks` (`decisions[]`
+  with `decision/mark/option/note`, `note`) so `wasSent`/`markFor(id)` show settled marks;
+  `ReviewMarkEntry` + `isComplete()` + `reviewTapBody()` build the §2.4 mark payload.
 - `net/HermesApi.kt`: added `delete(path, timeoutMs)` and `getBinary(urlOrPath, timeoutMs)`.
   `net/ConduitExtras.kt`: capability-gated `checklistTicks`, `saveChecklist`, `postTap`, `dropTap`,
   `diff`, `reviewRound` (caps `board-checklists`, `card-taps`, `card-tap-drop`, `diff-cards`,
-  `review-cards`).
+  `review-cards`). `TapResult` carries `error` (the server's `detail` via `apiErrorDetail`).
 - `ui/Cards.kt`: Compose renderer for boards/cards/elements under the tool row in `ui/ConduitApp.kt`
   (tabs layout, title/source/actions with confirm dialog, checklist ticks, composed fields with
   values sent on tap, review decisions + pages via PreviewDialog, diff hunks + Load full diff,
-  follow-up `next` chips). Everything is gated on the card capability strings
-  (`CARD_CAPABILITIES` / `cardTypeAllowed`); absent caps render nothing.
+  follow-up `next` chips). Review cards: a single decision stays a quick pick in the chat (tap an
+  option or Skip → one POST); several decisions list their rows and open the **review sheet**
+  (Dialog) with each decision's options, Approve / Change / Skip marks, a per-decision note field,
+  a round note, and Submit that sends every selected mark in one POST (`Sent review` message).
+  Pending picks stay in the sheet until Submit; errors show the server `detail` verbatim; after
+  Submit the round reloads (marks show as settled / read-only, `Sent` on the card); sheets open
+  read-only for a sent round and refresh the round on open. Everything is gated on the card
+  capability strings (`CARD_CAPABILITIES` / `cardTypeAllowed`); absent caps render nothing and
+  sending requires `card-taps`.
 - Not implemented (out of this slice): `::conduit-board{id=cb-…}` line placement / desktop-board
-  fallback, group-room boards, `::page` directives, the multi-decision review sheet with notes
-  (single-decision quick picks and per-decision approve/skip marks work), local steps ticks are
-  in-memory only.
+  fallback, group-room boards, `::page` directives, earlier-round browsing in the review sheet
+  (the sheet reloads the card's own round after Submit; iOS's width/appearance menu and round
+  picker are not ported), local steps ticks are in-memory only.
 
 ## conduit_push rich surfaces (Android): artifacts, Live Pages, workspace, host terminals
 
