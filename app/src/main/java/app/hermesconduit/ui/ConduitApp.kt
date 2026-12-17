@@ -662,6 +662,13 @@ private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null, onPrev
                         Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
                     },
                 )
+                DropdownMenuItem(
+                    text = { Text("Read aloud") },
+                    onClick = {
+                        menu = false
+                        Speaker.speak(ctx, m.text)
+                    },
+                )
                 if (onBranch != null && m.key.toLongOrNull() != null) {
                     DropdownMenuItem(
                         text = { Text("Branch from here") },

@@ -22,6 +22,7 @@ Checked boxes are in the code today.
 - [ ] Syntax highlighting, math, Mermaid
 - [x] Thinking / tool calls live and folded
 - [x] Long-press a message to copy its text
+- [x] Read aloud via Android TextToSpeech (long-press menu; shared engine, singleton `Speaker`)
 - [x] Empty assistant tool-call rows and empty bubbles are dropped from the transcript
 - [ ] Rich cards (maps, places, media, diff, review)
 - [x] HTML `::preview{file="…"}` directives → ▶ Preview button → `GET /api/fs/read-data-url?path=` → full-screen WebView dialog
@@ -66,7 +67,8 @@ Checked boxes are in the code today.
 - [x] Cron job create (name / schedule / prompt → `cron.manage action=add`)
 - [x] Tools screen (`tools.list`: toolsets with ✓/○ enabled state, counts, descriptions, expandable tool names)
 - [x] Terminal screen (`shell.exec` with the canonical `session_id` shape: command → stdout/stderr/exit, Clear)
-- [ ] Cron job edit; Kanban, Code tab file editor
+- Cron job edit blocked: `cron.manage` has no update and `list` only returns a truncated `prompt_preview`, so an edit would corrupt prompts
+- [ ] Kanban, Code tab file editor
 - [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
 
 ## Device features
