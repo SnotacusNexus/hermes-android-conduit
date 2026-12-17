@@ -115,6 +115,10 @@ data class PulseState(
     val backfill: PulseBackfill,
     val backfillDays: Int,
     val ratings: Map<String, Map<String, Int>>,
+    // 0.290.2 extras used by the Settings tab (budgets + follow-up usage).
+    val followupDailyTokens: Int? = null,
+    val followupTokensToday: Int = 0,
+    val followupDailyTokensSet: Boolean = false,
 )
 
 private fun parseModelRef(o: JsonObject?): PulseModelRef? {
@@ -212,6 +216,81 @@ fun parsePulseState(o: JsonObject?): PulseState? {
         backfill = parseBackfill(o.obj("backfill")),
         backfillDays = o.int("backfill_days") ?: 30,
         ratings = ratings,
+        followupDailyTokens = o.int("followup_daily_tokens"),
+        followupTokensToday = o.int("followup_tokens_today") ?: 0,
+        followupDailyTokensSet = o.bool("followup_daily_tokens_set") ?: false,
+    )
+}
+
+// ------------------------------------------------------------------ followups (§2 GET /pulse/followups)
+
+data class PulseFollowup(
+    val id: Int,
+    val text: String,
+    val evidence: String,
+    val profile: String,
+    val chatId: String,
+    val messageId: Int?,
+    val decision: String,
+    val why: String,
+    val news: String,
+    val checks: Int,
+    val nextCheckAt: Double?,
+    val updatedAt: Double?,
+)
+
+fun parsePulseFollowup(o: JsonObject?): PulseFollowup? {
+    o ?: return null
+    val id = o.int("id") ?: return null
+    return PulseFollowup(
+        id = id,
+        text = o.str("text") ?: "",
+        evidence = o.str("evidence") ?: "",
+        profile = o.str("profile") ?: "",
+        chatId = o.str("chat_id") ?: "",
+        messageId = o.int("message_id"),
+        decision = o.str("decision") ?: "waiting",
+        why = o.str("why") ?: "",
+        news = o.str("news") ?: "",
+        checks = o.int("checks") ?: 0,
+        nextCheckAt = o.num("next_check_at"),
+        updatedAt = o.num("updated_at"),
+    )
+}
+
+fun parsePulseFollowups(o: JsonObject?): List<PulseFollowup>? {
+    val arr = o?.arr("followups") ?: return null
+    return arr.mapNotNull { (it as? JsonObject)?.let(::parsePulseFollowup) }
+}
+
+// ------------------------------------------------------------------ backfill estimate (§2 POST /pulse/backfill)
+
+data class PulseBackfillEstimate(
+    val days: Int?,
+    val from: Double?,
+    val to: Double?,
+    val chats: Int,
+    val chars: Int,
+    val chunks: Int,
+    val tokens: Int,
+    val dailyTokens: Int,
+    val daysNeeded: Int?,
+    val unreadable: List<String>,
+)
+
+fun parsePulseBackfillEstimate(o: JsonObject?): PulseBackfillEstimate? {
+    o ?: return null
+    return PulseBackfillEstimate(
+        days = o.int("days"),
+        from = o.num("from"),
+        to = o.num("to"),
+        chats = o.int("chats") ?: 0,
+        chars = o.int("chars") ?: 0,
+        chunks = o.int("chunks") ?: 0,
+        tokens = o.int("tokens") ?: 0,
+        dailyTokens = o.int("daily_tokens") ?: 0,
+        daysNeeded = o.int("days_needed"),
+        unreadable = stringList(o.arr("unreadable")),
     )
 }
 
@@ -1019,7 +1098,7 @@ data class PulseRefusal(val code: String, val note: String = "") {
             "not_running" -> "Nothing is being read right now."
             "nothing_to_cancel" -> "There's nothing to cancel."
             "changed" -> "Pulse changed in the meantime. Try again."
-            "invalid" -> "Pulse didn't accept that value."
+            "invalid" -> "Pulse didn't accept that value" + (if (note.isNotBlank()) " ($note)." else ".")
             "past" -> "That time has already passed."
             "too_far" -> "Pick a time within a year."
             "reminders_off" -> "Turn on Pulse's memory and follow-ups first."

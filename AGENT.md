@@ -357,8 +357,11 @@ screen renders an "unavailable" card instead of crashing when a cap is missing.
   `PulseFeed`, `PulseProposal` (unknown state → null), `PulseLook`/`PulseLookAction` (at most 2,
   unique `does`, ask/open/draft values validated; brief lines paired with `today_items` +
   `line_marks`), `PulseLearned` (`lessons`, `levels`, `preferences`), `PulseLeftOut`,
-  `PulseMemoryItem` (id + text required), `PulseRefusal` (iOS wording table + `note` fallback),
-  `PulseResult` (Ok / Refused / Failed). iOS derived-state rules mirrored as Kotlin helpers:
+  `PulseMemoryItem` (id + text required), `PulseFollowup` + `parsePulseFollowups`
+  (`GET /pulse/followups`), `PulseBackfillEstimate` + parser, `PulseRefusal` (iOS wording
+  table + `note` fallback; `invalid` appends the note/field), `PulseResult` (Ok / Refused /
+  Failed). `PulseState` also parses `followup_daily_tokens`, `followup_tokens_today`,
+  `followup_daily_tokens_set`. iOS derived-state rules mirrored as Kotlin helpers:
   `isCleared`, `isHeld`, `isInProgress`, `isResting`, `isAwayForWrongTime`, `isRatable`,
   `canBeDone`, `doneAllowed(caps)`, `isActionable`, `actionAllowed(caps)`, `showsWhy(caps)`,
   `actionMessage`, `cameFromLine`, `lookedText`, `backText`, `restChoices(caps, night, briefTime)`,
@@ -373,7 +376,9 @@ screen renders an "unavailable" card instead of crashing when a cap is missing.
   GET `/pulse/feed?proposals=1&looks=1`, POST `/pulse/feed/seen`, `/pulse/rate`, `/pulse/done`,
   `/pulse/dismiss`, `/pulse/brief_line`, `/pulse/acted`, `/pulse/proposals/{id}/add|dismiss|undo`,
   GET `/pulse/learned`, POST `/pulse/learned/undo`, `/pulse/learned/reset`, GET `/pulse/left_out`,
-  POST `/pulse/left_out/bring_up`, PUT `/pulse/levels`.
+  POST `/pulse/left_out/bring_up`, PUT `/pulse/levels`, GET `/pulse/followups`, POST
+  `/pulse/backfill` (`estimate` → `PulseBackfillEstimate`; `start|stop|cancel` → full state).
+  Refusal `note` falls back to `detail.field` / `problem` / `error` when `note` is absent.
 - `ConduitViewModel.kt`: state `showPulse`, `pulseFeed`, `pulseState`, `pulseLearned`,
   `pulseLeftOut`, `pulseMemory`, `pulseError`, `pulseUndo`, `pulseBusy`, `pendingDraft`
   (`ChatScreen` consumes it into the composer once, like `sharedText`). `openPulse()` loads
@@ -386,9 +391,12 @@ screen renders an "unavailable" card instead of crashing when a cap is missing.
   Ask `say` (+ `cameFromLine` in another chat), then POSTs `/pulse/acted` with `new_chat:true`
   when the card's own chat was passed over), `pulseChatLink`, `pulseUpdate(json)`/`pulseSetEnabled`,
   `pulseSendReport`, `pulseUndoLesson`, `pulseResetLearned`, `pulseSetLevel`, `pulseBringUp`,
-  `pulseForget`, `pulseAsk`; `undoPulseAction()` reverses the ~6 s undo bar (Done, Not now,
-  brief-line mark, proposal Add → `/undo`).
-- `ui/Pulse.kt`: `PulseScreen` with tabs Feed / Learned / Left out / Memory / Settings. Feed tab:
+  `pulseForget`, `pulseAsk`, `pulseBackfill(action, days?)` (replaces `pulseState` from the
+  returned full state); callback helpers `pulseFollowups`, `pulseBackfillEstimate` and
+  `pulseModelOptions` (`model.options` RPC) keep their transient results in Compose `remember`
+  so no `ConduitUiState` constructor slot was added (still 237/255); `undoPulseAction()` reverses
+  the ~6 s undo bar (Done, Not now, brief-line mark, proposal Add → `/undo`).
+- `ui/Pulse.kt`: `PulseScreen` with tabs Feed / Followups / Learned / Left out / Memory / Settings. Feed tab:
   "N new" + quiet + trouble header, cards (heading, new / held labels, title/quote/news, look
   line/detail + generic facts, brief sections with per-line Done/Not now/Undo on `item` lines,
   proposal line + state + Add/Not now/Undo, in-progress / cleared / resting labels, timestamps),
@@ -397,26 +405,40 @@ screen renders an "unavailable" card instead of crashing when a cap is missing.
   with why/learned/looked/back, Do it, look Ask / Open / Draft(copy), Open chat), cleared cards
   collapsed behind "Done and cleared (N)". Learned tab: level pickers (followup/deadline/next →
   push/screen/brief/off), lessons with Undo, preference lines, Reset everything (confirm, gated
-  `pulse_explains`). Left out tab: entries + Bring it up. Memory tab: Ask field (`pulse_asks`) +
-  items with Forget. Settings tab: `pulseState` summary, enabled Switch (PUT `enabled`), host/
-  home problems, next report, Send a report now when enabled. Error banner shows refusals;
-  undo bar auto-clears after 6 s.
+  `pulse_explains`). Left out tab: entries + Bring it up. Followups tab: `GET /pulse/followups`
+  list (decision, text, news, why, evidence, profile/chat/checks/next-check/updated) with Refresh.
+  Memory tab: Ask field (`pulse_asks`) + items with Forget. Settings tab: status card + enabled
+  Switch (PUT `enabled`), host/home problems, chat/model/next-report/cards rows, Send a report
+  now when enabled; grouped sections — **Report times** (1–12 editable `HH:MM` rows, add/remove,
+  Save `report_times`; `daily_report` Switch; `brief_time` editor gated `pulse_daily_brief`;
+  `time_zone` editor), **Quiet & night** (`quiet_until` "today"/null buttons; Mon–Sun
+  `quiet_days` toggles + Save; `night` on/off + from/to + Save; gated `pulse_quiet`/`pulse_hours`),
+  **Budgets** (`nudge` gentle/balanced/eager; `memory_daily_tokens`; `followup_daily_tokens`
+  editor + "follows nudge" Switch sending `null`; gated `pulse_nudge`), **Model** (Dropdown from
+  `model.options` RPC + Default/Use Default (`model:null`) + manual provider/model Save; gated
+  `pulse_model`), **Profiles** (`report_profiles` all/this; `excluded_profiles` checkboxes from
+  `other_profiles` + known profiles + current exclusions, Save; gated `pulse_profile_exclusions`),
+  **Note** (1500-char editor + Save/Clear; gated `pulse_note`), **More** (memory, followups,
+  look_ahead, inbox_deadlines, look_first, where, private_pushes, spots Switches gated per
+  capability), **Backfill** (state/from/to/days metadata, days 1–365 field, Estimate (shows
+  chats/tokens/chunks/budget/days needed), Start / Carry on / Pause (`stop`) / Cancel). Client-side
+  HH:MM / 10k–5M budget / 1–365 day validation disables Save and shows inline error. All PUTs send
+  only that section's known keys (partial PUT; unknown GET fields preserved on the host) and the
+  state is replaced from the PUT response. Error banner shows refusals; undo bar auto-clears after 6 s.
 - `ui/ConduitApp.kt`: overflow entry gated on `pulse` + `pulse_feed`, router branch
   `showPulse -> PulseScreen`, `pendingDraft` consumed by ChatScreen, chats list hides the known
   Pulse home chat (`feed.homeChatId`).
-- Deferred (not in this slice): Pulse settings beyond on/off (report times, brief time, quiet,
-  night hours, memory/follow-up budgets, model picker, backfill estimate/start/pause/cancel,
-  profile exclusions, where/look_first/spots/private toggles, note editing — `PUT /pulse` keys
-  are all supported by `pulseUpdate`, only the UI is absent); `/pulse/followups` list;
-  Do it's Bot Chat target (`do_it_like.route:"bot"` falls back to a new chat; another profile's
-  chat can't be opened from the default-profile gateway); proposal phone changes
-  (`change_id`/`undo_id` are not applied to a phone calendar/reminders store — Add/Undo still
-  call the host and show the returned state); Kanban task deep link (shown as text only);
-  `pulse-more-shapes` (`number`/`waiting`/`found` looks render as generic key/value facts, not
-  advertised); per-preference reset buttons (reset-everything works); brief-line marks update
-  only after the feed refresh; no "held for next brief" grouping section — held cards stay in
-  the open list with a "Held for the brief" tag; `POST /pulse/backfill` and `POST /pulse/asks`
-  with a chosen time are not wired in the UI.
+- Deferred (not in this slice): Do it's Bot Chat target (`do_it_like.route:"bot"` falls back to a
+  new chat; another profile's chat can't be opened from the default-profile gateway); proposal
+  phone changes (`change_id`/`undo_id` are not applied to a phone calendar/reminders store —
+  Add/Undo still call the host and show the returned state); Kanban task deep link (shown as
+  text only); `pulse-more-shapes` (`number`/`waiting`/`found` looks render as generic key/value
+  facts, not advertised); per-preference reset buttons (reset-everything works); brief-line marks
+  update only after the feed refresh; no "held for next brief" grouping section — held cards
+  stay in the open list with a "Held for the brief" tag; `/pulse/followups` rows are read-only
+  (the list carries no card id, so Done/Not now/answer stay on the Feed cards); `POST /pulse/asks`
+  with a chosen time is not wired in the UI; `quiet_until` only offers "today"/clear (no custom
+  date/time picker).
 
 ## Tasks/Kanban + Feeds/Inbox (Android)
 

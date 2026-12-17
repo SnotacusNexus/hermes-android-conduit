@@ -72,8 +72,10 @@ import app.hermesconduit.model.MutedChat
 import app.hermesconduit.model.PageMeta
 import app.hermesconduit.model.PageSummary
 import app.hermesconduit.model.Prediction
+import app.hermesconduit.model.PulseBackfillEstimate
 import app.hermesconduit.model.PulseCard
 import app.hermesconduit.model.PulseFeed
+import app.hermesconduit.model.PulseFollowup
 import app.hermesconduit.model.PulseLearned
 import app.hermesconduit.model.PulseLeftOut
 import app.hermesconduit.model.PulseMemoryItem
@@ -3961,6 +3963,77 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             when (val r = p.report()) {
                 is PulseResult.Ok -> _state.update { it.copy(pulseError = null, pulseUndo = PulseUndo("Report asked for", "none", 0)) }
                 else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    /**
+     * GET /pulse/followups → callback (the list is held by the Compose screen so no ConduitUiState
+     * constructor slot is added).
+     */
+    fun pulseFollowups(onResult: (PulseResult<List<PulseFollowup>>) -> Unit) {
+        val p = pulse
+        if (p == null || !p.has("pulse")) {
+            onResult(PulseResult.Failed("Pulse isn't available on this host (pulse missing)."))
+            return
+        }
+        viewModelScope.launch { onResult(p.followups()) }
+    }
+
+    /** POST /pulse/backfill estimate → callback (estimate is local screen state). */
+    fun pulseBackfillEstimate(days: Int, onResult: (PulseResult<PulseBackfillEstimate>) -> Unit) {
+        val p = pulse
+        if (p == null || !p.has("pulse")) {
+            onResult(PulseResult.Failed("Pulse isn't available on this host (pulse missing)."))
+            return
+        }
+        viewModelScope.launch { onResult(p.backfillEstimate(days)) }
+    }
+
+    /** POST /pulse/backfill start|stop|cancel; replaces pulseState from the returned full state. */
+    fun pulseBackfill(action: String, days: Int? = null) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(pulseBusy = true, pulseError = null) }
+            when (val r = p.backfill(action, days)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseState = r.value, pulseBusy = false) }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseBusy = false, pulseError = r.errorText) }
+            }
+        }
+    }
+
+    /** `model.options` RPC for the Pulse model picker; callback keeps ConduitUiState unchanged. */
+    fun pulseModelOptions(onResult: (List<ModelChoice>) -> Unit) {
+        val client = rpc
+        if (client == null) {
+            onResult(emptyList())
+            return
+        }
+        val sid = _state.value.current?.id
+        viewModelScope.launch {
+            try {
+                val params = buildJsonObject {
+                    put("explicit_only", true)
+                    if (!sid.isNullOrBlank()) put("session_id", sid)
+                }
+                val r = client.call("model.options", params, timeoutMs = 30_000).jsonObject
+                val choices = (r["providers"] as? JsonArray)?.flatMap { el ->
+                    val prow = el as? JsonObject ?: return@flatMap emptyList()
+                    val slug = prow.str("slug") ?: return@flatMap emptyList()
+                    val name = prow.str("name") ?: slug
+                    (prow["models"] as? JsonArray)?.mapNotNull { mEl ->
+                        val m = (mEl as? JsonPrimitive)?.content ?: return@mapNotNull null
+                        ModelChoice(slug, name, m)
+                    } ?: emptyList()
+                } ?: emptyList()
+                onResult(choices)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                onResult(emptyList())
             }
         }
     }

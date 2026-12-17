@@ -1,7 +1,9 @@
 package app.hermesconduit.net
 
+import app.hermesconduit.model.PulseBackfillEstimate
 import app.hermesconduit.model.PulseCard
 import app.hermesconduit.model.PulseFeed
+import app.hermesconduit.model.PulseFollowup
 import app.hermesconduit.model.PulseLearned
 import app.hermesconduit.model.PulseLeftOut
 import app.hermesconduit.model.PulseLesson
@@ -15,8 +17,10 @@ import app.hermesconduit.model.arr
 import app.hermesconduit.model.bool
 import app.hermesconduit.model.num
 import app.hermesconduit.model.obj
+import app.hermesconduit.model.parsePulseBackfillEstimate
 import app.hermesconduit.model.parsePulseCard
 import app.hermesconduit.model.parsePulseFeed
+import app.hermesconduit.model.parsePulseFollowups
 import app.hermesconduit.model.parsePulseLearned
 import app.hermesconduit.model.parsePulseLeftOutList
 import app.hermesconduit.model.parsePulseLesson
@@ -69,7 +73,13 @@ class PulseClient(private val api: HermesApi, private val extras: ConduitExtras)
             else -> null
         }
         val code = d?.str("code")?.takeIf { it.isNotEmpty() } ?: return null
-        return PulseRefusal(code = code, note = d.str("note") ?: "")
+        val note = listOfNotNull(
+            d.str("note")?.takeIf { it.isNotBlank() },
+            d.str("field")?.takeIf { it.isNotBlank() }?.let { "field: $it" },
+            d.str("problem")?.takeIf { it.isNotBlank() },
+            d.str("error")?.takeIf { it.isNotBlank() },
+        ).firstOrNull() ?: ""
+        return PulseRefusal(code = code, note = note)
     }
 
     private suspend fun <T> run(block: suspend () -> T?): PulseResult<T> = try {
@@ -103,6 +113,37 @@ class PulseClient(private val api: HermesApi, private val extras: ConduitExtras)
     suspend fun report(): PulseResult<Boolean> {
         if (!has("pulse")) return unavailable("pulse")
         return run { api.post(path("/report"), buildJsonObject { }, timeoutMs = 20_000)?.bool("ok") }
+    }
+
+    /** POST /pulse/backfill `{action:"estimate", days}` → the estimate object only. */
+    suspend fun backfillEstimate(days: Int): PulseResult<PulseBackfillEstimate> {
+        if (!has("pulse")) return unavailable("pulse")
+        val body = buildJsonObject {
+            put("action", "estimate")
+            put("days", days)
+        }
+        return run {
+            parsePulseBackfillEstimate(
+                api.post(path("/backfill"), body, timeoutMs = 30_000)?.obj("estimate"),
+            )
+        }
+    }
+
+    /** POST /pulse/backfill `{action: start|stop|cancel, days?}` → the new full state. */
+    suspend fun backfill(action: String, days: Int? = null): PulseResult<PulseState> {
+        if (!has("pulse")) return unavailable("pulse")
+        val body = buildJsonObject {
+            put("action", action)
+            if (days != null) put("days", days)
+        }
+        return run { parsePulseState(api.post(path("/backfill"), body, timeoutMs = 30_000)) }
+    }
+
+    // ----------------------------------------------------------------- followups (§2)
+
+    suspend fun followups(): PulseResult<List<PulseFollowup>> {
+        if (!has("pulse")) return unavailable("pulse")
+        return run { parsePulseFollowups(api.get(path("/followups"), timeoutMs = 20_000)) }
     }
 
     // ----------------------------------------------------------------- memory / asks

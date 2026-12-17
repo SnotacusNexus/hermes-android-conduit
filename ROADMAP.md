@@ -112,7 +112,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #4 Multi-decision review sheet with notes (per-decision mark+note, one-pass /boards/taps submit, read-only sent state)
 - [x] #5 Tablet/foldable two-pane (>=600dp: chats list | chat) + hardware keyboard shortcuts (Ctrl+N/K/F/W/B/R, Esc; dialog in Settings → About)
 - [x] #6 Workspace git write actions (init/stage/unstage/discard/commit/branch switch/pull/push/fetch, confirms + verbatim errors)
-- [ ] #7 Pulse settings beyond on/off + followups
+- [x] #7 Pulse settings beyond on/off (report times, brief time, timezone, quiet/night, budgets, model picker, profiles, note, toggles, backfill) + Followups tab
 - [ ] #8 Image mosaic + swipe viewer + save/share
 - [ ] #9 Share-to-Conduit images/files + paste clipboard image
 - [ ] #10 Feeds admin (listener, rotate, filters)
