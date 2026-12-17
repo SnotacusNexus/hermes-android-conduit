@@ -71,6 +71,8 @@ data class DeviceChannelStatus(
 object DeviceChannel {
     const val BASE = "/api/plugins/conduit_push/device"
     val CAPS = listOf("info", "screencap", "shell", "input", "ui_dump", "intent", "logcat")
+    /** Advertised only while Settings → Device control → "Root stealth manager (Magisk)" is on. */
+    const val STEALTH_CAP = "device-stealth"
     const val CHANNEL_ID = "hermes_device"
     const val NOTIF_ID = 2002
     const val ACTION_TURN_OFF = "app.hermesconduit.DEVICE_CHANNEL_OFF"
@@ -198,13 +200,14 @@ object DeviceChannel {
                         client.loginPassword(store.username, store.password, timeoutMs = 15_000)
                         loggedIn = true
                     }
+                    val caps = if (store.stealthControlEnabled) CAPS + STEALTH_CAP else CAPS
                     val url = client.httpUrl("$BASE/next").newBuilder()
                         .addQueryParameter("device", id)
                         .addQueryParameter("name", name)
                         .addQueryParameter("model", model)
                         .addQueryParameter("android", android)
                         .addQueryParameter("root", if (root) "1" else "0")
-                        .addQueryParameter("caps", CAPS.joinToString(","))
+                        .addQueryParameter("caps", caps.joinToString(","))
                         .addQueryParameter("wait", WAIT_S.toString())
                         .build()
                     val obj = client.getUrl(url, timeoutMs = (WAIT_S + 12) * 1000L)
@@ -496,6 +499,7 @@ object DeviceOps {
                 "ui_dump" -> opUiDump(t0)
                 "intent" -> opIntent(args, t0)
                 "logcat" -> opLogcat(args, t0)
+                "stealth" -> opStealth(args, t0)
                 else -> fail("unsupported op on this build: $op", elapsed(t0))
             }
         } catch (e: Exception) {
@@ -645,4 +649,156 @@ object DeviceOps {
         if (r.timedOut) return result(false, elapsed(t0), out = outText(r), err = r.err.ifBlank { "logcat timed out" })
         return result(r.exit == 0, elapsed(t0), out = outText(r), err = r.err, exit = r.exit)
     }
+
+    // ---- Root stealth manager (study §9) ------------------------------------
+
+    private val PKG_RE = Regex("^[A-Za-z0-9_]+(\\.[A-Za-z0-9_]+)+$")
+    private val MODULE_RE = Regex("^[A-Za-z0-9_][A-Za-z0-9._-]{0,63}$")
+
+    private fun validPackage(pkg: String): Boolean = pkg.length <= 128 && PKG_RE.matches(pkg)
+
+    private fun validModuleId(id: String): Boolean = MODULE_RE.matches(id) && !id.contains("..")
+
+    /** Kotlin raw strings can't hold a bare `$`; scripts below use `@` for it. */
+    private fun sh(script: String): String = script.replace("@", "\$")
+
+    private fun runStealthScript(script: String, t0: Long, what: String): JsonObject {
+        val r = runSu(sh(script), 25_000, maxOutBytes = 64 * 1024, maxErrBytes = 8 * 1024)
+        if (r.spawnError != null) return fail(r.spawnError, elapsed(t0))
+        if (r.timedOut) return result(false, elapsed(t0), out = outText(r), err = r.err.ifBlank { "$what timed out" })
+        return result(r.exit == 0, elapsed(t0), out = outText(r), err = r.err, exit = r.exit)
+    }
+
+    private fun opStealth(args: JsonObject, t0: Long): JsonObject {
+        val action = args.str("action").trim().lowercase()
+        return when (action) {
+            "status" -> runStealthScript(STEALTH_STATUS_SCRIPT, t0, "stealth status")
+            "denylist" -> opStealthDenylist(args, t0)
+            "module" -> opStealthModule(args, t0)
+            "app_reset" -> opStealthAppReset(args, t0)
+            "props" -> runStealthScript(STEALTH_PROPS_SCRIPT, t0, "stealth props")
+            "keybox" -> runStealthScript(STEALTH_KEYBOX_SCRIPT, t0, "stealth keybox")
+            else -> fail("unknown stealth action: ${action.ifBlank { "(none)" }}", elapsed(t0))
+        }
+    }
+
+    private fun opStealthDenylist(args: JsonObject, t0: Long): JsonObject {
+        val deny = args.str("deny_action").trim().lowercase().ifBlank { "ls" }
+        val cmd = when (deny) {
+            "ls" -> "magisk --denylist ls 2>&1"
+            "add", "rm" -> {
+                val pkg = args.str("package").trim()
+                if (!validPackage(pkg)) return fail("denylist $deny needs a valid package name", elapsed(t0))
+                "magisk --denylist $deny " + shellQuote(pkg) + " 2>&1"
+            }
+            else -> return fail("deny_action must be ls, add or rm", elapsed(t0))
+        }
+        val r = runSu(cmd, 20_000, maxOutBytes = 64 * 1024, maxErrBytes = 8 * 1024)
+        if (r.spawnError != null) return fail(r.spawnError, elapsed(t0))
+        if (r.timedOut) return result(false, elapsed(t0), out = outText(r), err = r.err.ifBlank { "denylist timed out" })
+        return result(r.exit == 0, elapsed(t0), out = outText(r), err = r.err, exit = r.exit)
+    }
+
+    private fun opStealthModule(args: JsonObject, t0: Long): JsonObject {
+        val module = args.str("module").trim()
+        if (!validModuleId(module)) return fail("stealth module needs a valid Magisk module id", elapsed(t0))
+        val enable = (args["enable"] as? JsonPrimitive)?.booleanOrNull
+            ?: return fail("stealth module needs enable: true or false", elapsed(t0))
+        val dir = "/data/adb/modules/$module"
+        val cmd = buildString {
+            append("M=").append(shellQuote(dir)).append('\n')
+            append("if [ ! -d \"\$M\" ]; then echo \"no such Magisk module: $module\" >&2; exit 2; fi\n")
+            append("if [ -f \"\$M/disable\" ]; then echo \"before: disabled\"; else echo \"before: enabled\"; fi\n")
+            if (enable) append("rm -f \"\$M/disable\" && echo \"after: enabled\"")
+            else append("touch \"\$M/disable\" && echo \"after: disabled\"")
+            append("\necho \"note: Zygisk modules and root-hiding changes usually take effect after a reboot.\"\n")
+        }
+        val r = runSu(cmd, 20_000, maxOutBytes = 8192, maxErrBytes = 4096)
+        if (r.spawnError != null) return fail(r.spawnError, elapsed(t0))
+        if (r.timedOut) return result(false, elapsed(t0), out = outText(r), err = r.err.ifBlank { "module toggle timed out" })
+        return result(r.exit == 0, elapsed(t0), out = outText(r), err = r.err, exit = r.exit)
+    }
+
+    private fun opStealthAppReset(args: JsonObject, t0: Long): JsonObject {
+        val pkg = args.str("package").trim()
+        if (pkg.isEmpty()) return fail("app_reset needs package", elapsed(t0))
+        if (!validPackage(pkg)) {
+            return fail("app_reset: package must be a package name like com.example.app (no wildcards or paths)", elapsed(t0))
+        }
+        val q = shellQuote(pkg)
+        val cmd = "out=\$(pm clear $q 2>&1); rc1=\$?; echo \"pm clear (exit \$rc1): \$out\"\n" +
+            "out2=\$(am force-stop $q 2>&1); rc2=\$?; echo \"am force-stop (exit \$rc2): \${out2:-ok}\"\n" +
+            "exit \$rc1"
+        val r = runSu(cmd, 30_000, maxOutBytes = 8192, maxErrBytes = 4096)
+        if (r.spawnError != null) return fail(r.spawnError, elapsed(t0))
+        if (r.timedOut) return result(false, elapsed(t0), out = outText(r), err = r.err.ifBlank { "app_reset timed out" })
+        return result(r.exit == 0, elapsed(t0), out = outText(r), err = r.err, exit = r.exit)
+    }
+
+    private val STEALTH_STATUS_SCRIPT = """
+M=/data/adb/modules
+echo "magisk: @(magisk -v 2>/dev/null || echo unknown) (code @(magisk -V 2>/dev/null || echo '?'))"
+echo "denylist: enforce=@(magisk --sqlite "SELECT value FROM settings WHERE key='denylist'" 2>/dev/null | sed 's/.*=//') entries=@(magisk --denylist ls 2>/dev/null | wc -l | tr -d ' ')"
+echo "zygisk: @(magisk --sqlite "SELECT value FROM settings WHERE key='zygisk'" 2>/dev/null | sed 's/.*=//')"
+echo "-- modules --"
+n=0; dis=0
+for d in "@M"/*; do
+  [ -d "@d" ] || continue
+  id=@(basename "@d")
+  [ "@id" = "update" ] && continue
+  name=@(grep -m1 '^name=' "@d/module.prop" 2>/dev/null | cut -d= -f2-)
+  ver=@(grep -m1 '^version=' "@d/module.prop" 2>/dev/null | cut -d= -f2-)
+  st=enabled
+  if [ -f "@d/disable" ]; then st=disabled; dis=@((dis+1)); fi
+  if [ -f "@d/remove" ]; then st=remove; fi
+  n=@((n+1))
+  echo "@id | @{name:-@id} | @{ver:-?} | @st"
+done
+echo "-- modules: @n total, @dis disabled --"
+echo "-- stealth stack --"
+[ -d "@M/zygisk_shamiko" ] && echo "shamiko: @(grep -m1 '^version=' "@M/zygisk_shamiko/module.prop" 2>/dev/null | cut -d= -f2-) (@(grep -m1 '^description=' "@M/zygisk_shamiko/module.prop" 2>/dev/null | cut -d= -f2- | cut -c1-80))"
+[ -d "@M/zygisk-assistant" ] && echo "zygisk-assistant: @(grep -m1 '^version=' "@M/zygisk-assistant/module.prop" 2>/dev/null | cut -d= -f2-)"
+[ -d "@M/tricky_store" ] && echo "tricky_store: @( [ -f "@M/tricky_store/disable" ] && echo DISABLED || echo enabled ), keybox=@([ -f /data/adb/tricky_store/keybox.xml ] && echo present || echo absent), targets=@( [ -f /data/adb/tricky_store/target.txt ] && wc -l < /data/adb/tricky_store/target.txt | tr -d ' ' || echo 0)"
+[ -f /data/adb/tricky_store/keybox.xml ] && echo "keybox.xml: @(stat -c '%s bytes, mtime %y' /data/adb/tricky_store/keybox.xml 2>/dev/null)"
+pif=""
+for d in "@M"/*; do
+  [ -d "@d" ] || continue
+  if [ "@(basename "@d")" = "playintegrityfix" ] || grep -qm1 '^name=.*Play Integrity' "@d/module.prop" 2>/dev/null; then pif="@d"; break; fi
+done
+if [ -n "@pif" ]; then
+  echo "pif: @(basename "@pif") @(grep -m1 '^version=' "@pif/module.prop" 2>/dev/null | cut -d= -f2-), @([ -f "@pif/disable" ] && echo DISABLED || echo enabled)"
+  for f in "@pif/custom.pif.prop" "@pif/pif.json" /data/adb/pif.json; do
+    [ -f "@f" ] && echo "pif config: @f (@(stat -c %s "@f" 2>/dev/null) bytes, sha256 @(sha256sum "@f" 2>/dev/null | cut -c1-16))"
+  done
+fi
+[ -d "@M/sensitive_props" ] && echo "sensitive_props: present @(grep -m1 '^version=' "@M/sensitive_props/module.prop" 2>/dev/null | cut -d= -f2-), @([ -f "@M/sensitive_props/disable" ] && echo DISABLED || echo enabled)"
+""".trimIndent()
+
+    private val STEALTH_PROPS_SCRIPT = """
+echo "-- sensitive_props --"
+ls -la /data/adb/modules/sensitive_props 2>&1 | head -20
+for f in /data/adb/modules/sensitive_props/module.prop /data/adb/modules/sensitive_props/resetprop.sh; do
+  if [ -f "@f" ]; then echo "-- @f --"; head -c 1200 "@f"; echo; fi
+done
+echo "-- PIF --"
+ls -la /data/adb/modules/playintegrityfix 2>&1 | head -25
+for f in /data/adb/modules/playintegrityfix/custom.pif.prop /data/adb/modules/playintegrityfix/pif.json /data/adb/pif.json; do
+  if [ -f "@f" ]; then echo "-- @f --"; head -c 1600 "@f"; echo; fi
+done
+""".trimIndent()
+
+    private val STEALTH_KEYBOX_SCRIPT = """
+f=/data/adb/tricky_store/keybox.xml
+if [ -f "@f" ]; then
+  echo "keybox.xml: present @(stat -c '%s bytes, mtime %y' "@f" 2>/dev/null)"
+  echo "first: @(head -1 "@f" | cut -c1-200)"
+  echo "sha256: @(sha256sum "@f" 2>/dev/null | cut -c1-32)"
+else
+  echo "keybox.xml: absent"
+fi
+t=/data/adb/tricky_store/target.txt
+if [ -f "@t" ]; then echo "target.txt: @(wc -l < "@t" | tr -d ' ') lines, mtime @(stat -c %y "@t" 2>/dev/null)"; else echo "target.txt: absent"; fi
+[ -d /data/adb/tricky_store/key_db ] && echo "key_db: @(ls /data/adb/tricky_store/key_db 2>/dev/null | wc -l | tr -d ' ') files"
+[ -f /data/adb/tricky_store/tee_status ] && echo "tee_status: @(head -c 100 /data/adb/tricky_store/tee_status 2>/dev/null)"
+""".trimIndent()
 }

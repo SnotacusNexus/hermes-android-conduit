@@ -129,6 +129,15 @@ class ConnectionStore(context: Context) {
         get() = prefs.getBoolean(KEY_DEVICE_CONTROL, false)
         set(v) = prefs.edit().putBoolean(KEY_DEVICE_CONTROL, v).apply()
 
+    /**
+     * "Root stealth manager (Magisk)" toggle: adds the device-stealth cap to the device channel
+     * (Magisk DenyList, module toggles, keybox/props reads, app reset). Off by default and
+     * independent of [deviceControlEnabled].
+     */
+    var stealthControlEnabled: Boolean
+        get() = prefs.getBoolean(KEY_STEALTH_CONTROL, false)
+        set(v) = prefs.edit().putBoolean(KEY_STEALTH_CONTROL, v).apply()
+
     /** Stable id for the phone device channel (ANDROID_ID or a persisted random id). */
     var deviceId: String
         get() = prefs.getString(KEY_DEVICE_ID, "") ?: ""
@@ -213,6 +222,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_PREDICT = "predict_replies"
         private const val KEY_EXTRA_HEADERS = "extra_headers"
         private const val KEY_DEVICE_CONTROL = "device_control_enabled"
+        private const val KEY_STEALTH_CONTROL = "stealth_control_enabled"
         private const val KEY_DEVICE_ID = "device_id"
         private const val KEY_AA_CHOOSE_FIRST = "aa_choose_chat_first"
         private const val KEY_AA_STATUS_SOUNDS = "aa_status_sounds"

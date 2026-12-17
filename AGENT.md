@@ -1605,6 +1605,74 @@ in `~/.hermes/plugins/conduit_push/`. No adb needed at runtime: the app long-pol
   truncates summaries at 4000 chars; root was granted to the app uid in Magisk on this handset
   during testing.
 
+## Root stealth manager (study §9): `stealth` op + `device-stealth` cap
+
+Phase 2b Android side. Host plugin: `device_tool.py` op `stealth` (schema/action enum/args/caps
+gate), `device_store.py` op list, `dashboard/api/capabilities.py` cap `device-stealth`;
+`conduit_phone_device` refuses `stealth` unless the phone advertised `device-stealth`
+(`error: unsupported`). The host queue audit row is `op:"stealth"` with a short args summary
+(`stealth status`, `stealth module disable <id>`, …).
+
+- **Capability gating**: one master switch on the phone adds/removes the cap.
+  `DeviceChannel` builds `caps` per poll: `CAPS + "device-stealth"` while
+  `ConnectionStore.stealthControlEnabled` is true, else base caps only.
+- **Tool schema** (one op, one action arg): `op:"stealth"` +
+  - `action`: `status | denylist | module | app_reset | props | keybox`
+  - `package`: denylist add/rm + app_reset (validated `^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$`, ≤128;
+    no wildcards/paths)
+  - `module`: Magisk module id (validated, no `..`)
+  - `deny_action`: `ls | add | rm` (default `ls`)
+  - `enable`: bool for `module` (true removes `disable`, false touches it)
+  - Host validates args before queueing; phone `DeviceOps.opStealth` validates again and runs
+    under the existing `su` runner.
+- **`net/DeviceChannel.kt`**: `STEALTH_CAP = "device-stealth"`; `DeviceOps` ops via `su`:
+  - `status` (read-only): `magisk -v/-V`, denylist enforce + entry count
+    (`magisk --sqlite "SELECT value FROM settings WHERE key='denylist'"` + `--denylist ls | wc -l`),
+    Zygisk (`settings.zygisk`), module list from `/data/adb/modules` (id | name | version |
+    enabled/disabled/remove; skips `update`), Shamiko + Zygisk Assistant versions, Tricky Store
+    module/keybox/target count, PIF module + `custom.pif.prop` size/sha256 prefix, sensitive_props.
+  - `denylist` `ls`: `magisk --denylist ls` (host truncates at 4000 chars); `add`/`rm`:
+    `magisk --denylist add|rm <pkg>`.
+  - `module`: checks `/data/adb/modules/<id>` exists (exit 2 otherwise), prints before/after,
+    creates/removes `disable` and notes Zygisk modules may need a reboot.
+  - `app_reset`: `pm clear <pkg>` then `am force-stop <pkg>`, reports both exit statuses; skips
+    empty/invalid packages.
+  - `props` (read-only): sensitive_props dir listing + module.prop/resetprop.sh (1.2 KB head) and
+    PIF dir + `custom.pif.prop`/`pif.json` (1.6 KB head).
+  - `keybox` (read-only): `keybox.xml` size/mtime/first line/sha256-32, `target.txt` line count,
+    `key_db` file count, `tee_status`.
+- **`data/ConnectionStore.kt`**: `stealthControlEnabled` (`stealth_control_enabled`, default false).
+- **`ConduitViewModel.kt`**: `ExtrasPanelsUi.stealthControlEnabled` (nested, no new top-level
+  `ConduitUiState` fields; ctor javap: primary 210 params/210 slots, synthetic 218/255 — 218 slots).
+  `setStealthControlEnabled(on)` saves prefs, updates state and calls
+  `DeviceChannel.sync(app, recheck = true)` so the poll re-registers caps immediately. Init/reset
+  seed the pref.
+- **`ui/ConduitApp.kt`**: Settings → Device control second switch **"Root stealth manager
+  (Magisk)"** (default off) with description; status line (`Stealth manager: ON — channel advertises
+  device-stealth` / off — refused / device control off); ops-offered line appends `device-stealth`
+  while on. Deferred (documented): in-app Allow/Don't Allow confirmation sheet + on-screen
+  "Hermes is managing root hiding" bar (host audit + existing notification stand in); `hide_manager`,
+  `verify`, `pif_refresh`, `third_party`, keybox swap/attestation verdicts; no Play-Integrity forgery,
+  no bootloader/PIN/accessibility changes; no per-chat approval.
+- **Verified live (read-only on the rooted phone, id `1698da5bf17b5155`, Magisk 30.7)**:
+  build green (`:app:assembleDebug`), installed, both Device control switches left ON via the real
+  UI; `GET /device/state` caps = `info, screencap, shell, input, ui_dump, intent, logcat,
+  device-stealth`; queued through the host `device_tool.handle` path:
+  `stealth status` ok 4234 ms (2615 chars: `30.7:MAGISK:R (code 30700)`, denylist enforce=0
+  entries=279, zygisk=1, 36 modules / 11 disabled, Shamiko v1.2.1 blacklist mode, Zygisk Assistant
+  v2.1.4, tricky_store disabled + keybox present, PIF v19 custom.pif.prop 806 bytes sha256
+  c4d1cebb36bdaa8e, sensitive_props v3);
+  `stealth denylist ls` ok 103 ms (16743 chars → host cut to 4000, `truncated:true`);
+  `stealth props` ok 203 ms (3349 chars); `stealth keybox` ok 307 ms (keybox.xml 5909 bytes, mtime
+  2026-11-26 08:21:57, sha256 3f57d17b…, target.txt 851 lines, key_db 3 files, teeBroken=false);
+  `stealth module` bogus id `no-such-module-xyz` → clean refusal (exit 2, `no such Magisk module`);
+  `stealth app_reset` on non-existent `com.example.definitely.not.installed` → clean failure
+  (`pm clear (exit 1): Failed`, `am force-stop (exit 0): ok`). No real module toggled, no real app
+  cleared. `GET /device/ops` audit shows all six rows. Settings screenshot (both switches ON):
+  `~/.hermes/cache/scratch/stealth_settings.png`. Plugin tests: `test_device_channel.py`,
+  `test_capabilities.py`, `test_calls.py` → 325 passed; `upstream/contract.py write` produced no
+  contract diff (routes unchanged).
+
 ## Android Auto (Phase 0+1): CarAppService templates + MessagingStyle + DHU verification
 
 Design: `docs/CONTRACT_ANDROID_AUTO.md`. Phase 0+1 shipped in this slice; Phase 2 (CarVoiceScreen,

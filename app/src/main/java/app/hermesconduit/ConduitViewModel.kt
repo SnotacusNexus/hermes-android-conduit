@@ -575,6 +575,8 @@ data class ExtrasPanelsUi(
     // Device control channel (conduit_phone_device): Hermes drives this phone
     val deviceControlEnabled: Boolean = false,
     val deviceChannelStatus: DeviceChannelStatus = DeviceChannelStatus(),
+    // Root stealth manager (Magisk) opt-in: channel advertises the device-stealth cap
+    val stealthControlEnabled: Boolean = false,
 )
 
 data class ConduitUiState(
@@ -843,6 +845,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             it.copy(extrasPanels = it.extrasPanels.copy(
                 deviceControlEnabled = store.deviceControlEnabled,
                 deviceChannelStatus = DeviceChannel.status.value,
+                stealthControlEnabled = store.stealthControlEnabled,
             ))
         }
         viewModelScope.launch {
@@ -2045,6 +2048,16 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         DeviceChannel.sync(getApplication(), recheck = true)
     }
 
+    /**
+     * Settings → Device control: "Root stealth manager (Magisk)" opt-in (default off). Adds the
+     * device-stealth cap to the channel while on; restarts the poll so the host sees it at once.
+     */
+    fun setStealthControlEnabled(on: Boolean) {
+        store.stealthControlEnabled = on
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(stealthControlEnabled = on)) }
+        DeviceChannel.sync(getApplication(), recheck = true)
+    }
+
     fun connect() {
         val s = _state.value
         if (s.connecting) return
@@ -2192,6 +2205,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 extrasPanels = ExtrasPanelsUi(
                     deviceControlEnabled = store.deviceControlEnabled,
                     deviceChannelStatus = DeviceChannel.status.value,
+                    stealthControlEnabled = store.stealthControlEnabled,
                 ),
                 showTasks = false, kanbanAvailable = true, kanbanBoards = emptyList(),
                 kanbanBoardSlug = null, kanbanBoard = null, kanbanBoardLoading = false,

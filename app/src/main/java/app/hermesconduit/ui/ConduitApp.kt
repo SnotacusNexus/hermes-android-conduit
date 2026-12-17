@@ -2699,8 +2699,32 @@ private fun DeviceControlSettingsSection(state: ConduitUiState, vm: ConduitViewM
     if (st.lastError.isNotBlank() && st.state.startsWith("Error")) {
         Text(st.lastError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
     }
+    Spacer(Modifier.height(12.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Root stealth manager (Magisk)", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Let Hermes read and maintain the phone's root-hiding stack over the device channel: Magisk DenyList, module enable/disable, Play Integrity / sensitive_props configs, Tricky Store keybox status, and app data reset (pm clear). Default off; only while on does the channel advertise the device-stealth cap.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = ep.stealthControlEnabled,
+            onCheckedChange = { vm.setStealthControlEnabled(it) },
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    val stealthLine = when {
+        !ep.deviceControlEnabled -> "Stealth manager: ${if (ep.stealthControlEnabled) "armed" else "off"} — device control is off"
+        ep.stealthControlEnabled -> "Stealth manager: ON — channel advertises device-stealth"
+        else -> "Stealth manager: off — stealth ops refused (device-stealth not advertised)"
+    }
+    Text(stealthLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val capsText = "info, screencap, shell, input, ui_dump, intent, logcat" +
+        if (ep.stealthControlEnabled) ", device-stealth" else ""
     Text(
-        "Ops offered: info, screencap, shell, input, ui_dump, intent, logcat. While on, a persistent notification shows \"Hermes device channel active\" with a Turn off action. The per-chat Allow / Don't Allow approval sheet is not built yet — turning this on trusts the signed-in Hermes dashboard.",
+        "Ops offered: $capsText. While on, a persistent notification shows \"Hermes device channel active\" with a Turn off action. The per-chat Allow / Don't Allow approval sheet is not built yet — turning this on trusts the signed-in Hermes dashboard.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
