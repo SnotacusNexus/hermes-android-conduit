@@ -26,7 +26,7 @@ Checked boxes are in the code today.
 - [x] Long-press a message to copy its text
 - [x] Read aloud via Android TextToSpeech (long-press menu; shared engine, singleton `Speaker`)
 - [x] Empty assistant tool-call rows and empty bubbles are dropped from the transcript
-- [ ] Rich cards (maps, places, media, diff, review) — deferred: card payload spec not in the gateway contract
+- [x] Rich cards + boards (conduit_show card schema v7 parsing/rendering, checklists, taps, diffs, reviews — docs/CONTRACT_CARDS.md)
 - [x] HTML `::preview{file="…"}` directives → ▶ Preview button → `GET /api/fs/read-data-url?path=` → full-screen WebView dialog
 - [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)
 - [x] File attachments (paperclip → Photo / File → `file.attach` data_url → `@file:` reference prepended to the prompt text)
@@ -41,11 +41,11 @@ Checked boxes are in the code today.
 - [x] Rename / archive / delete sessions (row ⋮ menu: `session.mutate` operation=rename|archive|delete on the authority, `session.title`/`session.archive`/`session.delete` otherwise)
 - [x] Branch from here (long-press a message → `session.mutate operation=branch payload.through_message_id` → opens the new session)
 - [x] Chat error banner (shows refused calls like session_busy, dismissible)
-- [ ] Pin / Done / categories — blocked: session.list rows don't return the pinned/unread flags; `session.mutate operation=sidebar` exists but state can't be read back
+- [x] Pin (local set) / Done marks (`/chats/done`) / unread (last-visible) / mute (`/notifications/muted-chats`) via conduit_push (docs/CONTRACT_CHAT_EXTRAS.md)
 - [ ] Projects + project chats — deferred: projects.list is untyped in the contract and empty on this gateway
 - [x] Files browser + text viewer/editor (`/api/fs/list`, `/api/fs/read-text`, POST `/api/fs/write-text`; folder navigation, monospace view, Edit/Save)
-- [ ] Artifacts (pages, media), git diff — deferred: no gateway endpoint beyond /api/fs
-- [ ] Live Pages — deferred
+- [x] Artifacts (`/artifacts` + pins), mobile media preview, workspace git read views (`/workspace/git/*`), review changes
+- [x] Live Pages screen (+ `::page{id v}` directive in chat), workspace files/git/reviews, host terminals (`/terminals*` + WS socket)
 
 ## Interaction
 
@@ -56,8 +56,8 @@ Checked boxes are in the code today.
 ## Voice
 
 - [x] Classic voice mode screen (mic button in composer → voice.toggle status/on/off/tts, voice.record push-to-talk, voice.transcript/partial/status events, send transcript to chat)
-- [ ] Live voice providers (Gemini/Qwen/Grok/Live), dedicated call screen, background audio — deferred: classic server voice is done (Voice screen)
-- [ ] Voice call screen, minimise bar, background audio — deferred (Voice screen is the input UI; audio plays on the host)
+- [x] Local Live voice calls — local-live socket relay, 24k PCM16 mic capture, streaming playback, barge-in, transcript, turn forwarding (docs/CONTRACT_VOICE.md); speech server: ~/src/speech-to-speech docker stack 192.168.9.104:8765 + host fallback
+- [ ] Voice call screen mini-bar / background audio / hosted live providers (Gemini/Qwen/GPT/Grok) — deferred
 
 ## Host surfaces
 
@@ -71,7 +71,7 @@ Checked boxes are in the code today.
 - [x] Tools screen (`tools.list`: toolsets with ✓/○ enabled state, counts, descriptions, expandable tool names)
 - [x] Terminal screen (`shell.exec` with the canonical `session_id` shape: command → stdout/stderr/exit, Clear)
 - Cron job edit blocked: `cron.manage` has no update and `list` only returns a truncated `prompt_preview`, so an edit would corrupt prompts
-- [ ] Kanban — gateway only exposes kanban.run; Code-tab file editor is the Files screen (done)
+- [x] Tasks board (kanban plugin `/api/plugins/kanban/*`: boards, lanes, task detail, edit, comments, runs) + Inbox/Feeds (`/feeds*`) screens (docs/CONTRACT_TASKS_FEEDS.md)
 - [ ] Push relay / Notifier plugin — deferred: local notifications + foreground service already cover background delivery
 
 ## Device features
@@ -88,3 +88,18 @@ Checked boxes are in the code today.
 
 iOS-only by nature (not applicable): Apple Watch, CarPlay, Live Activities, HealthKit,
 iCloud, App Clips, Shortcuts app, SF Symbols.
+
+## conduit_push surfaces (2026-12-17, all phone-verified where noted)
+
+- [x] Chat extras: done marks, unread / last-visible, mute dialog, live-steps / live-work "working…" line, usage extras (cost/speeds/context baseline), history paging, predict chips, side question
+- [x] Rich cards + boards (rendered in transcript; checklist ticks; taps; diff/review fetch)
+- [x] Artifacts, Live Pages, workspace files/git/reviews, host terminals
+- [x] Local Live voice call screen (hub socket relay; speech server live)
+- [x] Pulse screen (feed/cards/actions/undo, Learned/Left out/Memory/Settings tabs, 60 s polling, home-chat hide)
+- [x] Tasks (kanban plugin) + Inbox/Feeds
+- [x] Bots Home (roster grid/list/avatars, canonical Bot Chat, overview, create/delete)
+- [ ] Rooms / group chats (CONTRACT_ROOMS.md) — in flight
+- [x] In-app updates: Settings → Check for updates (download.gophernuttz.us/api/files → download → installer, daily auto-check, Chats banner)
+- [ ] Launcher icon (Android-ified iOS-style) — design in flight
+- [ ] Bots Rooms follow-ons: workstream actions, holds/policy writes, edit/dup bot, avatar upload
+- [ ] Extra features backlog — docs/EXTRA_FEATURES.md
