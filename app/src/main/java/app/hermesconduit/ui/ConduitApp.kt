@@ -1155,13 +1155,10 @@ private fun MessageBubble(
                 val cleanedText = displayText
                     .replace(Regex("(?m)^\\s*::conduit-board\\{[^}]*\\}\\s*$"), "")
                     .trim()
-                val shown = renderMarkdown(
-                    cleanedText.ifBlank { if (m.streaming) "…" else "" },
+                MarkdownContent(
+                    source = cleanedText.ifBlank { if (m.streaming) "…" else "" },
                     codeBg = MaterialTheme.colorScheme.surface,
                     linkColor = MaterialTheme.colorScheme.primary,
-                )
-                Text(
-                    text = shown,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     style = if (m.role == "tool" || m.role == "system") MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                 )

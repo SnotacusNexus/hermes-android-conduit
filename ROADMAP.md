@@ -108,7 +108,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 
 - [x] #1 Notification actions: approval/clarify choice buttons + quick-reply to recent chats from the shade (NotificationActionReceiver; live RPC or /waiting/approval fallback)
 - [x] #2 Home-screen widgets: Bots faces, Pulse (Done/Not now), Inbox unread (+All read), Plan limits (usage windows)
-- [ ] #3 Math (LaTeX) + Mermaid in chat markdown
+- [x] #3 Math (LaTeX) + Mermaid in chat markdown (offline KaTeX 0.16.11 + Mermaid 11.4.1 assets, self-sizing WebViews, fallbacks)
 - [ ] #4 Multi-decision review sheet with notes
 - [ ] #5 Tablet/foldable two-pane + keyboard shortcuts
 - [ ] #6 Workspace git write actions

@@ -751,6 +751,43 @@ clarify / 1003 reply):
   (+ manual ↻ + app-state writes), no WorkManager; widgets still read from SharedPreferences cache
   (plain, like `ConnectionStore`).
 
+## Math (LaTeX) and Mermaid in chat Markdown
+
+- `ui/Markdown.kt`: `parseMarkdownBlocks` splits a reply into `MdBlock.Prose` (still rendered by
+  the original single-`Text` `renderMarkdown`), `MdBlock.InlineLine` (a line mixing prose chunks and
+  `$…$` / `\(…\)` / `$$…$$` inline formulas), `MdBlock.MathBlock` (`$$…$$` or `\[…\]` on their own
+  lines) and `MdBlock.Mermaid` (fenced ```mermaid). Unclosed math blocks / mermaid fences stay as
+  prose so a streaming reply never renders half a diagram. Inline `$` follows the iOS/Pandoc rule
+  (no space after open, no space before close, no letter/digit after close) so `$5 and $10` stays
+  text; backtick code spans are not scanned.
+- `MarkdownContent` composable replaces `Text(renderMarkdown(...))` in `MessageBubble`
+  (`ui/ConduitApp.kt`). Prose-only messages take the exact old path (no WebView created).
+- Assets (bundled offline, no CDN at runtime): `app/src/main/assets/katex/` (KaTeX 0.16.11
+  `katex.min.js` + `katex.min.css` + 20 woff2 fonts, ~450 KB) and
+  `app/src/main/assets/mermaid/mermaid.min.js` (11.4.1, 2.57 MB).
+- Each formula/diagram renders in a small non-interactive `PassiveWebView` (touch events return
+  false so Compose/LazyColumn scroll passes through; transparent background; `blockNetworkLoads =
+  true`, JS enabled, file access to `file:///android_asset/` only; destroyed in `DisposableEffect`).
+  A `SizeBridge` (`AndroidBridge.size(w,h)` / `AndroidBridge.fail(msg)`) reports CSS px dimensions
+  (1 CSS px == 1 dp) which size the Compose `AndroidView`; heights are clamped 1..4000 dp and the
+  JS reports only on render / fonts.ready (mermaid: ResizeObserver + delayed re-checks), no
+  measure loop. Formula colour comes from `LocalContentColor`; display math sits in a `surface`
+  rounded box; mermaid picks `dark`/`default` theme from content colour luminance. Wide formulas
+  are CSS-scaled down to the available width.
+- Fallbacks: KaTeX `throwOnError:false` renders bad TeX in red; if JS fails or no size arrives in
+  6 s (math) / 8 s (mermaid), math falls back to monospace source and mermaid to the original
+  plain highlighted code block. No `ConduitUiState` fields added (ctor still 236/255 JVM slots).
+- Verified on the phone (moto g stylus, WebView 158): scratch session reply with inline `$E=mc^2$`
+  + `\(a^2+b^2=c^2\)`, a `$$…$$` integral, and a ```mermaid flowchart rendered typeset; no FATAL
+  in logcat. Screenshot: `~/.hermes/cache/scratch/math_mermaid.png`.
+- Deferrals (not in this slice): tap-to-open-fullscreen / zoom / pan for diagrams and formulas
+  (iOS opens a zoomable sheet); inline math uses a separate FlowRow line per source line, so a
+  long paragraph containing inline math loses word-wrap continuity between prose chunks and
+  bold/italic spans crossing a formula boundary don't carry across; no SVG-fence diagrams (only
+  ```mermaid); no copy-as-source affordance beyond the bubble Copy menu (which still copies the
+  raw message text); no caching between sessions/recomposition across list recycling (WebView is
+  rebuilt when a bubble re-enters composition); KaTeX font scale ignores system font scale.
+
 ## Waydroid testing notes
 
 - The guest needs a default route in the `eth0` table + DNS when its connectivity service has no
