@@ -325,6 +325,18 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         }
     }
     var attachMenu by remember { mutableStateOf(false) }
+    var cameraFile by remember { mutableStateOf<java.io.File?>(null) }
+    val takePicture = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        val f = cameraFile
+        if (ok && f != null) {
+            scope.launch(Dispatchers.IO) {
+                val bytes = runCatching { f.readBytes() }.getOrNull()
+                if (bytes != null && bytes.isNotEmpty()) {
+                    vm.attachImage("camera_" + System.currentTimeMillis() + ".jpg", "image/jpeg", bytes)
+                }
+            }
+        }
+    }
     val submit = {
         val t = draft.trim()
         if (t.isNotEmpty()) {
@@ -412,6 +424,17 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                     DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
                         DropdownMenuItem(text = { Text("Photo") }, onClick = { attachMenu = false; pickImage.launch("image/*") })
+                        DropdownMenuItem(
+                            text = { Text("Camera") },
+                            onClick = {
+                                attachMenu = false
+                                val dir = java.io.File(ctx.cacheDir, "camera").apply { mkdirs() }
+                                val f = java.io.File(dir, "shot_" + System.currentTimeMillis() + ".jpg")
+                                cameraFile = f
+                                val uri = androidx.core.content.FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", f)
+                                takePicture.launch(uri)
+                            },
+                        )
                         DropdownMenuItem(text = { Text("File") }, onClick = { attachMenu = false; pickFile.launch(arrayOf("*/*")) })
                     }
                 }
