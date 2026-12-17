@@ -37,6 +37,11 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_LAST_SESSION, "") ?: ""
         set(v) = prefs.edit().putString(KEY_LAST_SESSION, v).apply()
 
+    /** Title of the last chat opened — shown on the home-screen widget. */
+    var lastTitle: String
+        get() = prefs.getString(KEY_LAST_TITLE, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_LAST_TITLE, v).apply()
+
     companion object {
         private const val KEY_URL = "base_url"
         private const val KEY_USER = "username"
@@ -44,5 +49,6 @@ class ConnectionStore(context: Context) {
         private const val KEY_TOKEN = "token"
         private const val KEY_THEME = "theme"
         private const val KEY_LAST_SESSION = "last_session"
+        private const val KEY_LAST_TITLE = "last_title"
     }
 }

@@ -400,6 +400,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun openSession(row: SessionRow) {
         val client = rpc ?: return
         store.lastSession = row.id
+        if (row.title.isNotBlank()) {
+            store.lastTitle = row.title
+            HermesWidgetProvider.refresh(getApplication())
+        }
         _state.update { it.copy(current = row, messages = emptyList(), busy = false, error = null) }
         viewModelScope.launch {
             try {
@@ -1408,6 +1412,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             }
             "session.busy" -> if (mine) _state.update { it.copy(busy = e.busy == true) }
             "session.title" -> if (e.sessionId.isNotEmpty() && e.title != null) {
+                if (_state.value.current?.id == e.sessionId) {
+                    store.lastTitle = e.title
+                    HermesWidgetProvider.refresh(getApplication())
+                }
                 _state.update { st ->
                     val updated = st.sessions.map { if (it.id == e.sessionId) it.copy(title = e.title) else it }
                     st.copy(

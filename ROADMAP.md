@@ -70,7 +70,7 @@ Checked boxes are in the code today.
 ## Device features
 
 - [x] Home-screen widget (Hermes Conduit tile: New chat button + open-app; AppWidgetProvider `HermesWidgetProvider`)
-- [ ] Widget with live chat/job data
+- [x] Widget shows the last chat title (`last_title` pref, refreshed on open/title change)
 - [x] Local notifications while backgrounded (approval / clarify / reply ready via POST_NOTIFICATIONS channel; cleared on foreground)
 - [ ] Push relay / quick reply
 - [x] Share sheet intent (ACTION_SEND text/plain → new chat with the text in the composer)
