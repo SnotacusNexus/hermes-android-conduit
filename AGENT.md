@@ -140,6 +140,9 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   MainActivity (singleTop); share-sheet text arrives as `ACTION_SEND text/plain` → `state.sharedText`.
 - Gateway files read as data URLs over plain HTTP: `GET /api/fs/read-data-url?path=<urlencoded>` (cookie/bearer
   auth) → `{"dataUrl":"data:text/html;base64,…"}`. Used for `::preview{file="…"}` (WebView dialog).
+- Local notifications (no push relay needed while the socket lives): MainActivity onStart/onStop → vm.setInForeground;
+  approval/clarify server requests and message.complete while backgrounded post to channel `hermes_events`
+  (ids 1001/1002/1003); returning to foreground cancels them. POST_NOTIFICATIONS requested on API 33+.
 - `session.info` events carry `{pending, running, execution_generation, revision}` — `pending` rows with
   `status: "queued"` are the queue strip; cancel with `prompt.cancel {session_id, admission_id}`.
   `prompt.submit` receipts with `status: "queued"` add a row too.

@@ -1,6 +1,17 @@
 package app.hermesconduit
 
+import android.Manifest
 import android.app.Application
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.hermesconduit.data.ConnectionStore
@@ -683,6 +694,57 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     // ---------------------------------------------------------------- terminal
 
     private var shellSessionId: String? = null
+    private var inForeground = true
+
+    fun setInForeground(value: Boolean) {
+        inForeground = value
+        if (value) {
+            try {
+                NotificationManagerCompat.from(getApplication()).cancelAll()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun ensureChannel(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(NOTIFY_CHANNEL) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(NOTIFY_CHANNEL, "Hermes", NotificationManager.IMPORTANCE_HIGH).apply {
+                        description = "Approvals, questions and replies"
+                    }
+                )
+            }
+        }
+    }
+
+    private fun notify(title: String, body: String, id: Int) {
+        val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        ensureChannel(ctx)
+        val intent = Intent(ctx, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val pi = PendingIntent.getActivity(
+            ctx, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val n = NotificationCompat.Builder(ctx, NOTIFY_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .build()
+        try {
+            NotificationManagerCompat.from(ctx).notify(id, n)
+        } catch (_: Exception) {
+        }
+    }
 
     fun openTerminal() {
         _state.update { it.copy(showTerminal = true) }
@@ -1264,6 +1326,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         )
                     )
                 }
+                if (!inForeground) {
+                    notify(
+                        "Approval needed",
+                        listOf(p.str("description"), p.str("command")).filterNotNull().firstOrNull { it.isNotBlank() } ?: "Hermes is waiting for your choice",
+                        1001,
+                    )
+                }
             }
             "clarify" -> {
                 if (!forUs) return
@@ -1279,6 +1348,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 } ?: emptyList()
                 _state.update {
                     it.copy(clarify = ClarifyRequest(req.id, p.str("session_id") ?: "", qs))
+                }
+                if (!inForeground) {
+                    notify("Hermes asks", qs.firstOrNull()?.question ?: "Hermes has a question", 1002)
                 }
             }
             else -> rpc?.respondError(req.id, -32601, "not supported by this client")
@@ -1408,5 +1480,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             }
             st.copy(messages = msgs, busy = false)
         }
+        if (!inForeground) {
+            val text = e.content ?: e.text
+            if (!text.isNullOrBlank()) notify("Hermes replied", text.take(200), 1003)
+        }
+    }
+
+    companion object {
+        private const val NOTIFY_CHANNEL = "hermes_events"
     }
 }
