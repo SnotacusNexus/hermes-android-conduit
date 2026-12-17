@@ -68,7 +68,8 @@ Checked boxes are in the code today.
 
 ## Device features
 
-- [ ] Android home-screen widgets (chats, jobs)
+- [x] Home-screen widget (Hermes Conduit tile: New chat button + open-app; AppWidgetProvider `HermesWidgetProvider`)
+- [ ] Widget with live chat/job data
 - [ ] Notifications + quick reply
 - [x] Share sheet intent (ACTION_SEND text/plain → new chat with the text in the composer)
 - [x] App shortcuts (long-press launcher: New chat, Ask Hermes → new chat via intent actions)

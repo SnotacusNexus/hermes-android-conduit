@@ -4,4 +4,7 @@
     <string name="shortcut_new_chat_long">Start a new Hermes chat</string>
     <string name="shortcut_ask_hermes">Ask Hermes</string>
     <string name="shortcut_ask_hermes_long">Ask Hermes a question</string>
+    <string name="widget_description">Hermes Conduit — New chat and open the app</string>
+    <string name="widget_new_chat">+ New chat</string>
+    <string name="widget_open">Open chats</string>
 </resources>
