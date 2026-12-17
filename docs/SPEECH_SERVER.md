@@ -1,5 +1,16 @@
 # Conduit speech server (clean-room, OpenAI Realtime dialect)
 
+> **2026-12-17 update — primary endpoint is now the Hugging Face speech-to-speech
+> docker stack** on docker-net9 `192.168.9.104:8765` (`~/src/speech-to-speech/docker-compose.local.yml`):
+> Silero VAD + smart-turn, Parakeet TDT STT (GPU), Qwen3-TTS 1.7B Q4_K_M (GPU),
+> DeepSeek `deepseek-chat` as the read-back LLM (key in `~/src/speech-to-speech/.env`,
+> mode 600). Containers need explicit `devices: /dev/nvidia-uvm, /dev/nvidia-uvm-tools,
+> /dev/nvidia-caps` after the 2026-12-17 reboot (nvidia hook stopped adding them →
+> cuInit 999). Verified: `/speech-server/test` connected, echo response done in ~1.1 s,
+> 113 kB PCM16 audio, transcript exact. Caddy `speech.gophernuttz.us` → `.104:8765`.
+> The clean-room server below (`hermes-speech-server.service`, host `:8765`)
+> stays as a fallback; switch `voice.speech_server.url` to `ws://127.0.0.1:8765/v1/realtime` to use it.
+
 Local voice endpoint for Hermes Conduit (`conduit_push` plugin ≥ 0.290.2).
 
 ## What it is
