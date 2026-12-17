@@ -47,6 +47,26 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_LAST_TITLE, "") ?: ""
         set(v) = prefs.edit().putString(KEY_LAST_TITLE, v).apply()
 
+    /** Per-chat read watermark (Unix seconds) from when the user last viewed the chat. */
+    var seenAt: Map<String, Double>
+        get() = (prefs.getString(KEY_SEEN_AT, "") ?: "")
+            .lineSequence()
+            .mapNotNull { line ->
+                val sep = line.lastIndexOf('|')
+                if (sep <= 0) return@mapNotNull null
+                val t = line.substring(sep + 1).toDoubleOrNull() ?: return@mapNotNull null
+                line.substring(0, sep) to t
+            }
+            .toMap()
+        set(v) = prefs.edit()
+            .putString(KEY_SEEN_AT, v.entries.joinToString("\n") { (id, t) -> "$id|$t" })
+            .apply()
+
+    /** Predictive quick replies (off by default; each request costs a host model call). */
+    var predictReplies: Boolean
+        get() = prefs.getBoolean(KEY_PREDICT, false)
+        set(v) = prefs.edit().putBoolean(KEY_PREDICT, v).apply()
+
     companion object {
         private const val KEY_URL = "base_url"
         private const val KEY_USER = "username"
@@ -56,5 +76,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_LAST_SESSION = "last_session"
         private const val KEY_PINNED = "pinned_sessions"
         private const val KEY_LAST_TITLE = "last_title"
+        private const val KEY_SEEN_AT = "seen_at"
+        private const val KEY_PREDICT = "predict_replies"
     }
 }

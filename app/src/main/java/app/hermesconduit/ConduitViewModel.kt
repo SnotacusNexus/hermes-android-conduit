@@ -15,20 +15,33 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import app.hermesconduit.data.ConnectionStore
+import app.hermesconduit.model.ChatDoneMark
+import app.hermesconduit.model.ChatLiveWork
 import app.hermesconduit.model.ChatMessage
+import app.hermesconduit.model.ContextBaseline
+import app.hermesconduit.model.LatestPreview
+import app.hermesconduit.model.LiveStep
+import app.hermesconduit.model.MutedChat
+import app.hermesconduit.model.Prediction
+import app.hermesconduit.model.ReplySpeed
 import app.hermesconduit.model.SessionRow
+import app.hermesconduit.model.SessionUsage
 import app.hermesconduit.model.StreamEvent
 import app.hermesconduit.model.bool
 import app.hermesconduit.model.arr
+import app.hermesconduit.model.historyMessageFromRow
 import app.hermesconduit.model.int
 import app.hermesconduit.model.messageFromRow
 import app.hermesconduit.model.parseSessionRow
 import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
+import app.hermesconduit.net.ConduitExtras
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
 import app.hermesconduit.net.ServerRequest
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -202,6 +215,27 @@ data class ConduitUiState(
     val fsSaving: Boolean = false,
     val toolsets: List<Toolset> = emptyList(),
     val loadingTools: Boolean = false,
+    // ---- conduit_push plugin chat extras (docs/CONTRACT_CHAT_EXTRAS.md) ----
+    val capabilities: Set<String> = emptySet(),
+    val doneMarks: List<ChatDoneMark> = emptyList(),
+    val mutedChats: List<MutedChat> = emptyList(),
+    val previews: Map<String, LatestPreview> = emptyMap(),
+    val seenAt: Map<String, Double> = emptyMap(),
+    val muteTarget: SessionRow? = null,
+    val chatUsage: SessionUsage? = null,
+    val replySpeeds: List<ReplySpeed> = emptyList(),
+    val contextBaseline: ContextBaseline? = null,
+    val liveWork: ChatLiveWork? = null,
+    val liveStep: LiveStep? = null,
+    val loadingOlder: Boolean = false,
+    val hasMoreHistory: Boolean = false,
+    val historyEpoch: Int = 0,
+    val predictions: List<Prediction> = emptyList(),
+    val predictEnabled: Boolean = false,
+    val showSideQuestion: Boolean = false,
+    val sideQuestionBusy: Boolean = false,
+    val sideQuestionAnswer: String? = null,
+    val sideQuestionError: String? = null,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -215,6 +249,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             token = store.token,
             theme = store.theme,
             pinned = store.pinnedSessions,
+            seenAt = store.seenAt,
+            predictEnabled = store.predictReplies,
         )
     )
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
@@ -271,6 +307,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     private var rpc: HermesRpc? = null
     private var api: HermesApi? = null
+    private var extras: ConduitExtras? = null
+    private var liveJob: Job? = null
+    private var liveSid: String? = null
+    private var historyRows = 0
+    private var sideQuestionJob: Job? = null
     private var revision = 0
     private var generation = 0
     private var eventJob: Job? = null
@@ -335,6 +376,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     api.loginPassword(s.username, s.password)
                 }
                 this@ConduitViewModel.api = api
+                val extrasClient = ConduitExtras(api)
+                extras = extrasClient
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client
@@ -365,6 +408,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     } catch (_: Exception) {
                     }
                 }
+                launch {
+                    // Probe the conduit_push plugin once; every chat extra is gated on its caps.
+                    val caps = extrasClient.loadCapabilities()
+                    _state.update { it.copy(capabilities = caps) }
+                    if (caps.isNotEmpty()) refreshChatExtras()
+                }
                 loadSessions()
             } catch (e: Exception) {
                 _state.update { it.copy(connecting = false, error = e.message ?: "Connection failed") }
@@ -375,11 +424,21 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         rpc?.close()
         rpc = null
+        stopLivePolling()
+        extras = null
         stopConnectionService()
         eventJob?.cancel()
         closedJob?.cancel()
         requestJob?.cancel()
-        _state.update { it.copy(connected = false, current = null, messages = emptyList()) }
+        _state.update {
+            it.copy(
+                connected = false, current = null, messages = emptyList(),
+                capabilities = emptySet(), doneMarks = emptyList(), mutedChats = emptyList(),
+                previews = emptyMap(), chatUsage = null, replySpeeds = emptyList(),
+                contextBaseline = null, predictions = emptyList(), muteTarget = null,
+                showSideQuestion = false,
+            )
+        }
     }
 
     fun loadSessions() {
@@ -393,6 +452,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val pinned = _state.value.pinned
                 val sorted = rows.sortedBy { if (it.id in pinned) 0 else 1 }
                 _state.update { it.copy(sessions = sorted, loadingSessions = false) }
+                refreshChatExtras()
                 val st = _state.value
                 if (st.current == null) {
                     when {
@@ -478,7 +538,21 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             store.lastTitle = row.title
             HermesWidgetProvider.refresh(getApplication())
         }
-        _state.update { it.copy(current = row, messages = emptyList(), busy = false, error = null) }
+        val wasDone = isDoneChat(row.id)
+        stopLivePolling()
+        historyRows = 0
+        val canHistory = extras?.has("history-page") == true
+        _state.update {
+            it.copy(
+                current = row, messages = emptyList(), busy = false, error = null,
+                chatUsage = null, replySpeeds = emptyList(), contextBaseline = null,
+                predictions = emptyList(), liveWork = null, liveStep = null,
+                loadingOlder = false, hasMoreHistory = false,
+            )
+        }
+        // Opening a chat reads it: clear a Done mark on it and update the read watermark.
+        if (wasDone) setChatDone(row, false)
+        markVisible(row.id, opened = true)
         viewModelScope.launch {
             try {
                 val res = client.call("session.resume", buildJsonObject {
@@ -489,6 +563,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val msgs = (res.jsonObject["messages"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) }
                     ?: emptyList()
+                historyRows = (res.jsonObject["messages"] as? JsonArray)?.size ?: 0
                 val info = res.jsonObject["info"] as? JsonObject
                 val curModel = info?.str("model")
                 val curProv = info?.str("provider")
@@ -498,13 +573,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(
                         messages = msgs,
                         model = curModel?.let { m -> if (!curProv.isNullOrBlank()) "$curProv/$m" else m },
+                        hasMoreHistory = canHistory && historyRows > 0,
                     )
                 }
                 loadCommands()
                 loadStats()
                 res.jsonObject.int("revision")?.let { revision = maxOf(revision, it) }
                 parsePending(res.jsonObject)?.let { q -> _state.update { it.copy(queued = q) } }
-                res.jsonObject.bool("running")?.let { r -> if (r) _state.update { it.copy(busy = true) } }
+                res.jsonObject.bool("running")?.let { r ->
+                    if (r) {
+                        _state.update { it.copy(busy = true) }
+                        ensureLivePolling()
+                    }
+                }
                 // Approvals/clarify requests still waiting (reconnect snapshot).
                 (res.jsonObject["open_requests"] as? JsonArray)?.forEach { el ->
                     val o = el as? JsonObject ?: return@forEach
@@ -519,8 +600,17 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeSession() {
+        _state.value.current?.id?.let { markVisible(it, opened = false) }
         store.lastSession = ""
-        _state.update { it.copy(current = null, messages = emptyList()) }
+        stopLivePolling()
+        _state.update {
+            it.copy(
+                current = null, messages = emptyList(), busy = false,
+                chatUsage = null, replySpeeds = emptyList(), contextBaseline = null,
+                predictions = emptyList(), liveWork = null, liveStep = null,
+                loadingOlder = false, hasMoreHistory = false,
+            )
+        }
         loadSessions()
     }
 
@@ -529,7 +619,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _state.value.current ?: return
         if (text.isBlank()) return
         val userMsg = ChatMessage(key = "u-" + UUID.randomUUID(), role = "user", text = text)
-        _state.update { it.copy(messages = it.messages + userMsg, error = null) }
+        _state.update { it.copy(messages = it.messages + userMsg, error = null, predictions = emptyList()) }
         viewModelScope.launch {
             try {
                 if (text.startsWith("/")) {
@@ -1289,6 +1379,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun openStats() {
         _state.update { it.copy(showStats = true) }
         loadStats()
+        loadExtrasUsage()
     }
 
     fun closeStats() = _state.update { it.copy(showStats = false) }
@@ -1696,6 +1787,255 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(clarify = null) }
     }
 
+    // ------------------------------------------------------------ chat extras
+    // conduit_push plugin routes (docs/CONTRACT_CHAT_EXTRAS.md). Every call is capability-gated in
+    // ConduitExtras and fails silently: a missing plugin/capability just hides the feature.
+
+    private fun refreshChatExtras() {
+        val ex = extras ?: return
+        if (!ex.available) return
+        val ids = _state.value.sessions.map { it.id }
+        viewModelScope.launch {
+            val done = ex.doneMarks()
+            val muted = ex.mutedChats()
+            val prev = if (ids.isNotEmpty()) ex.latestPreviews(ids) else null
+            _state.update { st ->
+                st.copy(
+                    doneMarks = done ?: st.doneMarks,
+                    mutedChats = muted ?: st.mutedChats,
+                    previews = if (prev != null) prev else st.previews,
+                )
+            }
+        }
+    }
+
+    fun isDoneChat(id: String): Boolean = _state.value.doneMarks.any { id in it.ids }
+
+    fun isMutedChat(id: String): Boolean = _state.value.mutedChats.any { id in it.sessionIds }
+
+    private fun applyDoneMark(askedIds: List<String>, mark: ChatDoneMark?) {
+        _state.update { st ->
+            val drop = if (mark != null) mark.ids.toSet() + askedIds.toSet() else askedIds.toSet()
+            val rest = st.doneMarks.filterNot { m -> m.ids.any { it in drop } }
+            st.copy(doneMarks = if (mark != null) listOf(mark) + rest else rest)
+        }
+    }
+
+    /** Mark/unmark a chat done (POST /chats/done). Sends a known mark's full id list so lineage matches. */
+    fun setChatDone(row: SessionRow, done: Boolean) {
+        val ex = extras ?: return
+        if (!ex.has("chat-done")) return
+        val ids = _state.value.doneMarks.firstOrNull { row.id in it.ids }?.ids?.ifEmpty { null } ?: listOf(row.id)
+        viewModelScope.launch {
+            val res = ex.setChatDone(ids, done)
+            if (res.ok) applyDoneMark(ids, res.mark)
+        }
+    }
+
+    fun toggleChatDone(row: SessionRow) = setChatDone(row, !isDoneChat(row.id))
+
+    fun askMute(row: SessionRow) = _state.update { it.copy(muteTarget = row) }
+
+    fun cancelMute() = _state.update { it.copy(muteTarget = null) }
+
+    /** `muteS`: seconds, null = until unmuted, 0 = unmute (PUT /notifications/muted-chats). */
+    fun setChatMuted(row: SessionRow, muteS: Double?) {
+        val ex = extras ?: return
+        _state.update { it.copy(muteTarget = null) }
+        if (!ex.has("chat-mute")) return
+        viewModelScope.launch {
+            val list = ex.setMuted(listOf(row.id), muteS) ?: return@launch
+            _state.update { it.copy(mutedChats = list) }
+        }
+    }
+
+    fun toggleChatMute(row: SessionRow) {
+        if (isMutedChat(row.id)) setChatMuted(row, 0.0) else askMute(row)
+    }
+
+    private fun recordSeen(id: String, at: Double) {
+        val next = _state.value.seenAt + (id to at)
+        store.seenAt = next
+        _state.update { it.copy(seenAt = next) }
+    }
+
+    /** POST /sessions/last-visible on open/leave, and move the chat's read watermark to now. */
+    private fun markVisible(id: String, opened: Boolean) {
+        if (id.isBlank()) return
+        val ex = extras
+        if (ex == null || !ex.has("last-visible")) {
+            if (opened) recordSeen(id, System.currentTimeMillis() / 1000.0)
+            return
+        }
+        viewModelScope.launch {
+            val shownAt = ex.lastVisible(listOf(id))?.get(id)
+            val now = System.currentTimeMillis() / 1000.0
+            recordSeen(id, maxOf(now, shownAt ?: 0.0))
+        }
+    }
+
+    // ------------------------------------------------------------ live steps / work
+
+    private fun ensureLivePolling() {
+        val sid = _state.value.current?.id ?: return
+        val ex = extras ?: return
+        if (!ex.has("chat-live-work") && !ex.has("live-steps")) return
+        if (liveJob?.isActive == true && liveSid == sid) return
+        liveJob?.cancel()
+        liveSid = sid
+        liveJob = viewModelScope.launch {
+            try {
+                while (isActive) {
+                    val cur = _state.value.current
+                    if (cur == null || cur.id != sid) break
+                    var keepGoing = _state.value.busy
+                    if (ex.has("chat-live-work")) {
+                        val work = ex.liveWork(sid)
+                        if (work != null) {
+                            _state.update { st ->
+                                if (st.current?.id == sid) st.copy(liveWork = work, liveStep = work.step) else st
+                            }
+                            keepGoing = work.running || work.queuedCount > 0 || _state.value.busy
+                        }
+                    } else if (ex.has("live-steps")) {
+                        val step = ex.liveSteps()[sid]
+                        _state.update { st ->
+                            if (st.current?.id == sid) st.copy(liveStep = step) else st
+                        }
+                        keepGoing = step != null || _state.value.busy
+                    } else break
+                    if (!keepGoing) break
+                    delay(4_000)
+                }
+            } finally {
+                if (liveSid == sid) {
+                    liveSid = null
+                    _state.update { st ->
+                        if (st.current?.id == sid) st.copy(liveWork = null, liveStep = null) else st
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopLivePolling() {
+        liveJob?.cancel()
+        liveJob = null
+        liveSid = null
+        _state.update {
+            if (it.liveWork != null || it.liveStep != null) it.copy(liveWork = null, liveStep = null) else it
+        }
+    }
+
+    // ------------------------------------------------------------ usage extras
+
+    private fun loadExtrasUsage() {
+        val ex = extras ?: return
+        val sid = _state.value.current?.id ?: return
+        if (ex.has("session-usage")) viewModelScope.launch {
+            val u = ex.usage(sid)
+            if (u != null) _state.update { if (it.current?.id == sid) it.copy(chatUsage = u) else it }
+        }
+        if (ex.has("reply-speeds")) viewModelScope.launch {
+            val list = ex.replySpeeds(sid)
+            if (list.isNotEmpty()) _state.update { if (it.current?.id == sid) it.copy(replySpeeds = list) else it }
+        }
+        if (ex.has("context-baseline") && _state.value.messages.isEmpty()) viewModelScope.launch {
+            val b = ex.contextBaseline(_state.value.model?.substringAfterLast('/'))
+            if (b != null) _state.update { if (it.current?.id == sid) it.copy(contextBaseline = b) else it }
+        }
+    }
+
+    // ------------------------------------------------------------ history paging
+
+    /** Load the next older page (POST /sessions/history-page, order latest, offset = rows held). */
+    fun loadOlderMessages() {
+        val ex = extras ?: return
+        val st = _state.value
+        val cur = st.current ?: return
+        if (!st.hasMoreHistory || st.loadingOlder || st.messages.isEmpty() || !ex.has("history-page")) return
+        val offset = historyRows
+        _state.update { it.copy(loadingOlder = true) }
+        viewModelScope.launch {
+            try {
+                val page = ex.historyPage(cur.id, limit = 30, offset = offset)
+                if (_state.value.current?.id != cur.id) return@launch
+                if (page == null) {
+                    _state.update { it.copy(loadingOlder = false, hasMoreHistory = false) }
+                    return@launch
+                }
+                val rows = page.rows.mapNotNull(::historyMessageFromRow)
+                val more = page.limit > 0 && page.returned >= page.limit
+                val existing = _state.value.messages.map { it.key }.toSet()
+                val older = rows.filter { it.key !in existing }.distinctBy { it.key }
+                historyRows = offset + page.rows.size
+                _state.update { s ->
+                    if (s.current?.id != cur.id) s
+                    else s.copy(
+                        messages = if (older.isNotEmpty()) older + s.messages else s.messages,
+                        loadingOlder = false,
+                        hasMoreHistory = more,
+                        historyEpoch = if (older.isNotEmpty()) s.historyEpoch + 1 else s.historyEpoch,
+                    )
+                }
+            } catch (_: Exception) {
+                _state.update { it.copy(loadingOlder = false, hasMoreHistory = false) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ predict
+
+    fun setPredictEnabled(on: Boolean) {
+        store.predictReplies = on
+        _state.update { it.copy(predictEnabled = on, predictions = if (on) it.predictions else emptyList()) }
+    }
+
+    fun clearPredictions() = _state.update { it.copy(predictions = emptyList()) }
+
+    private fun maybePredict() {
+        val ex = extras ?: return
+        val cur = _state.value.current ?: return
+        if (!_state.value.predictEnabled || _state.value.busy || _state.value.messages.isEmpty()) return
+        if (!ex.has("predict")) return
+        viewModelScope.launch {
+            val guesses = ex.predictReplies(cur.id, count = 3, waitS = 20.0)
+            if (guesses.isNotEmpty() && _state.value.current?.id == cur.id && !_state.value.busy) {
+                _state.update { it.copy(predictions = guesses.take(3)) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ side question
+
+    fun openSideQuestion() =
+        _state.update { it.copy(showSideQuestion = true, sideQuestionAnswer = null, sideQuestionError = null) }
+
+    fun closeSideQuestion() {
+        sideQuestionJob?.cancel()
+        sideQuestionJob = null
+        _state.update { it.copy(showSideQuestion = false, sideQuestionBusy = false) }
+    }
+
+    fun askSideQuestion(question: String) {
+        val ex = extras ?: return
+        val cur = _state.value.current ?: return
+        val q = question.trim()
+        if (q.isEmpty() || !ex.has("side-question")) return
+        sideQuestionJob?.cancel()
+        _state.update { it.copy(sideQuestionBusy = true, sideQuestionAnswer = null, sideQuestionError = null) }
+        sideQuestionJob = viewModelScope.launch {
+            val text = ex.sideQuestion(cur.id, q, waitS = 100.0)
+            _state.update {
+                it.copy(
+                    sideQuestionBusy = false,
+                    sideQuestionAnswer = text,
+                    sideQuestionError = if (text == null) "Side question failed or unavailable." else null,
+                )
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ events
 
     private fun onEvent(e: StreamEvent) {
@@ -1714,6 +2054,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             }
             "message.start" -> if (mine) {
                 _state.update { it.copy(busy = true) }
+                ensureLivePolling()
                 appendStreaming()
             }
             "message.delta", "thinking.delta" -> if (mine) appendText(e.text)
@@ -1721,7 +2062,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 if (mine) appendReasoning(e.reasoning ?: e.text)
             "message.complete" -> if (mine) {
                 completeMessage(e)
+                stopLivePolling()
                 loadStats()
+                maybePredict()
             }
             "message.interim" -> if (mine) appendStreaming()
             "message.error", "error" -> if (mine || e.sessionId.isEmpty()) {
@@ -1729,7 +2072,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(messages = it.messages + ChatMessage("e-" + UUID.randomUUID(), "system", e.message ?: "Hermes reported an error.", error = true))
                 }
             }
-            "message.interrupted", "session.interrupted" -> if (mine) _state.update { it.copy(busy = false) }
+            "message.interrupted", "session.interrupted" -> if (mine) {
+                _state.update { it.copy(busy = false) }
+                stopLivePolling()
+            }
             "request.cancel" -> _state.update { st ->
                 val rid = e.messageId
                 st.copy(
@@ -1737,7 +2083,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     clarify = if (st.clarify?.requestId == rid) null else st.clarify,
                 )
             }
-            "session.busy" -> if (mine) _state.update { it.copy(busy = e.busy == true) }
+            "session.busy" -> if (mine) {
+                _state.update { it.copy(busy = e.busy == true) }
+                if (e.busy == true) ensureLivePolling() else stopLivePolling()
+            }
             "session.title" -> if (e.sessionId.isNotEmpty() && e.title != null) {
                 if (_state.value.current?.id == e.sessionId) {
                     store.lastTitle = e.title
@@ -1756,7 +2105,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 p?.int("revision")?.let { revision = maxOf(revision, it) }
                 p?.int("execution_generation")?.let { g -> generation = maxOf(generation, g) }
                 parsePending(p)?.let { q -> _state.update { it.copy(queued = q) } }
-                p?.bool("running")?.let { r -> if (r) _state.update { it.copy(busy = true) } }
+                p?.bool("running")?.let { r ->
+                    if (r) {
+                        _state.update { it.copy(busy = true) }
+                        ensureLivePolling()
+                    }
+                }
             }
             "sessions.changed" -> loadSessions()
         }

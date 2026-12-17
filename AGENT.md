@@ -158,6 +158,44 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   `status: "queued"` are the queue strip; cancel with `prompt.cancel {session_id, admission_id}`.
   `prompt.submit` receipts with `status: "queued"` add a row too.
 
+## conduit_push chat extras (Android REST layer)
+
+Plugin routes live under `{base}/api/plugins/conduit_push/` and use the dashboard password-login
+cookie (same `HermesApi` instance that signed in; no `profile` param = default profile). Contract:
+`docs/CONTRACT_CHAT_EXTRAS.md`. Implementation notes:
+
+- `net/HermesApi.kt`: added `put(path, body, timeoutMs)` and optional per-call timeout on
+  `get`/`post`/`put` (OkHttp `call.timeout().timeout(...)`; `timeoutMs = 0` keeps the old
+  no-timeout behaviour). Needed because the shared client has `readTimeout(0)`.
+- `net/ConduitExtras.kt`: `ConduitExtras(api)` — capability probe (`GET capabilities`, flips
+  `available=false` on 404/405/501 or `404 Plugin not found`) + one typed helper per route:
+  done marks, last-visible, latest-preview, muted-chats (GET/PUT), live-steps, live-work,
+  usage, context/baseline, reply-speeds, history-page, predict, side-question. All helpers
+  swallow errors (return null/empty) and are gated with `has("<capability>")`; UI hides any
+  feature whose capability is absent from `ConduitUiState.capabilities`.
+- `model/Extras.kt`: nullable-field models + defensive parsers for every shape above.
+- `ConduitViewModel`: owns the `ConduitExtras` instance (created in `connect()`, dropped in
+  `disconnect()`), refreshes done/mute/latest-preview after `loadSessions()`, posts
+  `sessions/last-visible` on open/leave and keeps a per-chat read watermark in
+  `ConnectionStore.seenAt`, clears a Done mark when a chat is opened, polls
+  `sessions/live-work` (fallback `live-steps`) every 4 s while a turn/queue is active and
+  clears on `message.complete`/interrupt/busy=false, pages older history via
+  `sessions/history-page` (`order=latest`, `offset` = raw rows held from `session.resume` +
+  pages), fetches usage/reply-speeds/context-baseline when the Usage dialog opens, and calls
+  `POST predict` (`kind=replies`) after each assistant turn only if the Settings toggle
+  `predictReplies` is on (default off). Side question uses `POST side-question` with a
+  105 s call timeout.
+- UI (`ui/ConduitApp.kt`): chats list shows ✓ done, 🔕 muted, an unread dot (latest-preview
+  `at` newer than seen watermark) and the plugin's latest preview ("You: …" for user rows);
+  row menu + chat overflow have Mark done / Mute… (15 min / 1 h / 1 day / until unmuted) /
+  Unmute / Side question; ChatScreen has an expandable "working…" line (phase/tool, agents,
+  queued), predictive chips above the composer, a "Loading older messages…" row when
+  scrolling to the top, and the Usage dialog shows cost/cache/reasoning/chain counts, reply
+  speed and context baseline by category.
+- Not implemented (out of this slice): chat-on-screen holds, kanban tasks, takeover,
+  turn-surface, and `known` digests on history-page (older pages are fetched in full and
+  deduped by row key). `mute_s` from chat list targets `row.id` only (no lineage root).
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response

@@ -75,7 +75,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -103,6 +106,8 @@ import app.hermesconduit.SkillCategory
 import app.hermesconduit.Toolset
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.model.ChatMessage
+import app.hermesconduit.model.LatestPreview
+import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.SessionRow
 
 @Composable
@@ -117,6 +122,9 @@ fun ConduitApp(vm: ConduitViewModel) {
         colorScheme = if (dark) darkColorScheme() else lightColorScheme()
     ) {
         Surface(modifier = Modifier.fillMaxSize()) {
+            state.muteTarget?.let { target ->
+                MuteDialog(target, onCancel = { vm.cancelMute() }) { muteS -> vm.setChatMuted(target, muteS) }
+            }
             when {
                 !state.connected -> ConnectionScreen(state, vm)
                 state.showCron -> CronScreen(state, vm)
@@ -310,14 +318,24 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
             LazyColumn(Modifier.fillMaxSize()) {
                 items(shown, key = { it.id }) { row ->
+                    val pv = state.previews[row.id]
+                    val seen = state.seenAt[row.id]
                     SessionItem(
                         row = row,
                         pinned = row.id in state.pinned,
+                        done = vm.isDoneChat(row.id),
+                        muted = vm.isMutedChat(row.id),
+                        latest = pv,
+                        unread = pv?.at != null && seen != null && pv.at > seen,
+                        canDone = "chat-done" in state.capabilities,
+                        canMute = "chat-mute" in state.capabilities,
                         onOpen = { vm.openSession(row) },
                         onRename = { vm.askRename(row) },
                         onArchive = { vm.archiveSession(row) },
                         onDelete = { vm.confirmDelete(row) },
                         onPin = { vm.togglePin(row) },
+                        onToggleDone = { vm.toggleChatDone(row) },
+                        onToggleMute = { vm.toggleChatMute(row) },
                     )
                     Divider()
                 }
@@ -327,16 +345,60 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
 }
 
 @Composable
+private fun MuteDialog(row: SessionRow, onCancel: () -> Unit, onMute: (Double?) -> Unit) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Mute notifications") },
+        text = {
+            Column {
+                Text(
+                    "“" + row.title.ifBlank { "(untitled)" } + "”",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                for ((label, secs) in listOf<Pair<String, Double?>>(
+                    "15 minutes" to 900.0,
+                    "1 hour" to 3600.0,
+                    "1 day" to 86400.0,
+                    "Until unmuted" to null,
+                )) {
+                    TextButton(onClick = { onMute(secs) }, modifier = Modifier.fillMaxWidth()) { Text(label) }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+    )
+}
+
+@Composable
 private fun SessionItem(
     row: SessionRow,
     pinned: Boolean = false,
+    done: Boolean = false,
+    muted: Boolean = false,
+    latest: LatestPreview? = null,
+    unread: Boolean = false,
+    canDone: Boolean = false,
+    canMute: Boolean = false,
     onOpen: () -> Unit,
     onRename: () -> Unit,
     onArchive: () -> Unit,
     onDelete: () -> Unit,
     onPin: (() -> Unit)? = null,
+    onToggleDone: (() -> Unit)? = null,
+    onToggleMute: (() -> Unit)? = null,
 ) {
     var menu by remember { mutableStateOf(false) }
+    val marks = buildString {
+        if (pinned) append("📌 ")
+        if (row.running) append("● ")
+        if (done) append("✓ ")
+        if (muted) append("🔕 ")
+    }
+    val previewText = if (latest != null)
+        (if (latest.role == "user") "You: " else "") + latest.text
+    else row.preview
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -347,17 +409,31 @@ private fun SessionItem(
                 .clickable(onClick = onOpen)
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
-            Text(
-                (if (pinned) "📌 " else if (row.running) "● " else "") +
-                    (if (pinned && row.running) "● " else "") + row.title.ifBlank { "(untitled)" },
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Medium,
-                color = if (row.running) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            )
-            if (row.preview.isNotBlank()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    marks + row.title.ifBlank { "(untitled)" },
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = when {
+                        row.running -> MaterialTheme.colorScheme.primary
+                        done -> MaterialTheme.colorScheme.onSurfaceVariant
+                        else -> MaterialTheme.colorScheme.onSurface
+                    },
+                    modifier = Modifier.weight(1f, fill = false),
+                    maxLines = 1,
+                )
+                if (unread && !row.running) {
+                    Text(
+                        " ●",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+            }
+            if (previewText.isNotBlank()) {
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    row.preview,
+                    previewText,
                     style = MaterialTheme.typography.bodySmall,
                     maxLines = 2,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -371,6 +447,18 @@ private fun SessionItem(
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 if (onPin != null) {
                     DropdownMenuItem(text = { Text(if (pinned) "Unpin" else "Pin") }, onClick = { menu = false; onPin() })
+                }
+                if (canDone && onToggleDone != null) {
+                    DropdownMenuItem(
+                        text = { Text(if (done) "Mark not done" else "Mark done") },
+                        onClick = { menu = false; onToggleDone() },
+                    )
+                }
+                if (canMute && onToggleMute != null) {
+                    DropdownMenuItem(
+                        text = { Text(if (muted) "Unmute" else "Mute…") },
+                        onClick = { menu = false; onToggleMute() },
+                    )
                 }
                 DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
                 DropdownMenuItem(text = { Text("Archive") }, onClick = { menu = false; onArchive() })
@@ -442,12 +530,24 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         }
     }
     val listState = rememberLazyListState()
+    val latestState by rememberUpdatedState(state)
+    var lastHistoryEpoch by remember(state.current?.id) { mutableStateOf(state.historyEpoch) }
     val shownMessages = if (chatQuery.isBlank()) state.messages else {
         val q = chatQuery.trim()
         state.messages.filter { it.text.contains(q, ignoreCase = true) || (it.reasoning ?: "").contains(q, ignoreCase = true) }
     }
-    LaunchedEffect(state.messages.size, chatQuery) {
+    LaunchedEffect(state.messages.lastOrNull()?.key, chatQuery, state.historyEpoch) {
+        // Older-page prepends bump historyEpoch: keep the scroll position instead of jumping down.
+        if (lastHistoryEpoch != state.historyEpoch) {
+            lastHistoryEpoch = state.historyEpoch
+            return@LaunchedEffect
+        }
         if (chatQuery.isBlank() && shownMessages.isNotEmpty()) listState.animateScrollToItem(shownMessages.size - 1)
+    }
+    LaunchedEffect(state.current?.id) {
+        snapshotFlow { listState.firstVisibleItemIndex }.distinctUntilChanged().collect { idx ->
+            if (idx == 0 && latestState.hasMoreHistory && !latestState.loadingOlder) vm.loadOlderMessages()
+        }
     }
     state.approval?.let { a ->
         ApprovalDialog(a) { choice -> vm.respondApproval(choice) }
@@ -463,6 +563,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         ImageViewerDialog(url) { viewerUrl = null }
     }
     if (state.showStats) StatsDialog(state, vm)
+    if (state.showSideQuestion) SideQuestionDialog(state, vm)
     Scaffold(
         topBar = {
             TopAppBar(
@@ -497,6 +598,35 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     if (state.busy) {
                         IconButton(onClick = { vm.interrupt() }) {
                             Icon(Icons.Filled.Stop, contentDescription = "Stop")
+                        }
+                    }
+                    var chatMenu by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { chatMenu = true }) {
+                            Icon(Icons.Filled.MoreVert, contentDescription = "Chat menu")
+                        }
+                        DropdownMenu(expanded = chatMenu, onDismissRequest = { chatMenu = false }) {
+                            val curRow = state.current
+                            if (curRow != null && "chat-done" in state.capabilities) {
+                                val done = vm.isDoneChat(curRow.id)
+                                DropdownMenuItem(
+                                    text = { Text(if (done) "Mark not done" else "Mark done") },
+                                    onClick = { chatMenu = false; vm.setChatDone(curRow, !done) },
+                                )
+                            }
+                            if (curRow != null && "chat-mute" in state.capabilities) {
+                                val muted = vm.isMutedChat(curRow.id)
+                                DropdownMenuItem(
+                                    text = { Text(if (muted) "Unmute" else "Mute…") },
+                                    onClick = { chatMenu = false; vm.toggleChatMute(curRow) },
+                                )
+                            }
+                            if ("side-question" in state.capabilities) {
+                                DropdownMenuItem(
+                                    text = { Text("Side question…") },
+                                    onClick = { chatMenu = false; vm.openSideQuestion() },
+                                )
+                            }
                         }
                     }
                 },
@@ -560,6 +690,30 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         }
                     }
                 }
+                if (state.predictions.isNotEmpty() && !state.busy) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            for (p in state.predictions) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = MaterialTheme.shapes.small,
+                                    modifier = Modifier.padding(vertical = 2.dp).clickable { draft = p.text },
+                                ) {
+                                    Text(
+                                        p.text,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2,
+                                    )
+                                }
+                            }
+                        }
+                        TextButton(onClick = { vm.clearPredictions() }) { Text("✕") }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = { vm.openVoice() }) {
                     Icon(Icons.Filled.Mic, contentDescription = "Voice")
@@ -605,6 +759,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
             }
+            WorkingLine(state)
             if (searching) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -631,6 +786,16 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                 state = listState,
             ) {
+                if (state.loadingOlder) {
+                    item(key = "loading-older") {
+                        Text(
+                            "Loading older messages…",
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
                 items(shownMessages, key = { it.key }) { m ->
                     MessageBubble(
                         m,
@@ -644,6 +809,79 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
         }
     }
+}
+
+@Composable
+private fun WorkingLine(state: ConduitUiState) {
+    val lw = state.liveWork
+    val step = state.liveStep ?: lw?.step
+    val agents = lw?.agents ?: emptyList()
+    val queued = lw?.queued ?: emptyList()
+    val working = state.busy || lw?.running == true || step != null
+    if (!working) return
+    var expanded by remember { mutableStateOf(false) }
+    val label = if (step != null) stepLabel(step) else "Working…"
+    val meta = buildList {
+        val ac = step?.agents ?: agents.size
+        if (ac > 0) add("$ac agent" + (if (ac == 1) "" else "s"))
+        val qc = lw?.queuedCount ?: queued.size
+        if (qc > 0) add("$qc queued")
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "● " + label + (if (meta.isNotEmpty()) " · " + meta.joinToString(" · ") else ""),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.weight(1f),
+                maxLines = 1,
+            )
+            Text(
+                if (expanded) "▾" else "▸",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (expanded) {
+            for (a in agents) {
+                Text(
+                    "  ⚙ " + a.goal.ifBlank { a.id }.take(80) + " — " + a.phase +
+                        (a.tool?.let { " (" + it + ")" } ?: ""),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                )
+            }
+            for (q in queued) {
+                val line = q.text.lineSequence().firstOrNull().orEmpty().take(80)
+                val suffix = (if (q.automation) " (auto)" else "") + (if (q.status != "queued") " · " + q.status else "")
+                Text(
+                    "  ⏳ " + line + suffix,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            if (agents.isEmpty() && queued.isEmpty() && step == null) {
+                Text(
+                    "  Waiting for the host's live status…",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+private fun stepLabel(step: LiveStep): String = when (step.phase) {
+    "thinking" -> "Working… (thinking)"
+    "tool" -> "Working… (" + (step.tool ?: "tool") + ")"
+    "approval" -> "Waiting for approval"
+    "input" -> "Waiting for input"
+    else -> "Working… (" + step.phase + ")"
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -887,7 +1125,7 @@ private fun StatsDialog(state: ConduitUiState, vm: ConduitViewModel) {
         onDismissRequest = { vm.closeStats() },
         title = { Text("Usage") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (st == null) {
                     Text("Loading…")
                 } else {
@@ -901,12 +1139,100 @@ private fun StatsDialog(state: ConduitUiState, vm: ConduitViewModel) {
                     Spacer(Modifier.height(4.dp))
                     Text("${st.provider}/${st.model}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                val u = state.chatUsage
+                if (u != null) {
+                    Spacer(Modifier.height(8.dp))
+                    u.costUsd?.let { c ->
+                        Text(String.format(Locale.US, "Cost $%.4f (%s)", c, u.costStatus))
+                    }
+                    Text(
+                        "Chain: in ${fmtTokens(u.inputTokens)} · out ${fmtTokens(u.outputTokens)} · cache R ${fmtTokens(u.cacheReadTokens)} W ${fmtTokens(u.cacheWriteTokens)}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Reasoning ${fmtTokens(u.reasoningTokens)} · API calls ${u.apiCallCount} · tools ${u.toolCallCount}",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Text(
+                        "Compressions ${u.compressions} · subagent runs ${u.subagentRuns}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (state.replySpeeds.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    val last = state.replySpeeds.last()
+                    val avg = state.replySpeeds.map { it.tokensPerS }.average()
+                    Text(
+                        String.format(Locale.US, "Reply speed: %.1f tok/s last · %.1f avg (%d replies)", last.tokensPerS, avg, state.replySpeeds.size),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                state.contextBaseline?.let { b ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "Context baseline: ${fmtTokens(b.estimatedTotal)} / ${fmtTokens(b.contextMax)} (${b.contextPercent}%)",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    for (c in b.categories) {
+                        Text(
+                            "  ${c.label}: ${fmtTokens(c.tokens)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = { vm.compressNow() }) { Text("Compress now") }
         },
         dismissButton = { TextButton(onClick = { vm.closeStats() }) { Text("Close") } },
+    )
+}
+
+@Composable
+private fun SideQuestionDialog(state: ConduitUiState, vm: ConduitViewModel) {
+    var q by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = { vm.closeSideQuestion() },
+        title = { Text("Side question") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Text(
+                    "Asks about this chat without adding a turn to it.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(
+                    value = q,
+                    onValueChange = { q = it },
+                    label = { Text("Question") },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 160.dp),
+                    enabled = !state.sideQuestionBusy,
+                )
+                if (state.sideQuestionBusy) {
+                    Spacer(Modifier.height(8.dp))
+                    Text("Asking…", style = MaterialTheme.typography.bodySmall)
+                }
+                state.sideQuestionAnswer?.let { ans ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(ans.ifBlank { "(empty answer)" }, style = MaterialTheme.typography.bodyMedium)
+                }
+                state.sideQuestionError?.let { err ->
+                    Spacer(Modifier.height(8.dp))
+                    Text(err, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { vm.askSideQuestion(q) },
+                enabled = q.isNotBlank() && !state.sideQuestionBusy,
+            ) { Text("Ask") }
+        },
+        dismissButton = { TextButton(onClick = { vm.closeSideQuestion() }) { Text("Close") } },
     )
 }
 
@@ -1641,6 +1967,20 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 visualTransformation = PasswordVisualTransformation(),
                 modifier = Modifier.fillMaxWidth(),
             )
+            if ("predict" in state.capabilities) {
+                Spacer(Modifier.height(12.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Predictive reply chips", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            "Suggest quick replies after each turn (uses a host model call).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(checked = state.predictEnabled, onCheckedChange = { vm.setPredictEnabled(it) })
+                }
+            }
             Spacer(Modifier.height(16.dp))
             Row {
                 Button(onClick = {

@@ -105,22 +105,33 @@ class HermesApi(baseUrl: String, private val token: String) {
         }
     }
 
-    suspend fun get(path: String): JsonObject? = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(httpUrl(path)).get().auth().build()
-        client.newCall(req).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiException(resp.code, body.take(300))
-            json.parseToJsonElement(body) as? JsonObject
+    /**
+     * Run a JSON request. `timeoutMs > 0` caps the whole call (the shared client has no read
+     * timeout, which the socket-free REST routes can't rely on: plugin extras can take 30-110 s).
+     */
+    private fun executeJson(req: Request, timeoutMs: Long): JsonObject? {
+        val call = client.newCall(req)
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiException(resp.code, text.take(300))
+            return runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
         }
     }
 
-    suspend fun post(path: String, body: JsonObject): JsonObject? = withContext(Dispatchers.IO) {
+    suspend fun get(path: String, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(httpUrl(path)).get().auth().build()
+        executeJson(req, timeoutMs)
+    }
+
+    suspend fun post(path: String, body: JsonObject, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(httpUrl(path)).post(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
-        client.newCall(req).execute().use { resp ->
-            val text = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) throw ApiException(resp.code, text.take(300))
-            runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
-        }
+        executeJson(req, timeoutMs)
+    }
+
+    suspend fun put(path: String, body: JsonObject, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(httpUrl(path)).put(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
+        executeJson(req, timeoutMs)
     }
 
     companion object {
