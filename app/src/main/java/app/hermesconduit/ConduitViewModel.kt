@@ -10,6 +10,7 @@ import app.hermesconduit.model.StreamEvent
 import app.hermesconduit.model.bool
 import app.hermesconduit.model.messageFromRow
 import app.hermesconduit.model.parseSessionRow
+import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
@@ -209,6 +210,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     ?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) }
                     ?: emptyList()
                 _state.update { it.copy(messages = msgs) }
+                // Approvals/clarify requests still waiting (reconnect snapshot).
+                (res.jsonObject["open_requests"] as? JsonArray)?.forEach { el ->
+                    val o = el as? JsonObject ?: return@forEach
+                    val id = o.str("id") ?: return@forEach
+                    val method = o.str("method") ?: return@forEach
+                    onServerRequest(ServerRequest(id, method, o.obj("params") ?: JsonObject(emptyMap())))
+                }
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
@@ -255,8 +263,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     // ------------------------------------------------------- server->client requests
 
     private fun onServerRequest(req: ServerRequest) {
+        val curId = _state.value.current?.id
+        val reqSid = req.params.str("session_id") ?: ""
+        // Only surface prompts for the chat that is open (or session-less prompts).
+        val forUs = curId == null || reqSid.isEmpty() || reqSid == curId
         when (req.method) {
             "approval" -> {
+                if (!forUs) return
                 val p = req.params
                 val choices = (p["choices"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
                     ?: listOf("approve", "deny")
@@ -273,6 +286,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
             "clarify" -> {
+                if (!forUs) return
                 val p = req.params
                 val qs = (p["questions"] as? JsonArray)?.mapNotNull { el ->
                     val q = el as? JsonObject ?: return@mapNotNull null

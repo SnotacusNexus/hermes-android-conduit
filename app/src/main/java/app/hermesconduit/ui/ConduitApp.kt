@@ -17,7 +17,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
@@ -157,6 +163,16 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     IconButton(onClick = { vm.loadSessions() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
+                    var menu by remember { mutableStateOf(false) }
+                    IconButton(onClick = { menu = true }) {
+                        Icon(Icons.Filled.MoreVert, contentDescription = "Menu")
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(
+                            text = { Text("Disconnect") },
+                            onClick = { menu = false; vm.disconnect() },
+                        )
+                    }
                 },
             )
         },
@@ -212,6 +228,13 @@ private fun SessionItem(row: SessionRow, onClick: () -> Unit) {
 @Composable
 private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var draft by remember { mutableStateOf("") }
+    val submit = {
+        val t = draft.trim()
+        if (t.isNotEmpty()) {
+            vm.sendPrompt(t)
+            draft = ""
+        }
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.size - 1)
@@ -255,16 +278,10 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     modifier = Modifier.weight(1f),
                     placeholder = { Text("Message Hermes") },
                     maxLines = 5,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { submit() }),
                 )
-                IconButton(
-                    onClick = {
-                        val t = draft.trim()
-                        if (t.isNotEmpty()) {
-                            vm.sendPrompt(t)
-                            draft = ""
-                        }
-                    },
-                ) {
+                IconButton(onClick = { submit() }) {
                     Icon(Icons.Filled.Send, contentDescription = "Send")
                 }
             }
@@ -287,10 +304,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
 @Composable
 private fun MessageBubble(m: ChatMessage) {
     val isUser = m.role == "user"
+    var showReasoning by remember { mutableStateOf(false) }
     val bg = when {
         m.error -> MaterialTheme.colorScheme.errorContainer
         isUser -> MaterialTheme.colorScheme.primaryContainer
-        else -> MaterialTheme.colorScheme.surfaceVariant
+        m.role == "tool" -> MaterialTheme.colorScheme.surfaceVariant
+        else -> MaterialTheme.colorScheme.secondaryContainer
     }
     Row(
         modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
@@ -303,7 +322,23 @@ private fun MessageBubble(m: ChatMessage) {
         ) {
             if (!m.reasoning.isNullOrBlank()) {
                 Text(
-                    "Thinking…",
+                    if (showReasoning) "▾ Thinking" else "▸ Thinking",
+                    modifier = Modifier.clickable { showReasoning = !showReasoning },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (showReasoning) {
+                    Text(
+                        m.reasoning,
+                        modifier = Modifier.padding(bottom = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (m.role == "tool" && !m.toolName.isNullOrBlank()) {
+                Text(
+                    "⚙ " + m.toolName,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -317,7 +352,7 @@ private fun MessageBubble(m: ChatMessage) {
                 Text(
                     text = shown,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.bodyMedium,
+                    style = if (m.role == "tool") MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                 )
             }
         }

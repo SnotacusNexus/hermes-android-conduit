@@ -54,6 +54,7 @@ data class ChatMessage(
     val reasoning: String? = null,
     val streaming: Boolean = false,
     val error: Boolean = false,
+    val toolName: String? = null,
 )
 
 private fun contentText(v: JsonObject, key: String): String? {
@@ -68,13 +69,14 @@ private fun contentText(v: JsonObject, key: String): String? {
 fun messageFromRow(row: JsonObject): ChatMessage {
     val role = row.str("role") ?: "assistant"
     val text = row.str("text") ?: contentText(row, "content") ?: ""
-    val reasoning = row.str("reasoning")
+    val reasoning = row.str("reasoning") ?: row.str("reasoning_content")
     val rowId = row.num("row_id")?.toLong()?.toString()
     return ChatMessage(
         key = rowId ?: "row-${row.hashCode()}",
         role = role,
         text = text,
         reasoning = reasoning,
+        toolName = row.str("name"),
     )
 }
 
