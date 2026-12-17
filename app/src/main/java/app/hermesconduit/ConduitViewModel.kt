@@ -741,14 +741,43 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Quick reply from the reply notification: send straight into the open chat. */
-    fun onQuickReply(text: String): Boolean {
+    /**
+     * Quick reply from the reply notification. With a [sessionId] (a recent-chat action on the
+     * notification) the prompt goes to that chat even when it isn't the open one; without one it
+     * keeps the old behaviour of sending straight into the open chat.
+     */
+    fun onQuickReply(text: String, sessionId: String? = null): Boolean {
+        val curId = _state.value.current?.id
+        if (!sessionId.isNullOrBlank() && sessionId != curId) {
+            return sendQuickReplyToSession(sessionId, text)
+        }
         if (rpc != null && _state.value.connected && _state.value.current != null) {
             sendPrompt(text)
             return true
         }
         onShareText(text)
         return false
+    }
+
+    /** Submit a quick-reply prompt to a specific session without opening it (notification action). */
+    fun sendQuickReplyToSession(sessionId: String, text: String): Boolean {
+        val client = rpc ?: return false
+        if (!_state.value.connected || client.closed.value != null) return false
+        val msg = text.trim()
+        if (msg.isEmpty() || sessionId.isBlank()) return false
+        viewModelScope.launch {
+            try {
+                val authority = client.sessionAuthority.value
+                client.call("prompt.submit", profiled(sessionId, buildJsonObject {
+                    put("session_id", sessionId)
+                    put("text", msg)
+                    if (authority) put("submission_id", UUID.randomUUID().toString())
+                }))
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "quick reply failed") }
+            }
+        }
+        return true
     }
 
     fun onShareText(text: String) {
@@ -2316,7 +2345,26 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun notify(title: String, body: String, id: Int) {
+    private fun approvalLabel(choice: String): String = when (choice.trim().lowercase()) {
+        "approve", "once", "approved" -> "Approve"
+        "deny", "denied", "reject", "rejected" -> "Deny"
+        "always", "always_allow", "always allow" -> "Always allow"
+        "allow", "allowed" -> "Allow"
+        else -> choice.trim().replaceFirstChar { it.uppercase() }.take(18).ifBlank { "Choose" }
+    }
+
+    private fun broadcastPi(ctx: Context, requestCode: Int, intent: Intent, mutable: Boolean = false): PendingIntent =
+        PendingIntent.getBroadcast(
+            ctx, requestCode, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or if (mutable) PendingIntent.FLAG_MUTABLE else PendingIntent.FLAG_IMMUTABLE,
+        )
+
+    private fun postEventNotification(
+        id: Int,
+        title: String,
+        body: String,
+        actions: List<NotificationCompat.Action> = emptyList(),
+    ) {
         val ctx = getApplication<Application>()
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -2336,25 +2384,103 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(pi)
             .setAutoCancel(true)
-        if (id == 1003) {
-            val remoteInput = androidx.core.app.RemoteInput.Builder(ReplyReceiver.KEY_REPLY)
-                .setLabel("Reply to Hermes")
-                .build()
-            val replyIntent = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_REPLY)
-            val replyPi = PendingIntent.getBroadcast(
-                ctx, 10, replyIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-            )
-            val action = NotificationCompat.Action.Builder(android.R.drawable.ic_menu_send, "Reply", replyPi)
-                .addRemoteInput(remoteInput)
-                .build()
-            builder.addAction(action)
-        }
+        for (action in actions) builder.addAction(action)
         val n = builder.build()
         try {
             NotificationManagerCompat.from(ctx).notify(id, n)
         } catch (_: Exception) {
         }
+    }
+
+    /** Approval notification with one shade action per choice (up to 3). */
+    private fun notifyApproval(a: ApprovalRequest) {
+        val ctx = getApplication<Application>()
+        val actions = a.choices.take(3).mapIndexed { idx, choice ->
+            val i = Intent(ctx, NotificationActionReceiver::class.java).apply {
+                action = NotificationActionReceiver.ACTION_APPROVAL
+                data = android.net.Uri.parse("conduit://notif/approval/" + android.net.Uri.encode(a.requestId) + "/" + idx)
+                putExtra(NotificationActionReceiver.EXTRA_REQUEST_ID, a.requestId)
+                putExtra(NotificationActionReceiver.EXTRA_SESSION_ID, a.sessionId)
+                putExtra(NotificationActionReceiver.EXTRA_CHOICE, choice)
+                putExtra(NotificationActionReceiver.EXTRA_COMMAND, a.command)
+            }
+            NotificationCompat.Action.Builder(android.R.drawable.ic_menu_manage, approvalLabel(choice), broadcastPi(ctx, 100 + idx, i)).build()
+        }
+        val body = listOf(a.description, a.command).filter { it.isNotBlank() }.joinToString("\n")
+            .ifBlank { "Hermes is waiting for your choice" }
+        postEventNotification(1001, "Approval needed", body, actions)
+    }
+
+    /** Clarify notification: up to 3 choice actions for the first question + a free-text reply. */
+    private fun notifyClarify(c: ClarifyRequest) {
+        val ctx = getApplication<Application>()
+        val q = c.questions.firstOrNull()
+        val actions = mutableListOf<NotificationCompat.Action>()
+        if (q != null) {
+            q.choices.take(3).forEachIndexed { idx, choice ->
+                val i = Intent(ctx, NotificationActionReceiver::class.java).apply {
+                    action = NotificationActionReceiver.ACTION_CLARIFY
+                    data = android.net.Uri.parse("conduit://notif/clarify/" + android.net.Uri.encode(c.requestId) + "/" + idx)
+                    putExtra(NotificationActionReceiver.EXTRA_REQUEST_ID, c.requestId)
+                    putExtra(NotificationActionReceiver.EXTRA_SESSION_ID, c.sessionId)
+                    putExtra(NotificationActionReceiver.EXTRA_QID, q.qid)
+                    putExtra(NotificationActionReceiver.EXTRA_ANSWER, choice)
+                }
+                actions += NotificationCompat.Action.Builder(
+                    android.R.drawable.ic_menu_edit,
+                    choice.trim().take(18).ifBlank { "Choose" },
+                    broadcastPi(ctx, 200 + idx, i),
+                ).build()
+            }
+        }
+        val replyIntent = Intent(ctx, NotificationActionReceiver::class.java).apply {
+            action = NotificationActionReceiver.ACTION_CLARIFY_REPLY
+            data = android.net.Uri.parse("conduit://notif/clarify-reply/" + android.net.Uri.encode(c.requestId))
+            putExtra(NotificationActionReceiver.EXTRA_REQUEST_ID, c.requestId)
+            putExtra(NotificationActionReceiver.EXTRA_SESSION_ID, c.sessionId)
+            putExtra(NotificationActionReceiver.EXTRA_QID, q?.qid ?: "")
+        }
+        val remoteInput = androidx.core.app.RemoteInput.Builder(NotificationActionReceiver.KEY_CLARIFY_REPLY)
+            .setLabel("Type an answer")
+            .build()
+        actions += NotificationCompat.Action.Builder(android.R.drawable.ic_menu_send, "Reply", broadcastPi(ctx, 250, replyIntent, mutable = true))
+            .addRemoteInput(remoteInput)
+            .build()
+        postEventNotification(1002, "Hermes asks", q?.question ?: "Hermes has a question", actions)
+    }
+
+    /**
+     * Reply notification: the existing quick-reply action for the open chat, plus RemoteInput
+     * reply actions for the last two recent chats (each carrying its session id).
+     */
+    private fun notifyReply(text: String, sessionId: String?) {
+        val ctx = getApplication<Application>()
+        val actions = mutableListOf<NotificationCompat.Action>()
+        fun replyAction(intent: Intent, code: Int, label: String, hint: String): NotificationCompat.Action {
+            val remoteInput = androidx.core.app.RemoteInput.Builder(ReplyReceiver.KEY_REPLY)
+                .setLabel(hint)
+                .build()
+            return NotificationCompat.Action.Builder(android.R.drawable.ic_menu_send, label, broadcastPi(ctx, code, intent, mutable = true))
+                .addRemoteInput(remoteInput)
+                .build()
+        }
+        val openIntent = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_REPLY).apply {
+            data = android.net.Uri.parse("conduit://notif/reply/open")
+        }
+        actions += replyAction(openIntent, 300, "Reply", "Reply to Hermes")
+        val currentId = _state.value.current?.id
+        _state.value.sessions
+            .filter { it.id != currentId && it.id.isNotBlank() }
+            .take(2)
+            .forEachIndexed { idx, row ->
+                val label = row.title.trim().ifBlank { "Recent chat" }.take(16)
+                val i = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_REPLY).apply {
+                    data = android.net.Uri.parse("conduit://notif/reply/" + android.net.Uri.encode(row.id))
+                    putExtra(ReplyReceiver.EXTRA_SESSION_ID, row.id)
+                }
+                actions += replyAction(i, 320 + idx, label, "Reply to $label")
+            }
+        postEventNotification(1003, "Hermes replied", text.take(200), actions)
     }
 
     fun openTerminal() {
@@ -2929,24 +3055,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val p = req.params
                 val choices = (p["choices"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content }
                     ?: listOf("approve", "deny")
-                _state.update {
-                    it.copy(
-                        approval = ApprovalRequest(
-                            requestId = req.id,
-                            sessionId = p.str("session_id") ?: "",
-                            command = p.str("command") ?: "",
-                            description = p.str("description") ?: "",
-                            choices = choices,
-                        )
-                    )
-                }
-                if (!inForeground) {
-                    notify(
-                        "Approval needed",
-                        listOf(p.str("description"), p.str("command")).filterNotNull().firstOrNull { it.isNotBlank() } ?: "Hermes is waiting for your choice",
-                        1001,
-                    )
-                }
+                val approval = ApprovalRequest(
+                    requestId = req.id,
+                    sessionId = p.str("session_id") ?: "",
+                    command = p.str("command") ?: "",
+                    description = p.str("description") ?: "",
+                    choices = choices,
+                )
+                _state.update { it.copy(approval = approval) }
+                if (!inForeground) notifyApproval(approval)
             }
             "clarify" -> {
                 if (!forUs) return
@@ -2960,12 +3077,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         multiSelect = q.bool("multi_select") ?: false,
                     )
                 } ?: emptyList()
-                _state.update {
-                    it.copy(clarify = ClarifyRequest(req.id, p.str("session_id") ?: "", qs))
-                }
-                if (!inForeground) {
-                    notify("Hermes asks", qs.firstOrNull()?.question ?: "Hermes has a question", 1002)
-                }
+                val clarify = ClarifyRequest(req.id, p.str("session_id") ?: "", qs)
+                _state.update { it.copy(clarify = clarify) }
+                if (!inForeground) notifyClarify(clarify)
             }
             else -> rpc?.respondError(req.id, -32601, "not supported by this client")
         }
@@ -2977,12 +3091,40 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(approval = null) }
     }
 
+    /**
+     * Answer an approval from its notification action. Returns true when the live WebSocket took
+     * the JSON-RPC response; false means the caller should fall back to the plugin route
+     * (`POST /api/plugins/conduit_push/waiting/approval`).
+     */
+    fun answerApprovalFromNotification(requestId: String, sessionId: String, choice: String, command: String): Boolean {
+        val client = rpc ?: return false
+        if (!_state.value.connected || client.closed.value != null || requestId.isBlank()) return false
+        val sent = client.respond(requestId, buildJsonObject { put("choice", choice) })
+        if (sent) {
+            _state.update { st -> st.copy(approval = if (st.approval?.requestId == requestId) null else st.approval) }
+        }
+        return sent
+    }
+
     fun respondClarify(answers: Map<String, String>) {
         val c = _state.value.clarify ?: return
         rpc?.respond(c.requestId, buildJsonObject {
             putJsonObject("answers") { for ((k, v) in answers) put(k, v) }
         })
         _state.update { it.copy(clarify = null) }
+    }
+
+    /** Answer a clarify question from a notification action (live WebSocket only). */
+    fun answerClarifyFromNotification(requestId: String, qid: String, answer: String): Boolean {
+        val client = rpc ?: return false
+        if (!_state.value.connected || client.closed.value != null || requestId.isBlank()) return false
+        val sent = client.respond(requestId, buildJsonObject {
+            putJsonObject("answers") { if (qid.isNotBlank()) put(qid, answer) }
+        })
+        if (sent) {
+            _state.update { st -> st.copy(clarify = if (st.clarify?.requestId == requestId) null else st.clarify) }
+        }
+        return sent
     }
 
     // ------------------------------------------------------------ chat extras
@@ -4651,7 +4793,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (!inForeground) {
             val text = e.content ?: e.text
-            if (!text.isNullOrBlank()) notify("Hermes replied", text.take(200), 1003)
+            if (!text.isNullOrBlank()) notifyReply(text, e.sessionId)
         }
     }
 

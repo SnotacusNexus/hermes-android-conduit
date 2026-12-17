@@ -103,3 +103,21 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] Launcher icon (Android-ified iOS-style: robot head silhouette + gold headphone / green earcup orb + gold traces; adaptive + monochrome + legacy mipmaps; design in ~/.hermes/cache/scratch/icon_design)
 - [ ] Bots Rooms follow-ons: workstream actions, holds/policy writes, edit/dup bot, avatar upload
 - [x] Extra features backlog — docs/EXTRA_FEATURES.md (ranked top 15 "do next")
+
+## Extra features (docs/EXTRA_FEATURES.md, post-parity)
+
+- [x] #1 Notification actions: approval/clarify choice buttons + quick-reply to recent chats from the shade (NotificationActionReceiver; live RPC or /waiting/approval fallback)
+- [ ] #2 Home-screen widgets: Bots faces, Pulse, Inbox unread, Plan limits
+- [ ] #3 Math (LaTeX) + Mermaid in chat markdown
+- [ ] #4 Multi-decision review sheet with notes
+- [ ] #5 Tablet/foldable two-pane + keyboard shortcuts
+- [ ] #6 Workspace git write actions
+- [ ] #7 Pulse settings beyond on/off + followups
+- [ ] #8 Image mosaic + swipe viewer + save/share
+- [ ] #9 Share-to-Conduit images/files + paste clipboard image
+- [ ] #10 Feeds admin (listener, rotate, filters)
+- [ ] #11 Classic speak socket + Local Live deferred bits
+- [ ] #12 Live Pages storage bridge + presentations
+- [ ] #13 Bots advanced (edit/dup, avatar, workstreams, holds/policy)
+- [ ] #14 Kanban live events WS + advanced actions
+- [ ] #15 EncryptedSharedPreferences + app lock

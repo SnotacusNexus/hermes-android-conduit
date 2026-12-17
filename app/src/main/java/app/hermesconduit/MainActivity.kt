@@ -54,7 +54,8 @@ class MainActivity : ComponentActivity() {
         }
         if (intent.action == ReplyReceiver.ACTION_REPLY_TEXT) {
             val reply = intent.getStringExtra(ReplyReceiver.EXTRA_REPLY_TEXT)
-            if (!reply.isNullOrBlank()) vm.onQuickReply(reply)
+            val sessionId = intent.getStringExtra(ReplyReceiver.EXTRA_SESSION_ID)
+            if (!reply.isNullOrBlank()) vm.onQuickReply(reply, sessionId)
             return
         }
         if (intent.action != Intent.ACTION_SEND) return

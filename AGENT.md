@@ -651,6 +651,40 @@ frame: `{"jsonrpc":"2.0","id":"srq-…","result":{…}}`.
 - `request.cancel` event carries the withdrawn id in payload.id (`StreamEvent.messageId`).
 - Unknown methods get `-32601` so the gateway stops waiting.
 
+## Notification actions (approval / clarify / quick reply to recent chats)
+
+Shade actions on the three local notifications (`hermes_events` channel, ids 1001 approval / 1002
+clarify / 1003 reply):
+
+- `ConduitViewModel.notifyApproval` adds one broadcast action per approval choice (up to 3; label
+  mapped by `approvalLabel`).
+- `ConduitViewModel.notifyClarify` adds up to 3 choice actions for the first question plus a
+  `RemoteInput` "Reply" action (`NotificationActionReceiver.KEY_CLARIFY_REPLY`) for free text.
+- `ConduitViewModel.notifyReply` keeps the existing open-chat `RemoteInput` Reply action and adds
+  up to 2 more `RemoteInput` actions for recent chats from `state.sessions`, each carrying
+  `ReplyReceiver.EXTRA_SESSION_ID`.
+- `NotificationActionReceiver` (explicit broadcast, `exported=false` in the manifest): tapping an
+  approval/clarify action first answers the live server→client JSON-RPC request through
+  `ConduitViewModel.answerApprovalFromNotification` / `answerClarifyFromNotification`
+  (`HermesRpc.respond` now returns whether the frame was sent). If the WS/process is gone,
+  approvals fall back to `POST /api/plugins/conduit_push/waiting/approval` with
+  `{session_id, choice: "once"|"deny", command_sha: sha256(command)}` using the stored
+  `ConnectionStore` creds (password login cookie or bearer); success is `status == "answered"`.
+  Answered actions cancel 1001/1002 and toast "Answered"; failures toast the plugin message and
+  leave the notification up. Clarify has no equivalent plugin route for a server request id, so a
+  dead socket toasts "Not connected — open Conduit to answer".
+- `ReplyReceiver` passes `EXTRA_SESSION_ID` to `ConduitViewModel.onQuickReply(text, sessionId)`: a
+  session other than the open chat goes through `sendQuickReplyToSession` (`prompt.submit` to that
+  session, `submission_id` on the authority, profile-scoped via `profiled` for bot chats); otherwise
+  the old open-chat path runs. `MainActivity` forwards the session id through `ACTION_REPLY_TEXT`
+  when the process was dead.
+- Deferrals: only the first clarify question's choices (and its qid for free text) are offered
+  from the shade — multi-question clarify still needs the in-app dialog. The approval plugin
+  fallback only works for relay-pushed approvals recorded in `calls_store` (`pushed: true` +
+  matching command sha); Direct Connection approvals whose socket died can't be answered. Clarify
+  has no REST fallback. Android shows at most 3 notification actions, so >3 choices expose the
+  first 3. Recent-chat labels are truncated titles and follow `session.list` order.
+
 ## In-app update (Settings → Check for updates)
 
 - Source: the public download portal `https://download.gophernuttz.us` (no auth):

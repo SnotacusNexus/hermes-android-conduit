@@ -139,18 +139,18 @@ class HermesRpc(private val api: HermesApi) {
         }
     }
 
-    /** Reply to a server→client request with a result object (fire-and-forget). */
-    fun respond(id: String, result: JsonObject) {
+    /** Reply to a server→client request with a result object (fire-and-forget). True when the frame went out. */
+    fun respond(id: String, result: JsonObject): Boolean {
         val frame = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", id)
             put("result", result)
         }
-        socket?.send(frame.toString())
+        return socket?.send(frame.toString()) ?: false
     }
 
     /** Reply with a JSON-RPC error (e.g. -32601 method not found for prompts we don't handle). */
-    fun respondError(id: String, code: Int, message: String) {
+    fun respondError(id: String, code: Int, message: String): Boolean {
         val frame = buildJsonObject {
             put("jsonrpc", "2.0")
             put("id", id)
@@ -159,7 +159,7 @@ class HermesRpc(private val api: HermesApi) {
                 put("message", message)
             }
         }
-        socket?.send(frame.toString())
+        return socket?.send(frame.toString()) ?: false
     }
 
     fun close() {

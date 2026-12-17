@@ -51,6 +51,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".NotificationActionReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".HermesWidgetProvider"
             android:exported="false">
             <intent-filter>
