@@ -83,6 +83,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -184,14 +186,19 @@ import java.io.File
 fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
     val state by vm.state.collectAsStateWithLifecycle()
     val locked by AppLock.locked.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
     val dark = when (state.theme) {
         "dark" -> true
         "light" -> false
         else -> isSystemInDarkTheme()
     }
-    MaterialTheme(
-        colorScheme = if (dark) darkColorScheme() else lightColorScheme()
-    ) {
+    val scheme = when {
+        Appearance.dynamicColor && Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(ctx)
+        Appearance.dynamicColor && Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(ctx)
+        dark -> darkColorScheme()
+        else -> lightColorScheme()
+    }
+    MaterialTheme(colorScheme = scheme) {
         Surface(modifier = Modifier.fillMaxSize()) {
             if (locked) {
                 AppLockScreen(onRequestUnlock)
@@ -2585,6 +2592,7 @@ private fun AppLockScreen(onRequestUnlock: () -> Unit) {
 @Composable
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
     val ctx = LocalContext.current
+    val store = remember { ConnectionStore(ctx) }
     var showShortcuts by remember { mutableStateOf(false) }
     if (showShortcuts) ShortcutsDialog { showShortcuts = false }
     // Launch the Android package installer once a downloaded APK is ready.
@@ -2633,6 +2641,52 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
             }
+            Text("Appearance", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            val dynamicSupported = Build.VERSION.SDK_INT >= 31
+            var dynamicColor by remember { mutableStateOf(store.dynamicColor) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Material You colours", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (dynamicSupported) "Use the wallpaper-based colour scheme (Android 12+)."
+                        else "Requires Android 12 or newer.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = dynamicColor && dynamicSupported,
+                    enabled = dynamicSupported,
+                    onCheckedChange = {
+                        dynamicColor = it
+                        store.dynamicColor = it
+                        Appearance.dynamicColor = it
+                    },
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            Text("Background", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            var reconnectBoot by remember { mutableStateOf(store.reconnectOnBoot) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Reconnect on boot", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Restart the background connection service after a reboot when credentials are saved (periodic watchdog checks every 15 min).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = reconnectBoot,
+                    onCheckedChange = {
+                        reconnectBoot = it
+                        store.reconnectOnBoot = it
+                    },
+                )
+            }
+            Spacer(Modifier.height(16.dp))
             Text("Connection", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(8.dp))
             OutlinedTextField(
@@ -2707,7 +2761,6 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             Spacer(Modifier.height(20.dp))
             Text("Security", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
-            val store = remember { ConnectionStore(ctx) }
             var lockEnabled by remember { mutableStateOf(store.appLockEnabled) }
             val authAvailable = remember {
                 runCatching {

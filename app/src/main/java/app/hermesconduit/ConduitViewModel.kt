@@ -136,6 +136,7 @@ import app.hermesconduit.net.KanbanEventSocket
 import app.hermesconduit.net.KanbanWsSignal
 import app.hermesconduit.net.PluginTerminalSocket
 import app.hermesconduit.net.ServerRequest
+import app.hermesconduit.ui.Appearance
 import android.net.Uri
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -679,6 +680,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         instance = this
+        Appearance.dynamicColor = store.dynamicColor
         // Creds are saved: go straight back in on launch.
         if (_state.value.baseUrl.isNotBlank() &&
             (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank())
@@ -836,6 +838,28 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Deep link conduit://new?text=…: new chat with the composer pre-filled. */
+    fun requestNewChatWithText(text: String?) {
+        if (!text.isNullOrBlank()) _state.update { it.copy(sharedText = text) }
+        requestNewChat()
+    }
+
+    /** Deep link conduit://chat/<id>: open that chat (resumes immediately when connected). */
+    fun requestOpenSession(sessionId: String) {
+        val id = sessionId.trim()
+        if (id.isEmpty()) return
+        val st = _state.value
+        if (st.connected && rpc != null) {
+            val row = st.sessions.firstOrNull { it.id == id } ?: SessionRow(id = id, title = "Chat")
+            openSession(row)
+        } else {
+            pendingOpenSessionId = id
+            if (rpc == null && st.baseUrl.isNotBlank() &&
+                (st.password.isNotEmpty() || st.token.isNotBlank()) && !st.connecting
+            ) connect()
+        }
+    }
+
     /**
      * Quick reply from the reply notification. With a [sessionId] (a recent-chat action on the
      * notification) the prompt goes to that chat even when it isn't the open one; without one it
@@ -931,6 +955,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var pulsePollJob: Job? = null
     private var pulseSeenMarked: Boolean = false
     private var pendingOpenPulse: Boolean = false
+    private var pendingOpenLocalLive: Boolean = false
+    private var pendingOpenBots: Boolean = false
+    private var pendingOpenInbox: Boolean = false
+    private var pendingOpenSessionId: String? = null
     private var extras: ConduitExtras? = null
     private var surfaces: ConduitSurfaces? = null
     private var kanban: ConduitKanban? = null
@@ -1073,6 +1101,18 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         pendingOpenPulse = false
                         openPulse()
                     }
+                    if (pendingOpenLocalLive) {
+                        pendingOpenLocalLive = false
+                        openLocalLive()
+                    }
+                    if (pendingOpenBots) {
+                        pendingOpenBots = false
+                        openBots()
+                    }
+                    if (pendingOpenInbox) {
+                        pendingOpenInbox = false
+                        openInbox()
+                    }
                     if (caps.isNotEmpty()) refreshChatExtras()
                     if (caps.contains("board-checklists")) _state.value.current?.id?.let { loadChecklistTicks(it) }
                     if (caps.contains("feeds")) loadFeeds(silent = true)
@@ -1185,7 +1225,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 refreshChatExtras()
                 if (!_state.value.botsSupported) loadBotRoster(silent = true)
                 val st = _state.value
-                if (st.pendingNewChat) {
+                val deepLinkId = pendingOpenSessionId
+                if (deepLinkId != null) {
+                    pendingOpenSessionId = null
+                    val row = sorted.firstOrNull { it.id == deepLinkId } ?: SessionRow(id = deepLinkId, title = "Chat")
+                    openSession(row)
+                } else if (st.pendingNewChat) {
                     _state.update { it.copy(pendingNewChat = false) }
                     newSession()
                 } else if (st.current == null) {
@@ -4014,6 +4059,45 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             openPulse()
         } else {
             pendingOpenPulse = true
+            if (rpc == null && _state.value.baseUrl.isNotBlank() &&
+                (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank()) &&
+                !_state.value.connecting
+            ) connect()
+        }
+    }
+
+    /** App shortcut / tile / deep link: open Local Live now, or as soon as the host connects. */
+    fun requestOpenLocalLive() {
+        if (_state.value.connected) {
+            openLocalLive()
+        } else {
+            pendingOpenLocalLive = true
+            if (rpc == null && _state.value.baseUrl.isNotBlank() &&
+                (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank()) &&
+                !_state.value.connecting
+            ) connect()
+        }
+    }
+
+    /** App shortcut / deep link: open Bots now, or as soon as the host connects. */
+    fun requestOpenBots() {
+        if (_state.value.connected) {
+            openBots()
+        } else {
+            pendingOpenBots = true
+            if (rpc == null && _state.value.baseUrl.isNotBlank() &&
+                (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank()) &&
+                !_state.value.connecting
+            ) connect()
+        }
+    }
+
+    /** App shortcut / deep link: open Inbox now, or as soon as the host connects. */
+    fun requestOpenInbox() {
+        if (_state.value.connected) {
+            openInbox()
+        } else {
+            pendingOpenInbox = true
             if (rpc == null && _state.value.baseUrl.isNotBlank() &&
                 (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank()) &&
                 !_state.value.connecting

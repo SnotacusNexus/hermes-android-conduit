@@ -121,3 +121,11 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #13 Bots advanced: edit bot (soul/model/skills/tools), duplicate, avatar upload/clear, workstream actions + settings, holds/policy edit, live-steps Replying pill
 - [x] #14 Kanban live events WS (ticket, since cursor, backoff, 60 s poll fallback, ● live) + reclaim/reassign/specify/estimate/worker log/attachment upload + board admin (new/edit/archive/dispatch)
 - [x] #15 EncryptedSharedPreferences + app lock (credentials in Keystore-backed `conduit_secure` with plaintext migration; Settings → Security app-lock toggle, biometric/device-credential prompt on foreground after >5 s, Locked screen, no-auth fallback)
+
+## Android-native polish
+
+- [x] Quick Settings tile "Talk to Hermes" (ConduitTileService → OPEN_LOCAL_LIVE)
+- [x] Extra app shortcuts (Talk / Pulse / Bots / Inbox)
+- [x] Boot auto-reconnect (BootReceiver) + WorkManager watchdog (ConduitWatchdog)
+- [x] Material You dynamic colour toggle (Settings → Appearance)
+- [x] conduit:// deep links (new?text=…, chat/<id>)

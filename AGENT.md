@@ -1211,3 +1211,39 @@ clarify / 1003 reply):
   stored secrets may need re-entry); `androidx.security:security-crypto` is deprecated upstream
   (future migration to DataStore or direct Keystore AES recommended); no lock-now button and no
   immediate lock on `onStop` (5 s grace per spec).
+
+## Android-native polish (tile, shortcuts, boot watchdog, dynamic colour, conduit:// links)
+
+- **Quick Settings tile** (`ConduitTileService.kt`, manifest `BIND_QUICK_SETTINGS_TILE` +
+  `QS_TILE`): single "Talk to Hermes" tile; tap calls `unlockAndRun { startActivityAndCollapse }`
+  (`PendingIntent` on API 34+, deprecated Intent form below) to open MainActivity with
+  `app.hermesconduit.OPEN_LOCAL_LIVE` → `vm.requestOpenLocalLive()`. Tile icon `ic_tile_conduit.xml`.
+- **App shortcuts** (`res/xml/shortcuts.xml`): New chat, Ask Hermes, Talk (`OPEN_LOCAL_LIVE`),
+  Pulse (`OPEN_PULSE`), Bots (`OPEN_BOTS`), Inbox (`OPEN_INBOX`). MainActivity handles the three new
+  action constants; VM `requestOpenLocalLive/Bots/Inbox` open immediately when connected or queue
+  a pending flag consumed after `connect()` loads conduit_push capabilities (same pattern as
+  `pendingOpenPulse`).
+- **Boot auto-reconnect + watchdog**: `RECEIVE_BOOT_COMPLETED`; `BootReceiver` on `BOOT_COMPLETED`
+  and `MY_PACKAGE_REPLACED` re-arms the WorkManager periodic worker (15 min,
+  `ExistingPeriodicWorkPolicy.KEEP`, unique name `conduit_service_watchdog`, dependency
+  `androidx.work:work-runtime-ktx:2.9.1`) and, if `ConnectionStore.hasCredentials()` and
+  `reconnectOnBoot` (default on, Settings → Background) are true, starts
+  `HermesConnectionService` (tracks `isRunning` for the worker). Both starts are wrapped: Android
+  12+ background FGS restrictions can refuse them, in which case the service restarts on next
+  foreground launch. Note the service keeps the process alive; the gateway WebSocket itself is
+  dialled when `ConduitViewModel` starts (full headless WS ownership in the service is deferred).
+- **Dynamic colour** (Material You): `ConnectionStore.dynamicColor` (default off) + process-wide
+  `ui/Appearance.dynamicColor` (kept out of `ConduitUiState`); Settings → Appearance toggle
+  enabled only on API 31+, switching `ConduitApp` between `dynamicLight/DarkColorScheme(context)`
+  and the existing `lightColorScheme()/darkColorScheme()`. `ConduitUiState` ctor unchanged at
+  208 params / 216 descriptor slots (≤255).
+- **`conduit://` deep links** (manifest VIEW/DEFAULT/BROWSABLE filter): `conduit://new?text=…`
+  (also `?message=`) → new chat with composer pre-filled via `requestNewChatWithText`;
+  `conduit://chat/<sessionId>` → `requestOpenSession` (resume when connected, else pending until
+  `loadSessions`); `conduit://pulse`, `conduit://talk` (also `local-live`/`locallive`),
+  `conduit://bots`, `conduit://inbox`. Handled in MainActivity `onCreate`/`onNewIntent` via
+  `handleConduitLink`.
+- **Deferrals**: no "Ask about clipboard" shortcut (clipboard has no safe background read);
+  no dynamic/ShortcutInfoCompat shortcuts; no Android Auto/Assistant voice slice; verified via
+  build + `aapt2 dump xmltree/badging` only (phone off adb); no device runtime test of tile,
+  boot receiver, WorkManager worker or dynamic colour toggle.

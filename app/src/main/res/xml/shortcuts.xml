@@ -22,4 +22,48 @@
             android:targetPackage="app.hermesconduit"
             android:targetClass="app.hermesconduit.MainActivity" />
     </shortcut>
+    <shortcut
+        android:shortcutId="talk"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_btn_speak_now"
+        android:shortcutShortLabel="@string/shortcut_talk"
+        android:shortcutLongLabel="@string/shortcut_talk_long">
+        <intent
+            android:action="app.hermesconduit.OPEN_LOCAL_LIVE"
+            android:targetPackage="app.hermesconduit"
+            android:targetClass="app.hermesconduit.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="pulse"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_today"
+        android:shortcutShortLabel="@string/shortcut_pulse"
+        android:shortcutLongLabel="@string/shortcut_pulse_long">
+        <intent
+            android:action="app.hermesconduit.OPEN_PULSE"
+            android:targetPackage="app.hermesconduit"
+            android:targetClass="app.hermesconduit.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="bots"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_myplaces"
+        android:shortcutShortLabel="@string/shortcut_bots"
+        android:shortcutLongLabel="@string/shortcut_bots_long">
+        <intent
+            android:action="app.hermesconduit.OPEN_BOTS"
+            android:targetPackage="app.hermesconduit"
+            android:targetClass="app.hermesconduit.MainActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="inbox"
+        android:enabled="true"
+        android:icon="@android:drawable/ic_menu_view"
+        android:shortcutShortLabel="@string/shortcut_inbox"
+        android:shortcutLongLabel="@string/shortcut_inbox_long">
+        <intent
+            android:action="app.hermesconduit.OPEN_INBOX"
+            android:targetPackage="app.hermesconduit"
+            android:targetClass="app.hermesconduit.MainActivity" />
+    </shortcut>
 </shortcuts>

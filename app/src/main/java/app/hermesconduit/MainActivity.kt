@@ -34,6 +34,7 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = ConnectionStore(this)
+        ConduitWatchdog.schedule(this)
         if (savedInstanceState == null) handleShareIntent(intent)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -95,6 +96,28 @@ class MainActivity : FragmentActivity() {
         handleShareIntent(intent)
     }
 
+    /**
+     * conduit:// deep links: conduit://new?text=… (new chat pre-filled), conduit://chat/<sessionId>,
+     * conduit://pulse, conduit://talk (Local Live), conduit://bots, conduit://inbox.
+     */
+    private fun handleConduitLink(uri: Uri?) {
+        if (uri == null || !uri.scheme.equals("conduit", ignoreCase = true)) return
+        val host = uri.host?.lowercase().orEmpty()
+        val segments = uri.pathSegments
+        val route = host.ifBlank { segments.firstOrNull()?.lowercase().orEmpty() }
+        val arg = if (host.isBlank()) segments.getOrNull(1) else segments.firstOrNull()
+        when (route) {
+            "new" -> vm.requestNewChatWithText(
+                uri.getQueryParameter("text") ?: uri.getQueryParameter("message")
+            )
+            "chat" -> arg?.takeIf { it.isNotBlank() }?.let { vm.requestOpenSession(it) }
+            "pulse" -> vm.requestOpenPulse()
+            "talk", "local-live", "locallive" -> vm.requestOpenLocalLive()
+            "bots" -> vm.requestOpenBots()
+            "inbox" -> vm.requestOpenInbox()
+        }
+    }
+
     /** Share-sheet text → composer of a fresh chat; app shortcuts → new chat. */
     private fun handleShareIntent(intent: Intent?) {
         if (intent == null) return
@@ -105,6 +128,22 @@ class MainActivity : FragmentActivity() {
             }
             "app.hermesconduit.OPEN_PULSE" -> {
                 vm.requestOpenPulse()
+                return
+            }
+            ACTION_OPEN_LOCAL_LIVE -> {
+                vm.requestOpenLocalLive()
+                return
+            }
+            ACTION_OPEN_BOTS -> {
+                vm.requestOpenBots()
+                return
+            }
+            ACTION_OPEN_INBOX -> {
+                vm.requestOpenInbox()
+                return
+            }
+            Intent.ACTION_VIEW -> {
+                handleConduitLink(intent.data)
                 return
             }
         }
@@ -233,5 +272,11 @@ class MainActivity : FragmentActivity() {
             s.current != null -> { vm.closeSession(); true }
             else -> false
         }
+    }
+
+    companion object {
+        const val ACTION_OPEN_LOCAL_LIVE = "app.hermesconduit.OPEN_LOCAL_LIVE"
+        const val ACTION_OPEN_BOTS = "app.hermesconduit.OPEN_BOTS"
+        const val ACTION_OPEN_INBOX = "app.hermesconduit.OPEN_INBOX"
     }
 }

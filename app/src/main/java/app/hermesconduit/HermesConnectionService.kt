@@ -17,6 +17,7 @@ import androidx.core.app.NotificationCompat
 class HermesConnectionService : Service() {
     override fun onCreate() {
         super.onCreate()
+        isRunning = true
         if (Build.VERSION.SDK_INT >= 26) {
             val nm = getSystemService(NotificationManager::class.java)
             if (nm.getNotificationChannel(CHANNEL) == null) {
@@ -52,10 +53,19 @@ class HermesConnectionService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onDestroy() {
+        isRunning = false
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
         const val CHANNEL = "hermes_connection"
         const val NOTIF_ID = 2001
+
+        /** True while the foreground service instance exists (checked by the WorkManager watchdog). */
+        @Volatile var isRunning: Boolean = false
+            private set
     }
 }

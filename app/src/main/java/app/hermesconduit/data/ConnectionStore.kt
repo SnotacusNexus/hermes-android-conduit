@@ -56,6 +56,20 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_THEME, "system") ?: "system"
         set(v) = prefs.edit().putString(KEY_THEME, v).apply()
 
+    /** Material You (dynamic) colour on Android 12+; off by default to preserve the brand look. */
+    var dynamicColor: Boolean
+        get() = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
+        set(v) = prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, v).apply()
+
+    /** Start the background connection service after reboot (and keep the watchdog checking). */
+    var reconnectOnBoot: Boolean
+        get() = prefs.getBoolean(KEY_RECONNECT_BOOT, true)
+        set(v) = prefs.edit().putBoolean(KEY_RECONNECT_BOOT, v).apply()
+
+    /** True when a dashboard URL and either a password or bearer token have been saved. */
+    fun hasCredentials(): Boolean =
+        baseUrl.isNotBlank() && (password.isNotEmpty() || token.isNotBlank())
+
     /** Locally pinned chat ids (session.list doesn't echo the pinned flag back). */
     var pinnedSessions: Set<String>
         get() = (prefs.getString(KEY_PINNED, "") ?: "").split(",").filter { it.isNotBlank() }.toSet()
@@ -136,6 +150,8 @@ class ConnectionStore(context: Context) {
         private const val KEY_TOKEN = "token"
         private const val KEY_APP_LOCK = "app_lock_enabled"
         private const val KEY_THEME = "theme"
+        private const val KEY_DYNAMIC_COLOR = "dynamic_color"
+        private const val KEY_RECONNECT_BOOT = "reconnect_on_boot"
         private const val KEY_LAST_SESSION = "last_session"
         private const val KEY_PINNED = "pinned_sessions"
         private const val KEY_LAST_TITLE = "last_title"
