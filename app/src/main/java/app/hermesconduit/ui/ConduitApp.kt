@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
+import app.hermesconduit.McpServer
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
@@ -99,6 +100,7 @@ fun ConduitApp(vm: ConduitViewModel) {
             when {
                 !state.connected -> ConnectionScreen(state, vm)
                 state.showCron -> CronScreen(state, vm)
+                state.showMcp -> McpScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -202,6 +204,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         DropdownMenuItem(
                             text = { Text("Scheduled jobs") },
                             onClick = { menu = false; vm.openCron() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("MCP servers") },
+                            onClick = { menu = false; vm.openMcp() },
                         )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
@@ -780,5 +786,60 @@ private fun CronJobItem(job: CronJob, onAction: (String) -> Unit) {
             }
             TextButton(onClick = { onAction("remove") }) { Text("Remove") }
         }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun McpScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("MCP servers") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeMcp() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadMcp() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingMcp && state.mcpServers.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(state.mcpServers, key = { it.name }) { s ->
+                    McpServerItem(s)
+                    Divider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun McpServerItem(s: McpServer) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Text(
+            (if (s.connected) "● " else "○ ") + s.name,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Medium,
+            color = if (s.connected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            "${s.transport} · ${s.tools} tools · ${s.status}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }

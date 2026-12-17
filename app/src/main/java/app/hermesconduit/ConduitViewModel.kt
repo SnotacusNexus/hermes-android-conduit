@@ -58,6 +58,15 @@ data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
 
+data class McpServer(
+    val name: String,
+    val transport: String,
+    val tools: Int,
+    val connected: Boolean,
+    val disabled: Boolean,
+    val status: String,
+)
+
 data class CronJob(
     val id: String,
     val name: String,
@@ -111,6 +120,9 @@ data class ConduitUiState(
     val showCron: Boolean = false,
     val cronJobs: List<CronJob> = emptyList(),
     val loadingCron: Boolean = false,
+    val showMcp: Boolean = false,
+    val mcpServers: List<McpServer> = emptyList(),
+    val loadingMcp: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -516,6 +528,41 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------- mcp
+
+    fun openMcp() {
+        _state.update { it.copy(showMcp = true) }
+        loadMcp()
+    }
+
+    fun closeMcp() = _state.update { it.copy(showMcp = false) }
+
+    fun loadMcp() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingMcp = true) }
+            try {
+                val res = client.call("mcp.servers.status", buildJsonObject { }, timeoutMs = 60_000).jsonObject
+                val arr = res.arr("servers")
+                val list = arr?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val name = o.str("name") ?: return@mapNotNull null
+                    McpServer(
+                        name = name,
+                        transport = o.str("transport") ?: "",
+                        tools = o.int("tools") ?: 0,
+                        connected = o.bool("connected") ?: false,
+                        disabled = o.bool("disabled") ?: false,
+                        status = o.str("status") ?: "",
+                    )
+                } ?: emptyList()
+                _state.update { it.copy(mcpServers = list, loadingMcp = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingMcp = false, error = e.message) }
             }
         }
     }
