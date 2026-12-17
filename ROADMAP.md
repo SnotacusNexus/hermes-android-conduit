@@ -63,7 +63,8 @@ Checked boxes are in the code today.
 - [x] Skills browser (`skills.manage list`: categories → names, filter field)
 - [x] Cron job create (name / schedule / prompt → `cron.manage action=add`)
 - [x] Tools screen (`tools.list`: toolsets with ✓/○ enabled state, counts, descriptions, expandable tool names)
-- [ ] Cron job edit; Kanban, terminals (Code tab)
+- [x] Terminal screen (`shell.exec` with the canonical `session_id` shape: command → stdout/stderr/exit, Clear)
+- [ ] Cron job edit; Kanban, Code tab file editor
 - [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
 
 ## Device features

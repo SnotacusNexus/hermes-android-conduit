@@ -155,6 +155,9 @@ data class ConduitUiState(
     val sharedText: String? = null,
     val pendingNewChat: Boolean = false,
     val showTools: Boolean = false,
+    val showTerminal: Boolean = false,
+    val terminalLog: List<String> = emptyList(),
+    val terminalBusy: Boolean = false,
     val toolsets: List<Toolset> = emptyList(),
     val loadingTools: Boolean = false,
 )
@@ -635,6 +638,65 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- terminal
+
+    private var shellSessionId: String? = null
+
+    fun openTerminal() {
+        _state.update { it.copy(showTerminal = true) }
+    }
+
+    fun closeTerminal() = _state.update { it.copy(showTerminal = false) }
+
+    fun clearTerminal() = _state.update { it.copy(terminalLog = emptyList()) }
+
+    /** One host command through shell.exec (canonical shape needs the resumed session id). */
+    fun runShell(command: String) {
+        val client = rpc ?: return
+        val cmd = command.trim()
+        if (cmd.isEmpty()) return
+        val sid = _state.value.current?.id
+            ?: _state.value.sessions.firstOrNull()?.id
+            ?: run {
+                _state.update { it.copy(error = "No session on this gateway to run a shell from") }
+                return
+            }
+        viewModelScope.launch {
+            _state.update { it.copy(terminalBusy = true) }
+            try {
+                if (shellSessionId != sid) {
+                    client.call("session.resume", buildJsonObject {
+                        put("session_id", sid)
+                        put("cols", 96)
+                        put("source", "desktop")
+                    }, timeoutMs = 60_000)
+                    shellSessionId = sid
+                }
+                val res = client.call("shell.exec", buildJsonObject {
+                    put("session_id", sid)
+                    put("command", cmd)
+                }, timeoutMs = 60_000).jsonObject
+                val code = res.int("code") ?: 0
+                val out = res.str("stdout") ?: ""
+                val err = res.str("stderr") ?: ""
+                val entry = buildString {
+                    append("$ ").append(cmd).append("\n")
+                    if (out.isNotBlank()) append(out.trimEnd('\n')).append("\n")
+                    if (err.isNotBlank()) append(err.trimEnd('\n')).append("\n")
+                    if (code != 0) append("[exit ").append(code).append("]\n")
+                }
+                _state.update { it.copy(terminalLog = (it.terminalLog + entry).takeLast(40), terminalBusy = false) }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(
+                        terminalBusy = false,
+                        terminalLog = it.terminalLog + ("$ " + cmd + "\n" + (e.message ?: "failed") + "\n"),
+                    )
+                }
             }
         }
     }

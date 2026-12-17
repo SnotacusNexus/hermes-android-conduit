@@ -107,6 +107,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showProfiles -> ProfilesScreen(state, vm)
                 state.showSkills -> SkillsScreen(state, vm)
                 state.showTools -> ToolsScreen(state, vm)
+                state.showTerminal -> TerminalScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -237,6 +238,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         DropdownMenuItem(
                             text = { Text("Tools") },
                             onClick = { menu = false; vm.openTools() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Terminal") },
+                            onClick = { menu = false; vm.openTerminal() },
                         )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
@@ -1130,6 +1135,78 @@ private fun ToolsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         }
                     }
                     Divider()
+                }
+            }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TerminalScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    var cmd by remember { mutableStateOf("") }
+    val listState = rememberLazyListState()
+    LaunchedEffect(state.terminalLog.size) {
+        if (state.terminalLog.isNotEmpty()) listState.animateScrollToItem(state.terminalLog.size - 1)
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Terminal") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeTerminal() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    TextButton(onClick = { vm.clearTerminal() }) { Text("Clear") }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.terminalLog.isEmpty()) {
+                Text(
+                    "Runs a command on the Hermes host as the gateway user. Dangerous commands are blocked by the gateway.",
+                    modifier = Modifier.padding(16.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = listState) {
+                items(state.terminalLog.size) { idx ->
+                    Text(
+                        state.terminalLog[idx],
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    value = cmd,
+                    onValueChange = { cmd = it },
+                    modifier = Modifier.weight(1f),
+                    placeholder = { Text("command") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = {
+                        if (!state.terminalBusy && cmd.isNotBlank()) { vm.runShell(cmd); cmd = "" }
+                    }),
+                )
+                IconButton(
+                    onClick = { if (!state.terminalBusy && cmd.isNotBlank()) { vm.runShell(cmd); cmd = "" } },
+                    enabled = !state.terminalBusy,
+                ) {
+                    Icon(Icons.Filled.Send, contentDescription = "Run")
                 }
             }
         }
