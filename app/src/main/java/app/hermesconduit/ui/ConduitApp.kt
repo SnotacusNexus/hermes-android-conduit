@@ -119,10 +119,14 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import app.hermesconduit.AppLock
 import app.hermesconduit.BuildConfig
 import app.hermesconduit.AttachmentTooLargeException
 import app.hermesconduit.MediaIntake
 import app.hermesconduit.ConduitUiState
+import app.hermesconduit.data.ConnectionStore
+import androidx.biometric.BiometricManager
+import androidx.compose.material.icons.filled.Lock
 import app.hermesconduit.CronJob
 import app.hermesconduit.McpServer
 import app.hermesconduit.ProfileInfo
@@ -177,8 +181,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
-fun ConduitApp(vm: ConduitViewModel) {
+fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val locked by AppLock.locked.collectAsStateWithLifecycle()
     val dark = when (state.theme) {
         "dark" -> true
         "light" -> false
@@ -188,6 +193,10 @@ fun ConduitApp(vm: ConduitViewModel) {
         colorScheme = if (dark) darkColorScheme() else lightColorScheme()
     ) {
         Surface(modifier = Modifier.fillMaxSize()) {
+            if (locked) {
+                AppLockScreen(onRequestUnlock)
+                return@Surface
+            }
             state.muteTarget?.let { target ->
                 MuteDialog(target, onCancel = { vm.cancelMute() }) { muteS -> vm.setChatMuted(target, muteS) }
             }
@@ -2523,6 +2532,55 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
 }
 
 
+@Composable
+private fun AppLockScreen(onRequestUnlock: () -> Unit) {
+    val ctx = LocalContext.current
+    val store = remember { ConnectionStore(ctx) }
+    val authAvailable = remember {
+        runCatching {
+            BiometricManager.from(ctx).canAuthenticate(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            ) == BiometricManager.BIOMETRIC_SUCCESS
+        }.getOrDefault(false)
+    }
+    LaunchedEffect(Unit) {
+        if (authAvailable) onRequestUnlock()
+    }
+    Column(
+        modifier = Modifier.fillMaxSize().padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(48.dp))
+        Spacer(Modifier.height(16.dp))
+        Text("Locked", style = MaterialTheme.typography.headlineSmall)
+        Spacer(Modifier.height(8.dp))
+        if (authAvailable) {
+            Text(
+                "Unlock with your fingerprint, face, or screen lock to see your chats.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = onRequestUnlock) { Text("Unlock") }
+        } else {
+            Text(
+                "No biometrics or screen lock are set up on this device. Set up a screen lock in Android Settings to protect Hermes Conduit; for now you can turn app lock off.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = {
+                store.appLockEnabled = false
+                AppLock.onUnlocked()
+            }) { Text("Turn off app lock") }
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = onRequestUnlock) { Text("Try unlocking") }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
@@ -2646,6 +2704,50 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             )
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = { showShortcuts = true }) { Text("Keyboard shortcuts") }
+            Spacer(Modifier.height(20.dp))
+            Text("Security", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            val store = remember { ConnectionStore(ctx) }
+            var lockEnabled by remember { mutableStateOf(store.appLockEnabled) }
+            val authAvailable = remember {
+                runCatching {
+                    BiometricManager.from(ctx).canAuthenticate(
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    ) == BiometricManager.BIOMETRIC_SUCCESS
+                }.getOrDefault(false)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("App lock", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        "Ask for biometrics or your screen lock when Hermes Conduit comes back to the foreground.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = lockEnabled,
+                    onCheckedChange = {
+                        lockEnabled = it
+                        store.appLockEnabled = it
+                    },
+                )
+            }
+            if (lockEnabled && !authAvailable) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "No biometrics or screen lock are set up on this device. Set one in Android Settings to use app lock; until then you can turn it off from the lock screen.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Saved passwords and bearer tokens are stored encrypted with the Android Keystore.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Spacer(Modifier.height(20.dp))
             Text("Updates", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))

@@ -31,7 +31,8 @@ targetSdk 34, JDK 17. Wrapper and build files are modelled on
 app/src/main/java/app/hermesconduit/
   MainActivity.kt        entry point; hosts ConduitApp
   ConduitViewModel.kt    UI state + gateway session/streaming logic
-  data/ConnectionStore.kt  SharedPreferences: base_url, token
+  data/ConnectionStore.kt  SharedPreferences: base_url, username, theme, …; password/token in
+                           EncryptedSharedPreferences (`conduit_secure`, Android Keystore)
   model/Models.kt        SessionRow, ChatMessage, StreamEvent + lenient JsonObject helpers
   net/HermesApi.kt       OkHttp REST: POST /api/auth/ws-ticket; URL helpers
   net/HermesRpc.kt       JSON-RPC 2.0 over WebSocket (pending calls + event flow)
@@ -94,7 +95,9 @@ requests), attachments/images, folders/projects, model picker (`model.options`,
 - Events for other sessions arrive too; filter by `session_id` (except `sessions.changed`).
 - `session.create` source `"desktop"` matches what the iOS client sends; the gateway
   filters some sources out of chat lists.
-- Token is stored in plain SharedPreferences (TODO: EncryptedSharedPreferences).
+- Credentials (password, bearer token) live in EncryptedSharedPreferences (`conduit_secure`, Android
+  Keystore); legacy plaintext values in `conduit` are migrated and removed on first construction.
+  Never read/write those two keys via the plain prefs file.
 - Fields arrive camelCase or snake_case in places; prefer tolerating both (`str()` helpers).
 
 
@@ -1161,3 +1164,50 @@ clarify / 1003 reply):
   on the Search button only (no live debounce per keystroke); severity filter is single-select, no
   multi-select; no pull-to-refresh gesture (Refresh icon + 60 s poll remain); `inbox.list` stays
   unported (`-32601` on this host); no offline caching beyond the existing inbox widget.
+
+## Security hygiene (Extra #15, Android)
+
+- **Encrypted storage (`data/ConnectionStore.kt`)**: added `androidx.security:security-crypto:1.1.0-alpha06`.
+  `password` and `token` now read/write an `EncryptedSharedPreferences` file `conduit_secure`
+  (`MasterKey` `AES256_GCM`, pref keys `AES256_SIV`, values `AES256_GCM`); every other setting
+  (`base_url`, `username`, theme, pins, `app_lock_enabled`, …) stays in plain `conduit` prefs. The
+  getters/setters and property names are unchanged so all callers (ViewModel, widgets, receivers)
+  keep working. Legacy migration runs on construction (once per process, synchronized): legacy
+  plaintext values are committed into the secure prefs first, then removed from `conduit` (plain
+  prefs only cleared after `commit()` succeeds). The secure prefs instance is cached process-wide
+  (synchronized) so widget/receiver instances don't race on Keystore creation. If the Keystore or
+  EncryptedSharedPreferences fails (e.g. corrupted keyset), secrets fall back to an in-process
+  `ConcurrentHashMap` plus the legacy plain prefs so the app still starts and login works; on the
+  next launch with a healthy Keystore the plaintext is migrated then.
+- **App lock (`AppLock.kt` + `MainActivity.kt` + `ui/ConduitApp.kt`)**: `ConnectionStore.appLockEnabled`
+  (pref `app_lock_enabled`, default off) is toggled in **Settings → Security**. `AppLock` holds a
+  process-wide `MutableStateFlow<Boolean> locked` (no new `ConduitUiState` fields — JVM ctor still
+  ≤255) and the foreground timer: `MainActivity.onStop` records `elapsedRealtime`, `onStart` locks
+  on cold start or when away >5 s (`RELOCK_AFTER_MS`), so quick app switches don't re-prompt.
+  `MainActivity` now extends `FragmentActivity` (required by `androidx.biometric.BiometricPrompt`,
+  dependency `androidx.biometric:biometric:1.1.0` + explicit `androidx.fragment:fragment:1.8.4`);
+  the prompt allows `BIOMETRIC_WEAK or DEVICE_CREDENTIAL` (no negative button when device credential
+  is allowed) and unlocks the `AppLock` flow on success. `ConduitApp(vm, onRequestUnlock)` renders a
+  full-screen **Locked** screen instead of all screens/dialogs while locked (auto-prompts via
+  `LaunchedEffect`, plus an Unlock button). If `BiometricManager.canAuthenticate` fails (no
+  biometrics/screen lock enrolled) the lock screen explains that and offers **Turn off app lock**
+  (clears the pref + unlocks) and a Try unlocking button. Manifest adds `USE_BIOMETRIC` and
+  `USE_FINGERPRINT`.
+- **Verified on waydroid** (phone serial `adb-ZY22KD79MR-mzHGZ2…` was off the network/wireless adb
+  refused during this slice; waydroid at `192.168.240.112:5555`, app data already present): build
+  green; existing plaintext `conduit.xml` had `password` = plain string; after install -r + launch
+  `conduit.xml` had only `base_url`/`username`/`update_last_check` (no password) and
+  `conduit_secure.xml` existed with AES/SIV base64 keyset + encrypted value; app launched with no
+  FATAL and auto-connected using the migrated password (chats/Bots rendered). Forcing
+  `app_lock_enabled=true` showed the **Locked** screen with chat content hidden and the no-auth
+  message; tapping **Turn off app lock** cleared the pref and returned to the app. `ConduitUiState`
+  JVM constructor params verified 208 (≤255) after build.
+- **Deferrals (not in this slice)**: biometric/device-credential *success* path was not exercised on
+  device (waydroid has no enrolled lock/biometric; `BiometricPrompt` success callback compiles and
+  the no-auth fallback path was tested); phone install/verification deferred (device unreachable);
+  widgets, `NotificationActionReceiver`/`ReplyReceiver` and foreground service still read creds
+  without an app-lock gate (UI-only lock); recents thumbnail is not masked; no key-rotation/keyset
+  invalidation recovery beyond the in-memory + legacy fallback (if the Keystore key is invalidated,
+  stored secrets may need re-entry); `androidx.security:security-crypto` is deprecated upstream
+  (future migration to DataStore or direct Keystore AES recommended); no lock-now button and no
+  immediate lock on `onStop` (5 s grace per spec).

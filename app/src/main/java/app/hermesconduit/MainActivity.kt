@@ -8,42 +8,85 @@ import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
+import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import app.hermesconduit.data.ConnectionStore
 import app.hermesconduit.ui.ConduitApp
 import app.hermesconduit.ui.ShortcutBus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val vm: ConduitViewModel by viewModels()
+    private lateinit var store: ConnectionStore
+    private var promptingUnlock = false
 
     private val notifPerm = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        store = ConnectionStore(this)
         if (savedInstanceState == null) handleShareIntent(intent)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        setContent { ConduitApp(vm) }
+        setContent { ConduitApp(vm, onRequestUnlock = { promptUnlock() }) }
     }
 
     override fun onStart() {
         super.onStart()
         vm.setInForeground(true)
+        AppLock.onForeground(store.appLockEnabled)
     }
 
     override fun onStop() {
         super.onStop()
         vm.setInForeground(false)
+        AppLock.onBackground()
+    }
+
+    /** Show the biometric / device-credential prompt while the app-lock screen is up. */
+    private fun promptUnlock() {
+        if (!AppLock.locked.value || promptingUnlock) return
+        val executor = ContextCompat.getMainExecutor(this)
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                promptingUnlock = false
+                AppLock.onUnlocked()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                promptingUnlock = false
+            }
+
+            override fun onAuthenticationFailed() {
+                // Stay locked; the system prompt remains up for another try.
+            }
+        }
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock Hermes Conduit")
+            .setSubtitle("Confirm your identity to open your chats")
+            .setAllowedAuthenticators(
+                BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            )
+            .build()
+        promptingUnlock = true
+        try {
+            BiometricPrompt(this, executor, callback).authenticate(info)
+        } catch (t: Throwable) {
+            promptingUnlock = false
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

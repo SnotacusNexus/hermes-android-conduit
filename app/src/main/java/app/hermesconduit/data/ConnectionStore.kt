@@ -2,14 +2,33 @@ package app.hermesconduit.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import androidx.security.crypto.EncryptedSharedPreferences
+import androidx.security.crypto.MasterKey
+import java.util.concurrent.ConcurrentHashMap
 
 /**
- * Connection settings for dashboards the user has entered. Stored in plain SharedPreferences
- * for now; the password/token belong in EncryptedSharedPreferences/Keystore before we ship.
+ * Connection settings for dashboards the user has entered.
+ *
+ * Non-sensitive settings live in plain SharedPreferences ("conduit"). Credentials (password and
+ * bearer token) live in EncryptedSharedPreferences ("conduit_secure", AES256_GCM/SIV master key in
+ * the Android Keystore). On first run after upgrade, legacy plaintext values are migrated into the
+ * encrypted file and removed from the plain one. If the keystore is unavailable (corrupted key,
+ * weird device), secrets fall back to an in-process map + legacy plain prefs so the app still
+ * starts and login keeps working.
  */
 class ConnectionStore(context: Context) {
+    private val appContext = context.applicationContext
     private val prefs: SharedPreferences =
-        context.getSharedPreferences("conduit", Context.MODE_PRIVATE)
+        appContext.getSharedPreferences("conduit", Context.MODE_PRIVATE)
+
+    // Declared before the init block: Kotlin initializes properties/init in textual order.
+    private val securePrefs: SharedPreferences? by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        openSecure(appContext)
+    }
+
+    init {
+        migrateLegacySecrets()
+    }
 
     var baseUrl: String
         get() = prefs.getString(KEY_URL, "") ?: ""
@@ -20,12 +39,17 @@ class ConnectionStore(context: Context) {
         set(v) = prefs.edit().putString(KEY_USER, v).apply()
 
     var password: String
-        get() = prefs.getString(KEY_PASS, "") ?: ""
-        set(v) = prefs.edit().putString(KEY_PASS, v).apply()
+        get() = getSecret(KEY_PASS)
+        set(v) = putSecret(KEY_PASS, v)
 
     var token: String
-        get() = prefs.getString(KEY_TOKEN, "") ?: ""
-        set(v) = prefs.edit().putString(KEY_TOKEN, v).apply()
+        get() = getSecret(KEY_TOKEN)
+        set(v) = putSecret(KEY_TOKEN, v)
+
+    /** Require biometric / device-credential authentication when the app returns to foreground. */
+    var appLockEnabled: Boolean
+        get() = prefs.getBoolean(KEY_APP_LOCK, false)
+        set(v) = prefs.edit().putBoolean(KEY_APP_LOCK, v).apply()
 
     /** "system" | "light" | "dark" */
     var theme: String
@@ -72,17 +96,118 @@ class ConnectionStore(context: Context) {
         get() = prefs.getLong(KEY_UPDATE_CHECK, 0L)
         set(v) = prefs.edit().putLong(KEY_UPDATE_CHECK, v).apply()
 
+    // ------------------------------------------------------------------ encrypted secrets
+
+    private fun getSecret(key: String): String {
+        val secure = securePrefs
+        if (secure != null) {
+            val fromSecure = runCatching { secure.getString(key, null) }.getOrNull()
+            if (fromSecure != null) return fromSecure
+        }
+        memorySecrets[key]?.let { return it }
+        // Legacy plaintext (pre-migration or keystore-failure fallback).
+        return runCatching { prefs.getString(key, "") }.getOrNull() ?: ""
+    }
+
+    private fun putSecret(key: String, value: String) {
+        val secure = securePrefs
+        if (secure != null) {
+            val ok = runCatching {
+                secure.edit().putString(key, value).apply()
+                true
+            }.getOrDefault(false)
+            if (ok) {
+                memorySecrets.remove(key)
+                if (prefs.contains(key)) prefs.edit().remove(key).apply()
+                return
+            }
+        }
+        // Keystore unavailable/failed: keep in memory and persist to legacy prefs so a restart
+        // (hopefully with a working keystore) can migrate it later and the app still functions.
+        memorySecrets[key] = value
+        prefs.edit().putString(key, value).apply()
+    }
+
     companion object {
         private const val KEY_UPDATE_CHECK = "update_last_check"
         private const val KEY_URL = "base_url"
         private const val KEY_USER = "username"
         private const val KEY_PASS = "password"
         private const val KEY_TOKEN = "token"
+        private const val KEY_APP_LOCK = "app_lock_enabled"
         private const val KEY_THEME = "theme"
         private const val KEY_LAST_SESSION = "last_session"
         private const val KEY_PINNED = "pinned_sessions"
         private const val KEY_LAST_TITLE = "last_title"
         private const val KEY_SEEN_AT = "seen_at"
         private const val KEY_PREDICT = "predict_replies"
+
+        private const val SECURE_PREFS = "conduit_secure"
+        private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN)
+
+        @Volatile private var cachedSecure: SharedPreferences? = null
+        @Volatile private var secureInitTried = false
+        @Volatile private var migrated = false
+        private val migrationLock = Any()
+        private val memorySecrets = ConcurrentHashMap<String, String>()
+
+        /** Lazily create (once per process) the keystore-backed prefs; null if encryption fails. */
+        @Synchronized
+        private fun openSecure(context: Context): SharedPreferences? {
+            if (secureInitTried) return cachedSecure
+            cachedSecure = try {
+                val masterKey = MasterKey.Builder(context)
+                    .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+                    .build()
+                EncryptedSharedPreferences.create(
+                    context,
+                    SECURE_PREFS,
+                    masterKey,
+                    EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+                    EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
+                )
+            } catch (t: Throwable) {
+                null
+            }
+            secureInitTried = true
+            return cachedSecure
+        }
+
+        
+    }
+
+    /**
+     * Move legacy plaintext password/token into EncryptedSharedPreferences, then drop them from
+     * the plain prefs file. Only clears plaintext after the encrypted commit succeeds.
+     */
+    private fun migrateLegacySecrets() {
+        if (migrated) return
+        synchronized(migrationLock) {
+            if (migrated) return
+            val secure = securePrefs ?: return // keystore unavailable; keep legacy + memory fallback
+            val legacyPass = runCatching { prefs.getString(KEY_PASS, null) }.getOrNull()
+            val legacyToken = runCatching { prefs.getString(KEY_TOKEN, null) }.getOrNull()
+            if (legacyPass == null && legacyToken == null) {
+                migrated = true
+                return
+            }
+            try {
+                val editor = secure.edit()
+                if (legacyPass != null && secure.getString(KEY_PASS, null) == null) {
+                    editor.putString(KEY_PASS, legacyPass)
+                }
+                if (legacyToken != null && secure.getString(KEY_TOKEN, null) == null) {
+                    editor.putString(KEY_TOKEN, legacyToken)
+                }
+                if (!editor.commit()) return // keep plaintext for next attempt
+                val plain = prefs.edit()
+                if (legacyPass != null) plain.remove(KEY_PASS)
+                if (legacyToken != null) plain.remove(KEY_TOKEN)
+                plain.apply()
+                migrated = true
+            } catch (t: Throwable) {
+                // Leave plaintext intact; getSecret still reads it if needed.
+            }
+        }
     }
 }
