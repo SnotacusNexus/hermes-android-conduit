@@ -3,8 +3,10 @@
 > **2026-12-17 update — primary endpoint is now the Hugging Face speech-to-speech
 > docker stack** on docker-net9 `192.168.9.104:8765` (`~/src/speech-to-speech/docker-compose.local.yml`):
 > Silero VAD + smart-turn, Parakeet TDT STT (GPU), Qwen3-TTS 1.7B Q4_K_M (GPU),
-> DeepSeek `deepseek-chat` as the read-back LLM (key in `~/src/speech-to-speech/.env`,
-> mode 600). Containers need explicit `devices: /dev/nvidia-uvm, /dev/nvidia-uvm-tools,
+> a local **echo shim** (`hermes-echo-llm.service`, `192.168.9.5:8790/v1`, returns the
+> given text verbatim → exact read-back, zero tokens, ~1.1 s end-to-end) as the LLM.
+> (Tried instead: DeepSeek API — worked but paid; Ollama qwen3:4b 12 s/chatty;
+> deepseek-llm:7b-chat 36 s & truncated.) Containers need explicit `devices: /dev/nvidia-uvm, /dev/nvidia-uvm-tools,
 > /dev/nvidia-caps` after the 2026-12-17 reboot (nvidia hook stopped adding them →
 > cuInit 999). Verified: `/speech-server/test` connected, echo response done in ~1.1 s,
 > 113 kB PCM16 audio, transcript exact. Caddy `speech.gophernuttz.us` → `.104:8765`.
