@@ -117,7 +117,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #9 Share-to-Conduit images/PDF/files (ACTION_SEND + MULTIPLE, 16 MB cap, staged chips) + paste clipboard image attachment
 - [x] #10 Feeds admin (listener config dialog, rotate token w/ keep_old, severity/q filters, feed settings PATCH sheet)
 - [x] #11 Classic ?mode=speak socket (Read aloud card) + Local Live: greeting-on-ready, cards on call, agent-mode status/toggle; nested VoiceUi/LocalLiveUi (slots 215)
-- [ ] #12 Live Pages storage bridge + presentations
+- [x] #12 Live Pages: window.hermes.storage JS bridge (get/set/remove/keys, 500-key validation), Data editor dialog, Present slides runtime (slides-v1)
 - [ ] #13 Bots advanced (edit/dup, avatar, workstreams, holds/policy)
 - [ ] #14 Kanban live events WS + advanced actions
 - [ ] #15 EncryptedSharedPreferences + app lock

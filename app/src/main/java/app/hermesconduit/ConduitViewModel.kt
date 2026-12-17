@@ -67,6 +67,7 @@ import app.hermesconduit.model.KanbanBoard
 import app.hermesconduit.model.KanbanBoardMeta
 import app.hermesconduit.model.KanbanTaskDetail
 import app.hermesconduit.model.LatestPreview
+import app.hermesconduit.model.LivePresentation
 import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.MutedChat
 import app.hermesconduit.model.PageMeta
@@ -138,6 +139,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
@@ -176,7 +178,13 @@ data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
 
-data class PreviewPayload(val title: String, val html: String)
+data class PreviewPayload(
+    val title: String,
+    val html: String,
+    /** Set for a Live Page opened by its id: enables `window.hermes.storage` and Present slides. */
+    val pageId: String? = null,
+    val readOnly: Boolean = false,
+)
 
 data class ProjectInfo(val id: String, val name: String, val path: String)
 
@@ -4640,10 +4648,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 return@launch
             }
             val title = meta?.title?.ifBlank { id } ?: id
+            val current = meta?.current
+            val readOnly = version != null && (current == null || version < current)
             _state.update { st ->
                 st.copy(
                     pagePreviewLoading = false,
-                    pagePreview = PreviewPayload(title, html.body),
+                    pagePreview = PreviewPayload(title, html.body, pageId = id, readOnly = readOnly),
                     pagesMeta = meta ?: st.pagesMeta,
                 )
             }
@@ -4651,6 +4661,34 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closePagePreview() = _state.update { it.copy(pagePreview = null) }
+
+    /** Open a new chat with the presentation prompt in the composer; nothing is sent until Send. */
+    fun createPresentationDraft() {
+        _state.update {
+            it.copy(
+                showPages = false,
+                pagePreview = null,
+                pagesMeta = null,
+                pendingDraft = LivePresentation.PROMPT,
+            )
+        }
+        newSession()
+    }
+
+    /** Page data for the JS storage bridge and the Data dialog (null on failure/unavailable). */
+    suspend fun loadPageDataForBridge(id: String): JsonObject? = surfaces?.pageData(id)
+
+    suspend fun savePageDataForBridge(id: String, key: String, value: JsonElement): Boolean {
+        val s = surfaces ?: return false
+        if (!s.has("pages")) return false
+        return s.setPageData(id, key, value) != null
+    }
+
+    suspend fun removePageDataForBridge(id: String, key: String): Boolean {
+        val s = surfaces ?: return false
+        if (!s.has("pages")) return false
+        return s.removePageData(id, key)
+    }
 
     fun deletePage(id: String) {
         val s = surfaces ?: return

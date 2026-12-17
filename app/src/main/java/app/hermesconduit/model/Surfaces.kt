@@ -120,6 +120,14 @@ fun parseArtifactPinResponse(o: JsonObject?): ArtifactPin? = o?.obj("pin")?.let(
 
 // ---------------------------------------------------------------- Live Pages (§4)
 
+/** The host's limit on one page-data value (page_store.MAX_DATA_BYTES). */
+const val PAGE_DATA_MAX_VALUE_BYTES = 256 * 1024
+
+private val PAGE_DATA_KEY = Regex("""^(?!\.{1,2}$)[A-Za-z0-9._-]{1,128}$""")
+
+/** The keys the host keeps a page's data under (`[A-Za-z0-9._-]{1,128}`, not `.`/`..`). */
+fun isPageDataKey(key: String): Boolean = PAGE_DATA_KEY.matches(key)
+
 data class PageSummary(
     val id: String,
     val title: String,

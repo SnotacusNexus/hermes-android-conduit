@@ -254,8 +254,23 @@ the screen renders an "unavailable" line instead of crashing).
 - `model/Surfaces.kt`: defensive parsers/types for `ArtifactItem`/`ArtifactPin`, `PageSummary`/
   `PageMeta`/`PageVersion`, `WorkspaceEntry`/listing/search/recent/`ResolveResult`, git status/
   diff/log/branches, `ReviewChangeSet`, `TerminalRow`/`PluginTerminalList`/`TerminalSettings`,
-  plus `parsePageDirective` (`::page{id="…" v="…"}`, quoted or bare attrs, skips fenced code) and
-  `stripPageDirectiveText`.
+  plus `parsePageDirective` (`::page{id="…" v="…"}`, quoted or bare attrs, skips fenced code),
+  `stripPageDirectiveText`, and page-data helpers `PAGE_DATA_MAX_VALUE_BYTES` (256 KB) /
+  `isPageDataKey` (`[A-Za-z0-9._-]{1,128}`, not `.`/`..`).
+- `model/LivePresentation.kt`: iOS `LivePresentation` port — `recognizes(html)` (`<!doctype html>`
+  + `<!-- conduit:slides-v1 -->` in first 256 bytes, case-insensitive), `PROMPT` for
+  "Create presentation" (left in the composer of a new chat, not sent), `prelude(prev,next,label,size)`
+  (CSS + JS slide runtime: `main[data-conduit-deck] > section[data-conduit-slide]`, prev/next
+  buttons, counter, Arrow/PageUp/PageDown/Home/End keys, horizontal swipe), and `injectIntoHead`
+  (skips `<head>` inside comments, falls back to doctype/prepend).
+- `ui/PageStorageBridge.kt`: Live Page `window.hermes.storage` JS bridge (`get`, `set`, `remove`,
+  `keys` — exact iOS API names/Promises; also `window.hermes.maxLength` and
+  `window.hermes.send` returning `undelivered`). `@JavascriptInterface` `ConduitPageStorage.call`
+  hands a callback id to JS; Kotlin runs `GET/PUT/DELETE /pages/{id}/data` via the ViewModel,
+  caches the data for the open page (mutex-serialized), validates key/256 KB/JSON and read-only
+  older versions, then calls `window.__conduitStorageReply(id, error, jsonText)` on the main
+  thread. Refusals mirror iOS: `bad_request`, `bad_key`, `too_large`, `read_only`, `unavailable`.
+  `NO_STORAGE_SCRIPT` supplies `window.hermes.send` for other sandboxed previews/presentation.
 - `net/ConduitSurfaces.kt`: capability-gated REST client over the signed-in `HermesApi`
   (artifacts + pins GET/POST/DELETE, pages list/meta/html/delete/data, workspace list/search/
   recent/resolve + actions `mkdir|new-file|save|move|duplicate|delete`, git status/diff/log/
@@ -270,8 +285,10 @@ the screen renders an "unavailable" line instead of crashing).
   frames in, `input`/`resize` out, close-code reasons mapped.
 - `ConduitViewModel.kt`: state + actions for all of the above (`openArtifacts`, artifacts paging by
   `before`, pins toggle, artifact open via `/api/fs/read-data-url` (images/html) or
-  `/api/fs/read-text` (text in a `<pre>` preview); `openPages`, `openLivePage(id, v?)`,
-  `togglePageMeta`, `deletePage`; workspace root/mode, dir listing, file open in editor + save
+  `/api/fs/read-text` (text in a `<pre>` preview);  `openPages`, `openLivePage(id, v?)`, `togglePageMeta`, `deletePage`,
+  `createPresentationDraft` (closes Pages, `newSession()`, sets `pendingDraft` to the slides prompt),
+  and suspend `loadPageDataForBridge`/`savePageDataForBridge`/`removePageDataForBridge` used by the
+  JS bridge and Data dialog; workspace root/mode, dir listing, file open in editor + save
   with `expected_mtime`, resolve (navigates to the file/folder), search/recent, create/move/
   duplicate/delete actions, git status/diff/log/branches read views + `gitMutate` write actions
   (`gitInit`/`gitStage`/`gitStageAll`/`gitUnstage`/`gitUnstageAll`/`gitDiscard`/`gitCommit`/
@@ -282,21 +299,30 @@ the screen renders an "unavailable" line instead of crashing).
   at 64k chars, input + Ctrl-C; `ws*`/host-terminal state reset on disconnect).
 - `ui/Surfaces.kt`: `ArtifactsScreen` (kind chips, search, paging, pin/unpin, pinned view, link
   copy, image viewer via root `ImageViewerDialog`), `PagesScreen` (list, versions expand,
-  open/delete), `WorkspaceScreen` (root field, Files/Search/Recent/Git/Reviews tabs, resolve
+  open/delete, per-page **Data** dialog: list GET `/pages/{id}/data`, edit/add/remove JSON keys and
+  Save via PUT/DELETE, local until Save; top-bar **Create presentation**), `WorkspaceScreen` (root field, Files/Search/Recent/Git/Reviews tabs, resolve
   field, entry menu, editor, git diff dialog, Git tab write actions: init when not a repo, toolbar
   Stage all/Unstage all/Commit/Pull/Push/Fetch, per-file Stage/Unstage/Discard, tap a local branch
   to switch; confirm dialogs for discard/switch, commit-message dialog, spinner/disabled while a
   mutation runs, server detail shown verbatim), `PluginTerminalsScreen` (+ `PluginTerminalView`).
 - `ui/ConduitApp.kt`: chats overflow entries Artifacts / Live Pages / Workspace / Host terminals
   (capability-gated, next to Files/Projects); root-level preview dialogs (`pagePreview` sandboxed
-  WebView: no file/content access, no DOM storage; `mediaDataUrl` image viewer); `::page` button
-  in `MessageBubble` opens the page via `openLivePage`; `PreviewDialog` gained `sandboxed`.
+  WebView: no file/content access, no DOM storage, external http(s) navigation intercept → browser,
+  other navigation/`window.open` blocked; `mediaDataUrl` image viewer); `::page` button
+  in `MessageBubble` opens the page via `openLivePage`; `PreviewDialog` gained `sandboxed`,
+  `pageId`/`readOnly` storage bridge injection, and **Present slides** for `slides-v1` pages
+  (full-screen framed deck, no storage bridge, Done returns to the page; font size follows system
+  scale at launch).
 - Not implemented (deferred): host dev-server preview (`workspace-preview`, `/workspace/preview/…`
   — iOS has no client either; needs a WebView request interceptor + `X-Conduit-Page-Headers`);
-  artifact audio/video playback and `/api/fs/download` streaming >16 MB; Live Page
-  `window.hermes.storage` JS bridge + page-data editing UI (client methods exist); `/api/media`
+  artifact audio/video playback and `/api/fs/download` streaming >16 MB; `/api/media`
   fallback for gateway-local media; terminal is plain ANSI-stripped text (no VT emulator, no
-  viewport resize, no enable/disable settings toggle in UI); `::conduit-board` line placement.
+  viewport resize, no enable/disable settings toggle in UI); `::conduit-board` line placement;
+  Live Page bridge maps failed host writes to `unavailable` rather than separating 404 `gone` /
+  413 `too_large` (client pre-checks key/256 KB); older-version read-only is inferred from
+  `version < current` (a `::page` directive naming the current version is editable, unlike iOS's
+  named-version read-only); presentations are client-side `slides-v1` only — `present-v1` is the
+  unrelated confirm-prompt capability, and deck creation is prompt-only (no deck editor/API).
 
 ## Local Live voice calls (Android): plugin relay + on-device audio
 

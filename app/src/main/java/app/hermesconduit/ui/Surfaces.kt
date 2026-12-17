@@ -49,6 +49,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,9 +68,14 @@ import app.hermesconduit.WorkspaceFile
 import app.hermesconduit.WorkspaceGitOps
 import app.hermesconduit.model.GitBranch
 import app.hermesconduit.model.GitFile
+import app.hermesconduit.model.PAGE_DATA_MAX_VALUE_BYTES
 import app.hermesconduit.model.PageSummary
 import app.hermesconduit.model.TerminalRow
 import app.hermesconduit.model.WorkspaceEntry
+import app.hermesconduit.model.isPageDataKey
+import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 
 private fun fmtEpoch(ts: Double?): String {
     if (ts == null || ts <= 0) return ""
@@ -384,6 +390,7 @@ private fun ArtifactRow(
 @Composable
 internal fun PagesScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var deleteTarget by remember { mutableStateOf<PageSummary?>(null) }
+    var dataTarget by remember { mutableStateOf<PageSummary?>(null) }
     deleteTarget?.let { p ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
@@ -395,6 +402,9 @@ internal fun PagesScreen(state: ConduitUiState, vm: ConduitViewModel) {
             dismissButton = { TextButton(onClick = { deleteTarget = null }) { Text("Cancel") } },
         )
     }
+    dataTarget?.let { p ->
+        PageDataDialog(p, vm) { dataTarget = null }
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -405,6 +415,9 @@ internal fun PagesScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    if ("pages" in state.capabilities) {
+                        TextButton(onClick = { vm.createPresentationDraft() }) { Text("Create presentation") }
+                    }
                     IconButton(onClick = { vm.loadPages() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
@@ -459,6 +472,7 @@ internal fun PagesScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 }
                             }
                             TextButton(onClick = { vm.openLivePage(p.id) }) { Text("Open") }
+                            TextButton(onClick = { dataTarget = p }) { Text("Data") }
                             TextButton(onClick = { deleteTarget = p }) { Text("Delete") }
                         }
                         val meta = state.pagesMeta?.takeIf { it.id == p.id }
@@ -502,10 +516,196 @@ internal fun PagesScreen(state: ConduitUiState, vm: ConduitViewModel) {
     }
 }
 
+private data class PageDataRow(val key: String, val value: String)
+
+/**
+ * Edit a Live Page's host-side data (`GET/PUT/DELETE /pages/{id}/data`), the same
+ * key/value store `window.hermes.storage` reads and writes. Edits and additions are
+ * local until Save; removing a key deletes it on Save. Values are JSON.
+ */
+@Composable
+private fun PageDataDialog(page: PageSummary, vm: ConduitViewModel, onClose: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var loading by remember(page.id) { mutableStateOf(true) }
+    var saving by remember(page.id) { mutableStateOf(false) }
+    var error by remember(page.id) { mutableStateOf<String?>(null) }
+    var rows by remember(page.id) { mutableStateOf(listOf<PageDataRow>()) }
+    var original by remember(page.id) { mutableStateOf(mapOf<String, String>()) }
+    var newKey by remember(page.id) { mutableStateOf("") }
+    var newValue by remember(page.id) { mutableStateOf("") }
+
+    LaunchedEffect(page.id) {
+        loading = true
+        error = null
+        val data = vm.loadPageDataForBridge(page.id)
+        if (data == null) {
+            loading = false
+            error = "Couldn't load this page's data."
+            rows = emptyList()
+            original = emptyMap()
+        } else {
+            val map = data.mapValues { it.value.toString() }
+            original = map
+            rows = map.entries.sortedBy { it.key }.map { PageDataRow(it.key, it.value) }
+            loading = false
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!saving) onClose() },
+        title = { Text("Data · " + page.title.ifBlank { page.id }, maxLines = 2) },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState())) {
+                if (loading) {
+                    CircularProgressIndicator(modifier = Modifier.padding(16.dp))
+                }
+                error?.let { msg ->
+                    Text(
+                        msg,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                if (!loading && rows.isEmpty()) {
+                    Text(
+                        "No data saved yet.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                rows.forEachIndexed { index, row ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                row.key,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                            )
+                            TextButton(
+                                enabled = !saving,
+                                onClick = { rows = rows.filterIndexed { i, _ -> i != index } },
+                            ) { Text("Remove") }
+                        }
+                        OutlinedTextField(
+                            value = row.value,
+                            onValueChange = { updated ->
+                                rows = rows.mapIndexed { i, r -> if (i == index) r.copy(value = updated) else r }
+                            },
+                            enabled = !saving,
+                            modifier = Modifier.fillMaxWidth(),
+                            textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
+                            maxLines = 8,
+                        )
+                    }
+                    Divider()
+                }
+                Spacer(Modifier.height(8.dp))
+                Text("Add key", style = MaterialTheme.typography.labelMedium)
+                OutlinedTextField(
+                    value = newKey,
+                    onValueChange = { newKey = it },
+                    enabled = !saving,
+                    label = { Text("Key") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = newValue,
+                    onValueChange = { newValue = it },
+                    enabled = !saving,
+                    label = { Text("Value (JSON)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
+                    maxLines = 8,
+                )
+                TextButton(
+                    enabled = !saving && !loading,
+                    onClick = {
+                        val k = newKey.trim()
+                        val v = newValue.trim()
+                        when {
+                            !isPageDataKey(k) -> error = "Key must be 1-128 characters: letters, digits, . _ -"
+                            rows.any { it.key == k } -> error = "Key \"$k\" is already listed."
+                            else -> {
+                                val parsed = runCatching { Json.parseToJsonElement(v) }.getOrNull()
+                                if (parsed == null) {
+                                    error = "Value must be JSON (e.g. \"text\", 42, true, null, [...], {...})."
+                                } else {
+                                    rows = rows + PageDataRow(k, parsed.toString())
+                                    newKey = ""
+                                    newValue = ""
+                                    error = null
+                                }
+                            }
+                        }
+                    },
+                ) { Text("Add") }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !loading && !saving,
+                onClick = {
+                    val parsed = LinkedHashMap<String, JsonElement>()
+                    var problem: String? = null
+                    for (row in rows) {
+                        if (!isPageDataKey(row.key)) {
+                            problem = "Invalid key: ${row.key}"
+                            break
+                        }
+                        val text = row.value.trim()
+                        val el = runCatching { Json.parseToJsonElement(text) }.getOrNull()
+                        if (el == null) {
+                            problem = "Value for ${row.key} must be JSON."
+                            break
+                        }
+                        if (text.toByteArray(Charsets.UTF_8).size > PAGE_DATA_MAX_VALUE_BYTES) {
+                            problem = "Value for ${row.key} is over 256 KB."
+                            break
+                        }
+                        parsed[row.key] = el
+                    }
+                    if (problem != null) {
+                        error = problem
+                        return@TextButton
+                    }
+                    saving = true
+                    error = null
+                    scope.launch {
+                        var failed: String? = null
+                        val removed = original.keys.filter { it !in parsed }
+                        val changed = parsed.filter { (k, v) -> original[k] != v.toString() }
+                        for (k in removed) {
+                            if (!vm.removePageDataForBridge(page.id, k)) {
+                                failed = "Couldn't remove \"$k\"."
+                                break
+                            }
+                        }
+                        if (failed == null) {
+                            for ((k, v) in changed) {
+                                if (!vm.savePageDataForBridge(page.id, k, v)) {
+                                    failed = "Couldn't save \"$k\"."
+                                    break
+                                }
+                            }
+                        }
+                        saving = false
+                        if (failed != null) error = failed else onClose()
+                    }
+                },
+            ) { Text(if (saving) "Saving…" else "Save") }
+        },
+        dismissButton = { TextButton(enabled = !saving, onClick = onClose) { Text("Cancel") } },
+    )
+}
+
 // ==========================================================================
 // Workspace (docs/CONTRACT_CARDS.md §5.1-5.6, §5.9)
 // ==========================================================================
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun WorkspaceScreen(state: ConduitUiState, vm: ConduitViewModel) {

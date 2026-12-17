@@ -37,6 +37,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import java.util.Locale
 import android.widget.Toast
@@ -99,17 +100,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
 import android.webkit.WebView
+import android.webkit.WebViewClient
 import app.hermesconduit.PreviewPayload
 import app.hermesconduit.FsFile
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.Lifecycle
@@ -138,6 +143,8 @@ import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.parsePageDirective
 import app.hermesconduit.model.stripPageDirectiveText
+import app.hermesconduit.model.LivePresentation
+import androidx.compose.runtime.key
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -186,7 +193,7 @@ fun ConduitApp(vm: ConduitViewModel) {
             }
             // Live Page / artifact previews are global so both chat directives and the page list use them.
             state.pagePreview?.let { p ->
-                PreviewDialog(p, state.pagePreviewLoading, sandboxed = true) { vm.closePagePreview() }
+                PreviewDialog(p, state.pagePreviewLoading, sandboxed = true, vm = vm) { vm.closePagePreview() }
             }
             state.mediaDataUrl?.let { url -> ImageViewerDialog(url) { vm.closeMedia() } }
             when {
@@ -2088,9 +2095,48 @@ private fun TerminalScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 
 @Composable
-internal fun PreviewDialog(p: PreviewPayload, loading: Boolean, sandboxed: Boolean = false, onClose: () -> Unit) {
+internal fun PreviewDialog(
+    p: PreviewPayload,
+    loading: Boolean,
+    sandboxed: Boolean = false,
+    vm: ConduitViewModel? = null,
+    onClose: () -> Unit,
+) {
+    var presenting by remember(p.pageId, p.html) { mutableStateOf(false) }
+    val canPresent = sandboxed && p.pageId != null && !loading && LivePresentation.recognizes(p.html)
+    val storageActive = sandboxed && p.pageId != null && vm != null && !presenting
+    val scope = rememberCoroutineScope()
+    val webRef = remember { mutableStateOf<WebView?>(null) }
+    val bridge = remember(p.pageId, p.readOnly, storageActive, vm) {
+        if (storageActive) {
+            PageStorageBridge(
+                pageId = p.pageId!!,
+                readOnly = p.readOnly,
+                scope = scope,
+                webView = { webRef.value },
+                load = { id -> vm!!.loadPageDataForBridge(id) },
+                save = { id, key, value -> vm!!.savePageDataForBridge(id, key, value) },
+                remove = { id, key -> vm!!.removePageDataForBridge(id, key) },
+            )
+        } else {
+            null
+        }
+    }
+    val controlFont = (16f * LocalDensity.current.fontScale).roundToInt().coerceIn(16, 64)
+    val htmlToLoad = remember(p.html, presenting, canPresent, storageActive, sandboxed, controlFont) {
+        when {
+            presenting && canPresent -> LivePresentation.injectIntoHead(
+                p.html,
+                LivePresentation.prelude("Previous slide", "Next slide", "Slide", controlFont) +
+                    PageStorageBridge.NO_STORAGE_SCRIPT,
+            )
+            storageActive -> LivePresentation.injectIntoHead(p.html, PageStorageBridge.STORAGE_SCRIPT)
+            sandboxed -> LivePresentation.injectIntoHead(p.html, PageStorageBridge.NO_STORAGE_SCRIPT)
+            else -> p.html
+        }
+    }
     Dialog(
-        onDismissRequest = onClose,
+        onDismissRequest = { if (presenting) presenting = false else onClose() },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Surface(Modifier.fillMaxSize()) {
@@ -2100,34 +2146,89 @@ internal fun PreviewDialog(p: PreviewPayload, loading: Boolean, sandboxed: Boole
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(p.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), maxLines = 1)
-                    IconButton(onClick = onClose) { Text("✕") }
+                    if (!presenting && canPresent) {
+                        TextButton(onClick = { presenting = true }) { Text("Present slides") }
+                    }
+                    if (presenting) {
+                        TextButton(onClick = { presenting = false }) { Text("Done") }
+                    } else {
+                        IconButton(onClick = onClose) { Text("✕") }
+                    }
                 }
                 if (loading) {
                     CircularProgressIndicator(modifier = Modifier.padding(24.dp))
                 } else {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            WebView(ctx).apply {
-                                settings.javaScriptEnabled = true
-                                if (sandboxed) {
-                                    // Live Page HTML is untrusted: no file/content access, no DOM storage.
-                                    settings.allowFileAccess = false
-                                    settings.allowContentAccess = false
-                                    settings.domStorageEnabled = false
-                                } else {
-                                    settings.domStorageEnabled = true
+                    key(htmlToLoad) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    settings.javaScriptEnabled = true
+                                    if (sandboxed) {
+                                        // Live Page HTML is untrusted: no file/content access, no DOM storage.
+                                        settings.allowFileAccess = false
+                                        settings.allowContentAccess = false
+                                        settings.domStorageEnabled = false
+                                        settings.javaScriptCanOpenWindowsAutomatically = false
+                                        settings.setSupportMultipleWindows(false)
+                                    } else {
+                                        settings.domStorageEnabled = true
+                                    }
+                                    settings.useWideViewPort = true
+                                    settings.loadWithOverviewMode = true
+                                    if (bridge != null) {
+                                        addJavascriptInterface(bridge, PageStorageBridge.INTERFACE_NAME)
+                                    }
+                                    webViewClient = object : WebViewClient() {
+                                        override fun shouldOverrideUrlLoading(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                        ): Boolean {
+                                            val uri = request?.url ?: return false
+                                            return interceptPreviewNavigation(uri, ctx, request.hasGesture())
+                                        }
+
+                                        @Suppress("DEPRECATION")
+                                        override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean =
+                                            interceptPreviewNavigation(url?.let(Uri::parse), ctx, true)
+                                    }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onCreateWindow(
+                                            view: WebView?,
+                                            isDialog: Boolean,
+                                            isUserGesture: Boolean,
+                                            resultMsg: android.os.Message?,
+                                        ): Boolean = false
+                                    }
+                                    webRef.value = this
+                                    loadDataWithBaseURL(null, htmlToLoad, "text/html", "utf-8", null)
                                 }
-                                settings.useWideViewPort = true
-                                settings.loadWithOverviewMode = true
-                                loadDataWithBaseURL(null, p.html, "text/html", "utf-8", null)
-                            }
-                        },
-                    )
+                            },
+                            onRelease = { wv ->
+                                wv.removeJavascriptInterface(PageStorageBridge.INTERFACE_NAME)
+                                if (webRef.value === wv) webRef.value = null
+                                wv.destroy()
+                            },
+                        )
+                    }
                 }
             }
         }
     }
+}
+
+/**
+ * A preview never navigates away from its own document: `http(s)` links the user tapped
+ * open in the browser, everything else is cancelled (same as iOS navigationDecision).
+ */
+private fun interceptPreviewNavigation(uri: Uri?, ctx: Context, userGesture: Boolean): Boolean {
+    if (uri == null) return false
+    if (uri.toString() == "about:blank") return false
+    val scheme = uri.scheme?.lowercase()
+    if ((scheme == "http" || scheme == "https") && userGesture) {
+        runCatching { ctx.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+    }
+    return true
 }
 
 
