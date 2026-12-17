@@ -45,6 +45,7 @@ Endpoints under `/api/plugins/conduit_push/`:
 - `calls`, `calls/rings`, `calls/waiting`, `calls/watches`, `calls/outcomes`
 - live providers: `gemini-live/token`, `qwen-live/token`, `gpt-live/session`, `grok-live/socket`, `local-live` (`v1/chat/completions`, `v1/models`, `key`), `speech-server`
 - needs host config/keys (see statuses above) or a speech server (`voice.speech_server.url`, OpenAI-realtime protocol)
+- **LIVE 2026-12-17**: clean-room speech server (see `docs/SPEECH_SERVER.md`) at `ws://127.0.0.1:8765/v1/realtime` (`hermes-speech-server.service`), AllTalk TTS + faster-whisper STT; plugin `/speech-server/test` → `connected:true`; `/local-live/status` → `available:true, drive_turns:true`; Caddy `wss://speech.gophernuttz.us` → host `192.168.9.5:8765`
 
 ### E. Rooms / feeds / pulse / notifications pairing (later)
 - `rooms/*`, `feeds/*`, `event-routes`, `pulse*`
