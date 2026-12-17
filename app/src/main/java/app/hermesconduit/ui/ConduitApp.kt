@@ -129,6 +129,36 @@ import app.hermesconduit.model.LiveStep
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.parsePageDirective
 import app.hermesconduit.model.stripPageDirectiveText
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import android.content.ContentValues
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import android.util.Base64
+import kotlinx.coroutines.withContext
+import java.io.File
 
 @Composable
 fun ConduitApp(vm: ConduitViewModel) {
@@ -644,7 +674,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     LaunchedEffect(searching) {
         if (searching) runCatching { chatSearchFocus.requestFocus() }
     }
-    var viewerUrl by remember { mutableStateOf<String?>(null) }
+    var viewerTarget by remember { mutableStateOf<ImageGalleryTarget?>(null) }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -743,8 +773,8 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     htmlPreview?.let { p ->
         PreviewDialog(p, false) { htmlPreview = null }
     }
-    viewerUrl?.let { url ->
-        ImageViewerDialog(url) { viewerUrl = null }
+    viewerTarget?.let { target ->
+        ImageViewerDialog(target.urls, target.start) { viewerTarget = null }
     }
     if (state.showStats) StatsDialog(state, vm)
     if (state.showSideQuestion) SideQuestionDialog(state, vm)
@@ -1013,7 +1043,13 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         onPreview = { vm.openPreview(it) },
                         imgData = state.imgData,
                         onLoadImage = { vm.loadImage(it) },
-                        onViewImage = { viewerUrl = it },
+                        onViewImage = { paths, idx ->
+                            val loaded = state.imgData
+                            val urls = paths.mapNotNull { loaded[it] }
+                            val start = paths.take(idx).count { loaded[it] != null }
+                                .coerceIn(0, (urls.size - 1).coerceAtLeast(0))
+                            if (urls.isNotEmpty()) viewerTarget = ImageGalleryTarget(urls, start)
+                        },
                         showCards = cardsAvailable(state.capabilities),
                         latestLiveRows = latestLive,
                         capabilities = state.capabilities,
@@ -1118,7 +1154,7 @@ private fun MessageBubble(
     onPreview: ((String) -> Unit)? = null,
     imgData: Map<String, String> = emptyMap(),
     onLoadImage: ((String) -> Unit)? = null,
-    onViewImage: ((String) -> Unit)? = null,
+    onViewImage: ((List<String>, Int) -> Unit)? = null,
     showCards: Boolean = false,
     latestLiveRows: Map<String, String> = emptyMap(),
     capabilities: Set<String> = emptySet(),
@@ -1183,18 +1219,32 @@ private fun MessageBubble(
                 Regex("::preview\\{file=\"([^\"]+)\"\\}").find(m.text)?.groupValues?.get(1)
             }
             val pageDirective = remember(m.key) { parsePageDirective(m.text) }
-            val attachedImagePath = remember(m.key) {
-                Regex("\\[Image attached at: ([^\\]]+)\\]").find(m.text)?.groupValues?.get(1)
+            val attachedImagePaths = remember(m.key) {
+                Regex("\\[Image attached at: ([^\\]]+)\\]").findAll(m.text)
+                    .map { it.groupValues[1] }
+                    .filter { it.isNotBlank() }
+                    .toList()
             }
-            if (attachedImagePath != null) {
-                LaunchedEffect(attachedImagePath) { onLoadImage?.invoke(attachedImagePath) }
-                val dataUrl = imgData[attachedImagePath]
-                if (dataUrl != null) {
-                    DataUrlImage(
-                        dataUrl = dataUrl,
-                        modifier = Modifier
-                            .heightIn(max = 260.dp)
-                            .clickable { onViewImage?.invoke(dataUrl) },
+            if (attachedImagePaths.isNotEmpty()) {
+                LaunchedEffect(attachedImagePaths) {
+                    attachedImagePaths.forEach { onLoadImage?.invoke(it) }
+                }
+                if (attachedImagePaths.size == 1) {
+                    val path = attachedImagePaths[0]
+                    val dataUrl = imgData[path]
+                    if (dataUrl != null) {
+                        DataUrlImage(
+                            dataUrl = dataUrl,
+                            modifier = Modifier
+                                .heightIn(max = 260.dp)
+                                .clickable { onViewImage?.invoke(attachedImagePaths, 0) },
+                        )
+                    }
+                } else {
+                    ImageMosaic(
+                        paths = attachedImagePaths,
+                        dataUrls = attachedImagePaths.map { imgData[it] },
+                        onOpen = { idx -> onViewImage?.invoke(attachedImagePaths, idx) },
                     )
                 }
             }
@@ -1207,7 +1257,12 @@ private fun MessageBubble(
                 ),
             ) {
                 val displayText = stripPageDirectiveText(
-                    m.text.replace(Regex("::preview\\{file=\"([^\"]+)\"\\}"), "")
+                    m.text
+                        .replace(Regex("::preview\\{file=\"([^\"]+)\"\\}"), "")
+                        .let { txt ->
+                            if (attachedImagePaths.isEmpty()) txt
+                            else txt.replace(Regex("\\[Image attached at: [^\\]]+\\]"), "")
+                        }
                 ).trim()
                 val cleanedText = displayText
                     .replace(Regex("(?m)^\\s*::conduit-board\\{[^}]*\\}\\s*$"), "")
@@ -2383,36 +2438,335 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
 }
 
 
+internal fun decodeDataUrl(dataUrl: String): Bitmap? = runCatching {
+    val b64 = dataUrl.substringAfter(",", "")
+    val bytes = Base64.decode(b64, Base64.DEFAULT)
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+}.getOrNull()
+
 @Composable
-internal fun DataUrlImage(dataUrl: String, modifier: Modifier = Modifier) {
-    val bmp = remember(dataUrl) {
-        runCatching {
-            val b64 = dataUrl.substringAfter(",", "")
-            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
-            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-        }.getOrNull()
-    }
+internal fun DataUrlImage(
+    dataUrl: String,
+    modifier: Modifier = Modifier,
+    contentScale: ContentScale = ContentScale.Fit,
+) {
+    val bmp = remember(dataUrl) { decodeDataUrl(dataUrl)?.asImageBitmap() }
     if (bmp != null) {
         Image(
             bitmap = bmp,
             contentDescription = null,
             modifier = modifier,
-            contentScale = ContentScale.Fit,
+            contentScale = contentScale,
         )
+    }
+}
+
+private data class ImageGalleryTarget(val urls: List<String>, val start: Int)
+
+/// A message's images as one mosaic: 1 picture full width, 2 side by side,
+/// 3 = one wide over two, 4 = 2x2, more = 2x2 with "+N" on the last tile.
+/// Mirrors iOS `PictureGrid`.
+@Composable
+private fun ImageMosaic(
+    paths: List<String>,
+    dataUrls: List<String?>,
+    onOpen: (Int) -> Unit,
+) {
+    val shown = paths.size.coerceAtMost(4)
+    val more = if (paths.size > 4) paths.size - 4 + 1 else null
+    val gap = 2.dp
+    BoxWithConstraints(
+        modifier = Modifier
+            .widthIn(max = 300.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp)),
+    ) {
+        val w = maxWidth
+        when (shown) {
+            1 -> MosaicTile(paths, dataUrls, 0, more, onOpen, Modifier.width(w).height(w * 0.75f))
+            2 -> Row(
+                modifier = Modifier.width(w).height(w * 0.6f),
+                horizontalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                MosaicTile(paths, dataUrls, 0, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                MosaicTile(paths, dataUrls, 1, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+            }
+            3 -> Column(
+                modifier = Modifier.width(w).height(w * 0.75f),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                MosaicTile(paths, dataUrls, 0, more, onOpen, Modifier.fillMaxWidth().weight(0.6f))
+                Row(
+                    modifier = Modifier.fillMaxWidth().weight(0.4f),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    MosaicTile(paths, dataUrls, 1, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                    MosaicTile(paths, dataUrls, 2, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                }
+            }
+            else -> Column(
+                modifier = Modifier.width(w).height(w),
+                verticalArrangement = Arrangement.spacedBy(gap),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    MosaicTile(paths, dataUrls, 0, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                    MosaicTile(paths, dataUrls, 1, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(gap),
+                ) {
+                    MosaicTile(paths, dataUrls, 2, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                    MosaicTile(paths, dataUrls, 3, more, onOpen, Modifier.weight(1f).fillMaxHeight())
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MosaicTile(
+    paths: List<String>,
+    dataUrls: List<String?>,
+    index: Int,
+    more: Int?,
+    onOpen: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val dataUrl = dataUrls.getOrNull(index)
+    Box(
+        modifier = modifier
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .then(if (dataUrl != null) Modifier.clickable { onOpen(index) } else Modifier),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (dataUrl != null) {
+            DataUrlImage(dataUrl, Modifier.fillMaxSize(), ContentScale.Crop)
+        } else {
+            CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp)
+        }
+        if (index == 3 && more != null) {
+            Box(
+                modifier = Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.5f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("+$more", color = Color.White, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+            }
+        }
     }
 }
 
 @Composable
 private fun ImageViewerDialog(dataUrl: String, onClose: () -> Unit) {
+    ImageViewerDialog(listOf(dataUrl), 0, onClose)
+}
+
+@Composable
+private fun ImageViewerDialog(dataUrls: List<String>, startIndex: Int, onClose: () -> Unit) {
+    if (dataUrls.isEmpty()) return
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val safeStart = startIndex.coerceIn(0, dataUrls.lastIndex)
+    val pagerState = rememberPagerState(initialPage = safeStart) { dataUrls.size }
+    var zoomed by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+    LaunchedEffect(pagerState.currentPage) { zoomed = false }
+    val currentUrl = dataUrls.getOrNull(pagerState.currentPage) ?: dataUrls.first()
+
     Dialog(
         onDismissRequest = onClose,
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
-        Surface(Modifier.fillMaxSize()) {
-            Box(Modifier.fillMaxSize().clickable { onClose() }, contentAlignment = Alignment.Center) {
-                DataUrlImage(dataUrl, Modifier.fillMaxSize())
+        Surface(Modifier.fillMaxSize(), color = Color.Black) {
+            Box(Modifier.fillMaxSize()) {
+                HorizontalPager(
+                    state = pagerState,
+                    userScrollEnabled = !zoomed && dataUrls.size > 1,
+                    modifier = Modifier.fillMaxSize(),
+                ) { page ->
+                    ZoomableImage(
+                        dataUrl = dataUrls[page],
+                        onZoomChanged = { z -> if (page == pagerState.currentPage) zoomed = z },
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(Color.Black.copy(alpha = 0.45f))
+                        .statusBarsPadding()
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    IconButton(onClick = onClose) {
+                        Icon(Icons.Filled.Close, contentDescription = "Close", tint = Color.White)
+                    }
+                    Text(
+                        if (dataUrls.size > 1) "${pagerState.currentPage + 1} / ${dataUrls.size}" else "",
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(20.dp).padding(end = 4.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White,
+                        )
+                    } else {
+                        IconButton(
+                            onClick = {
+                                saving = true
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) { saveDataUrlToGallery(ctx, currentUrl) }
+                                    saving = false
+                                    Toast.makeText(
+                                        ctx,
+                                        if (ok != null) "Saved to $ok" else "Could not save image",
+                                        Toast.LENGTH_SHORT,
+                                    ).show()
+                                }
+                            },
+                        ) {
+                            Icon(Icons.Filled.Download, contentDescription = "Save", tint = Color.White)
+                        }
+                    }
+                    IconButton(onClick = { shareDataUrl(ctx, currentUrl) }) {
+                        Icon(Icons.Filled.Share, contentDescription = "Share", tint = Color.White)
+                    }
+                }
+                if (dataUrls.size > 1) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(bottom = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        repeat(dataUrls.size) { i ->
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(
+                                        if (i == pagerState.currentPage) Color.White
+                                        else Color.White.copy(alpha = 0.4f)
+                                    ),
+                            )
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+@Composable
+private fun ZoomableImage(dataUrl: String, onZoomChanged: (Boolean) -> Unit) {
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    LaunchedEffect(scale) { onZoomChanged(scale > 1.01f) }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(dataUrl) {
+                detectTapGestures(
+                    onDoubleTap = {
+                        if (scale > 1f) {
+                            scale = 1f
+                            offset = Offset.Zero
+                        } else {
+                            scale = 2.5f
+                            offset = Offset.Zero
+                        }
+                    },
+                )
+            }
+            .pointerInput(dataUrl) {
+                // Pinch zooms; one finger pans only once zoomed, otherwise the
+                // pager keeps the horizontal swipe.
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false)
+                    do {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.count { it.pressed }
+                        if (pressed > 1) {
+                            val next = (scale * event.calculateZoom()).coerceIn(1f, 5f)
+                            scale = next
+                            offset = if (next <= 1f) Offset.Zero else offset + event.calculatePan()
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        } else if (scale > 1f) {
+                            offset += event.calculatePan()
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } while (event.changes.any { it.pressed })
+                }
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        DataUrlImage(
+            dataUrl = dataUrl,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                    translationX = offset.x
+                    translationY = offset.y
+                },
+        )
+    }
+}
+
+/** Saves a data URL as PNG. Returns the visible location on success, null on failure. */
+private fun saveDataUrlToGallery(ctx: android.content.Context, dataUrl: String): String? {
+    val bmp = decodeDataUrl(dataUrl) ?: return null
+    val name = "conduit_${System.currentTimeMillis()}.png"
+    return runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Conduit")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val resolver = ctx.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            val out = resolver.openOutputStream(uri) ?: return null
+            out.use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            val done = ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) }
+            resolver.update(uri, done, null, null)
+            "Pictures/Conduit"
+        } else {
+            val dir = File(ctx.getExternalFilesDir(Environment.DIRECTORY_PICTURES), "Conduit")
+            dir.mkdirs()
+            val file = File(dir, name)
+            file.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            file.absolutePath
+        }
+    }.getOrNull()
+}
+
+private fun shareDataUrl(ctx: android.content.Context, dataUrl: String) {
+    runCatching {
+        val bmp = decodeDataUrl(dataUrl) ?: return
+        val dir = File(ctx.cacheDir, "shared_images")
+        dir.mkdirs()
+        val file = File(dir, "conduit_${System.currentTimeMillis()}.png")
+        file.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 100, it) }
+        val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/png"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        ctx.startActivity(Intent.createChooser(intent, "Share image"))
+    }.onFailure {
+        Toast.makeText(ctx, "Could not share image", Toast.LENGTH_SHORT).show()
     }
 }
 

@@ -34,7 +34,7 @@ Checked boxes are in the code today.
 - [x] Audio file attachment (paperclip → Audio → `file.attach`)
 - [ ] Paste-to-attachment — text paste works in the composer; clipboard images deferred
 - [x] Chat image rendering: `[Image attached at: <path>]` → thumbnail via `/api/fs/read-data-url`, tap → full-screen viewer
-- [ ] Image mosaic/swipe, save/share
+- [x] Image mosaic/swipe, save/share (transcript mosaic, swipeable pinch/double-tap viewer, save to gallery, share)
 - [x] Steer (mid-turn `session.steer`), stop with generation fence, context meter (`session.stats`), Usage dialog, Compress Now (`session.mutate operation=compress`)
 - [x] Queue strip (queued admissions from `session.info`/resume/receipt, ✕ → `prompt.cancel`)
 - [ ] Cost ($) — blocked: session.stats exposes no cost field
@@ -113,7 +113,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #5 Tablet/foldable two-pane (>=600dp: chats list | chat) + hardware keyboard shortcuts (Ctrl+N/K/F/W/B/R, Esc; dialog in Settings → About)
 - [x] #6 Workspace git write actions (init/stage/unstage/discard/commit/branch switch/pull/push/fetch, confirms + verbatim errors)
 - [x] #7 Pulse settings beyond on/off (report times, brief time, timezone, quiet/night, budgets, model picker, profiles, note, toggles, backfill) + Followups tab
-- [ ] #8 Image mosaic + swipe viewer + save/share
+- [x] #8 Image mosaic + swipe viewer + save/share
 - [ ] #9 Share-to-Conduit images/files + paste clipboard image
 - [ ] #10 Feeds admin (listener, rotate, filters)
 - [ ] #11 Classic speak socket + Local Live deferred bits

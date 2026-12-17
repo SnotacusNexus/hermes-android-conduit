@@ -875,6 +875,51 @@ clarify / 1003 reply):
   handle their own keys) and does not rebind; no swipe/nav-rail redesign for phones in
   landscape; no per-shortcut remapping or discoverability hints outside Settings.
 
+## Image mosaic + swipeable viewer + save/share (Android)
+
+- `ui/ConduitApp.kt` `MessageBubble`: parses **all** `[Image attached at: <path>]` markers
+  (`Regex.findAll`, not just the first) and loads each via the existing `loadImage`
+  (`/api/fs/read-data-url`). One image keeps the old full-width `heightIn(max = 260.dp)` flow.
+  Two or more render as `ImageMosaic`, a port of iOS `PictureGrid`: 1 = full width 4:3,
+  2 = side-by-side 3:5, 3 = one wide over two (4:3), 4 = 2x2 square, >4 = 2x2 with a `+N` badge
+  on the fourth tile (`N = total - 3`); max 300.dp wide, 2.dp gaps, 14.dp outer clip, tiles
+  `ContentScale.Crop` with a spinner placeholder until loaded. The markers are stripped from
+  the displayed message text once images render. Tapping a tile opens the viewer at that
+  image's index (filtered to images already loaded in `imgData`).
+- `ImageViewerDialog` (same file): `ImageViewerDialog(dataUrls: List<String>, startIndex, onClose)`
+  backs the mosaic; the old `ImageViewerDialog(dataUrl, onClose)` overload delegates to it with
+  one item so `mediaDataUrl` (root overlay) and existing single-image callers are unchanged.
+  Black full-screen dialog with `HorizontalPager` across the message's images, page indicator
+  `n / N` + bottom dots, close / download / share top bar. `ZoomableImage` = pinch zoom
+  (1x–5x) + one-finger pan only while zoomed (custom `awaitEachGesture` so an unzoomed
+  horizontal swipe goes to the pager, `userScrollEnabled = !zoomed`) and double-tap
+  zoom 2.5x / reset, all via `graphicsLayer` scale/translation.
+- Save: download button (spinner while saving, toast on result) decodes the data URL to a
+  bitmap and writes PNG. API 29+ inserts into `MediaStore.Images` (`Pictures/Conduit/`,
+  `IS_PENDING` then cleared), no permission needed; API <29 writes to app-specific
+  `getExternalFilesDir(Pictures)/Conduit/` (no storage permission). Share: writes
+  `cacheDir/shared_images/conduit_<ts>.png`, FileProvider URI with authority
+  `${applicationId}.fileprovider`, `ACTION_SEND` `image/png` chooser; `res/xml/file_paths.xml`
+  gained a `cache-path shared_images/` entry.
+- No `ConduitUiState` fields added (viewer target + mosaic state live in Compose `remember`);
+  `ConduitUiState` still 237/255 JVM ctor slots (check-jvm-ctor-slots: synthetic 237, declared
+  228). Build green; installed on `adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp`, launched, no
+  FATAL. Verified on the phone with a scratch chat + 3 attached PNGs (`img1/2/3` in
+  `/sdcard/Pictures/ConduitTest` pushed and media-scanned, attached via the paperclip → Photo
+  picker): 3-tile mosaic rendered wide-over-two in the transcript with marker text stripped,
+  tapping the green tile opened the viewer at `2 / 3`, swipe to `3 / 3` blue, double-tap
+  zoomed 2.5x and second double-tap reset, save showed "Saved to Pictures/Conduit" and created
+  `/sdcard/Pictures/Conduit/conduit_*.png` + MediaStore row, share opened the Android chooser
+  with `cache/shared_images/conduit_*.png` written. Screenshots in
+  `~/.hermes/cache/scratch/{t2..t8}.png`.
+- Deferred (not in this slice): the iOS full-screen thumbnail grid overlay (the `+N` tile opens
+  the viewer at the fourth image, not a grid); pinch-zoom multi-touch gesture was not
+  exercised over adb (double-tap zoom, swipe paging and 1x pager handoff were); API <29 save
+  branch is untested on the API 34+ handset; photos still attach one at a time (GetContent
+  single-select, no multi-select picker); `[screenshot]` placeholder lines the server adds are
+  untouched; shared image cache files are not pruned; no swipe-down-to-dismiss or chrome
+  auto-hide in the viewer.
+
 ## Waydroid testing notes
 
 - The guest needs a default route in the `eth0` table + DNS when its connectivity service has no
