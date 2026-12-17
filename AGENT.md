@@ -303,47 +303,71 @@ the screen renders an "unavailable" line instead of crashing).
 Contract: `docs/CONTRACT_VOICE.md` §3.5 (Local Live), §6 (relay), §7 (Android notes).
 
 - `net/LocalLiveSocket.kt`: `LocalLiveApi.status(api)` reads `GET /local-live/status`
-  (`available`/`reason`/`speech_server.{url,drive_turns}`/`in_call`; the `api_key` field is never
-  read or logged) and builds the wire frames exactly like iOS `LocalLiveProtocol`: `session.update`
-  (24 kHz PCM both ways, `server_vad` with `create_response`/`interrupt_response`, no tools/
-  instructions), readiness `response.create` (`conversation:"none"`, `input_text: conduit-ready-<uuid>`),
-  `input_audio_buffer.append` (base64 PCM16 24 kHz), `response.cancel`, `conduit.ping`,
-  `conduit.turn.delta` (code-point chunks ≤ 4000) / `conduit.turn.done` / `conduit.turn.error`.
-  `LocalLiveSocket` dials `httpUrl("/api/plugins/conduit_push/local-live/socket")?ticket=…` with
-  OkHttp `newWebSocket` (fresh ws ticket per dial, shared cookie jar + `X-Conduit-Client: android`),
-  decodes plugin turn frames first (`conduit.turn`, `conduit.turn.cancel`) then OpenAI Realtime server
-  events (`session.created/updated`, `error`, `response.output_audio.delta`/`response.audio.delta`,
-  output/input transcript delta/done, `speech_started/stopped`, `output_audio_buffer.clear`,
-  `response.cancel*`, `response.done status=cancelled`), and maps 4xxx close codes to copy
-  (4502 = speech server unreachable, 4400 = reason, 4401 re-login, 4429 back off, 4503 config, 4500 host).
+  (`available`/`reason`/`speech_server.{url,drive_turns,own_model}`/`front_model.{configured,available,model}`/
+  `in_call`/`answers_alone`; the `api_key` field is never read or logged) and builds the wire frames
+  like iOS `LocalLiveProtocol`: `session.update` (24 kHz PCM both ways, `server_vad` with
+  `create_response`/`interrupt_response`, no tools/instructions), readiness `response.create`
+  (`conversation:"none"`, `input_text: conduit-ready-<uuid>`), `input_audio_buffer.append`
+  (base64 PCM16 24 kHz), `response.cancel`, `conduit.ping`, `conduit.turn.delta` (code-point chunks
+  ≤ 4000) / `conduit.turn.done` / `conduit.turn.error`. Classic speak frames (`?mode=speak`):
+  `speakSessionUpdate()` (`create_response:false` so a read-back server accepts it),
+  `conversation.item.create` user item (`speakItem`) + `response.create` (`sendSpeak`). Agent mode:
+  `conduit.agent {instructions, tools}` (`sendAgent`, sent before `session.update`) and
+  `conduit.tool.result` (`sendToolResult`); `conduit.tool.call` decodes to
+  `Listener.onToolCall`. `LocalLiveSocket` dials
+  `httpUrl("/api/plugins/conduit_push/local-live/socket")?ticket=…` (+ `&mode=speak` for the
+  Classic speak socket) with OkHttp `newWebSocket` (fresh ws ticket per dial, shared cookie jar +
+  `X-Conduit-Client: android`), decodes plugin turn frames first (`conduit.turn`,
+  `conduit.turn.cancel`, `conduit.tool.call`) then OpenAI Realtime server events (`session.created/updated`,
+  `error`, `response.output_audio.delta`/`response.audio.delta`, output/input transcript delta/done,
+  `speech_started/stopped`, `output_audio_buffer.clear`, `response.cancel*`, `response.done` status
+  via `Listener.onResponseDone`), and maps 4xxx close codes to copy (4502 = speech server unreachable,
+  4400 = reason, 4401 re-login, 4429 back off, 4503 config, 4500 host).
 - `audio/LocalLiveAudio.kt`: `LocalLiveMic` = `AudioRecord` mono PCM16 at 24 kHz (~40 ms chunks;
   falls back to 16 kHz with linear 3:2 upsample), VOICE_RECOGNITION source, mute flag drops chunks;
   `LocalLivePlayer` = streaming `AudioTrack` 24 kHz mono with a writer thread + queue cap (~6 s),
-  `clear()` for barge-in (drops queue, pause+flush+play) and an `onSpeaking(bool)` callback.
-- `ConduitViewModel.kt`: Local Live state (`showLocalLive`, `localLiveStatusLoaded/Available/Reason/
-  ServerUrl/DriveTurns/InCall/Starting/Connected/Ready/Muted/Speaking/Error/Partial/Transcript` =
-  `List<LocalLiveLine>`). Flow: open (gated on the `local-live` capability + status) → `startLocalLive`
-  → on open send `session.update`, 20 s `conduit.ping` keepalive → on `session.updated` send readiness
-  check (90 s timeout) → when the plugin hands the marker back as `conduit.turn` reply
-  `conduit.turn.done` (no delta) and start mic + playback → ready. Real `conduit.turn {turn_id,text}`
-  runs a Hermes chat turn (`prompt.submit` on the open chat, or a new `session.create`; `session.steer`
-  on an authority when busy) and `onEvent` forwards that session's `message.delta` → `conduit.turn.delta`,
-  `message.complete` → `conduit.turn.done`, interrupt/error → done/error. `conduit.turn.cancel` drops the
-  turn id (reply still lands in the chat). Server audio deltas → player; `speech_started`/clear events →
-  `player.clear()` (barge-in) + speaking=false. `stopLocalLive` closes socket, mic, player, jobs; called
-  from End call, close, `disconnect()`, `onCleared()`.
+  `clear()` for barge-in (drops queue, pause+flush+play) and an `onSpeaking(bool)` callback. Reused
+  by the Classic speak path.
+- `ConduitViewModel.kt`: Local Live state is nested under `ConduitUiState.localLive: LocalLiveUi`
+  (Classic voice under `voice: VoiceUi`, replacing the old flat fields to keep the JVM ctor slots
+  under 255; `javap` verified). Flow: open (gated on the `local-live` capability + status) →
+  `startLocalLive` → on open send `conduit.agent` first when agent mode is on (contract §3.5), then
+  `session.update`, 20 s `conduit.ping` keepalive → on `session.updated` send readiness check (90 s
+  timeout) → when the plugin hands the marker back as `conduit.turn`, reply with the greeting
+  (`LocalLiveApi.DEFAULT_GREETING`) as `conduit.turn.delta` + `conduit.turn.done` (shown in
+  transcript; plugin/read-back/own_model reads it aloud) and start mic + playback → ready. Real
+  `conduit.turn {turn_id,text}` runs a Hermes chat turn (`prompt.submit` on the open chat, or a new
+  `session.create`; `session.steer` on an authority when busy) and `onEvent` forwards that session's
+  `message.delta` → `conduit.turn.delta`, `message.complete` → `conduit.turn.done`, interrupt/error
+  → done/error; `conduit_show` `tool.start`/`tool.complete` payloads for the call's chat become
+  `localLive.cards` (latest 6, deduped). `conduit.turn.cancel` drops the turn id (reply still lands
+  in the chat). Server audio deltas → player; `speech_started`/clear events → `player.clear()`
+  (barge-in) + speaking=false. Agent-mode tool calls are answered with an error `conduit.tool.result`
+  (no phone call tools wired yet). `stopLocalLive` closes socket, mic, player, jobs; called from End
+  call, close, `disconnect()`, `onCleared()`. Classic speak: `speakWithSpeechServer(text)` opens
+  `/local-live/socket?mode=speak`, sends `session.update` (speak) then item + `response.create`,
+  plays audio deltas via `LocalLivePlayer`, closes on `response.done`; `stopVoiceSpeak()` sends
+  `response.cancel` and tears down (also from `closeVoice()`, `disconnect()`, `onCleared()`).
 - `ui/LocalLive.kt`: `LocalLiveScreen` — capability gate, host status card (speech server url,
-  drive_turns, in_call warning), Start button (runtime RECORD_AUDIO request via
-  `rememberLauncherForActivityResult`), status line (Connecting…/Setting up…/Speaking/Muted/Listening),
-  Mute / Stop reply / End call, auto-scrolling transcript (You/Hermes lines + partial input), error
-  banner. Reachable from the Voice screen card ("Open Local Live") and the Chats overflow
-  ("Local Live call"), both gated on `local-live`.
+  drive_turns/own_model, answers_alone warning, front-model availability, in_call warning), Agent
+  mode switch (`conduit.agent`; enabled when `front_model.available` or `own_model`), Start button
+  (runtime RECORD_AUDIO request via `rememberLauncherForActivityResult`), status line
+  (Connecting…/Setting up…/Speaking/Muted/Listening), Mute / Stop reply / End call, call cards
+  section (`RichBoardView` reusing `Cards.kt` with the chat card actions), auto-scrolling transcript
+  (You/Hermes lines + partial input, greeting included), error banner. Reachable from the Voice
+  screen card ("Open Local Live") and the Chats overflow ("Local Live call"), both gated on
+  `local-live`. `ui/ConduitApp.kt` VoiceScreen adds a "Read aloud via speech server" card
+  (`?mode=speak`) with editable text, Speak/Stop, Use transcript / Use last reply.
 - `AndroidManifest.xml`: added `RECORD_AUDIO`.
-- Not implemented (deferred): agent mode (`conduit.agent` / `conduit.tool.*`, `own_model`),
-  greeting-on-ready, spoken-visual splitter / cards on the call screen, `?mode=speak` Classic speech
-  server path, voice history (`/voice/*`), and the host's `answers_alone` fallback copy. The audio
-  path (mic capture/playback) is untested on-device over adb by design; socket handshake was only
-  exercised through the status screen.
+- Not implemented (deferred): agent-mode phone tools (the `conduit.agent` frame is sent with an
+  empty tool list and any `conduit.tool.call` gets an error result — job tools like start_job /
+  list_jobs / cancel_job aren't wired on Android yet); the spoken/visual splitter (what's written to
+  be seen stays out of what's spoken) and `conduit.tool.result {speak}` late updates;
+  `answers_alone` is the host's `voice.speech_server.drive_turns` switch, so Android only surfaces
+  the status flag (no socket parameter exists to toggle it); voice history (`/voice/*`); the host's
+  `answers_alone` fallback copy. The mic/playback path is exercised only by a short on-device
+  start/stop handshake (call reached Listening and the greeting round-tripped) — no long-running
+  audio soak.
 
 ## conduit_push Pulse (Android)
 

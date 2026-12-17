@@ -6,7 +6,9 @@ import app.hermesconduit.model.obj
 import app.hermesconduit.model.str
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -29,6 +31,10 @@ data class LocalLiveStatus(
     val inCall: Boolean,
     val answersAlone: Boolean,
     val modelName: String?,
+    val ownModel: Boolean = false,
+    val frontModelConfigured: Boolean = false,
+    val frontModelAvailable: Boolean = false,
+    val frontModelName: String? = null,
 )
 
 object LocalLiveApi {
@@ -46,6 +52,14 @@ object LocalLiveApi {
     /** Max Unicode code points per `conduit.turn.delta` frame (plugin takes up to 8000). */
     const val MAX_DELTA_CHARS = 4000
 
+    /** Greeting sent back as the readiness check's reply (plugin reads it aloud when it can). */
+    const val DEFAULT_GREETING = "Hi, I'm listening."
+
+    /** Instructions sent with `conduit.agent` when agent mode is on (plain spoken sentences). */
+    const val AGENT_INSTRUCTIONS =
+        "You are Hermes on a live voice call, speaking aloud through the user's speech server. " +
+            "Keep replies short and in plain spoken sentences, with no markdown, lists, code or links."
+
     suspend fun status(api: HermesApi): LocalLiveStatus? = try {
         api.get(STATUS_PATH, timeoutMs = 30_000)?.let(::parseStatus)
     } catch (_: Exception) {
@@ -54,6 +68,7 @@ object LocalLiveApi {
 
     fun parseStatus(res: JsonObject): LocalLiveStatus {
         val server = res.obj("speech_server")
+        val front = res.obj("front_model")
         return LocalLiveStatus(
             available = res.bool("available") == true,
             reason = res.str("reason")?.takeIf { it.isNotBlank() }
@@ -63,6 +78,10 @@ object LocalLiveApi {
             inCall = res.bool("in_call") == true,
             answersAlone = res.bool("answers_alone") == true,
             modelName = res.str("model_name"),
+            ownModel = server?.bool("own_model") == true,
+            frontModelConfigured = front?.bool("configured") == true,
+            frontModelAvailable = front?.bool("available") == true,
+            frontModelName = front?.str("model")?.takeIf { it.isNotBlank() },
         )
     }
 
@@ -93,6 +112,63 @@ object LocalLiveApi {
             }
         }
     }.toString()
+
+    /**
+     * `session.update` for a Classic speak socket (`?mode=speak`): transcription/VAD off
+     * (`create_response:false`), so a read-back server accepts it; the plugin's drive adds the
+     * read-aloud instructions.
+     */
+    fun speakSessionUpdate(): String = buildJsonObject {
+        put("type", "session.update")
+        putJsonObject("session") {
+            put("type", "realtime")
+            putJsonArray("output_modalities") { add(JsonPrimitive("audio")) }
+            putJsonObject("audio") {
+                putJsonObject("input") {
+                    putJsonObject("format") {
+                        put("type", "audio/pcm")
+                        put("rate", SAMPLE_RATE)
+                    }
+                    putJsonObject("turn_detection") {
+                        put("type", "server_vad")
+                        put("create_response", false)
+                        put("interrupt_response", false)
+                    }
+                }
+                putJsonObject("output") {
+                    putJsonObject("format") {
+                        put("type", "audio/pcm")
+                        put("rate", SAMPLE_RATE)
+                    }
+                }
+            }
+        }
+    }.toString()
+
+    /** Classic speak: the words to read back as a user item (plugin remembers them for the route). */
+    fun speakItem(text: String): String = buildJsonObject {
+        put("type", "conversation.item.create")
+        putJsonObject("item") {
+            put("type", "message")
+            put("role", "user")
+            putJsonArray("content") {
+                add(buildJsonObject {
+                    put("type", "input_text")
+                    put("text", text)
+                })
+            }
+        }
+    }.toString()
+
+    fun speakResponseCreate(): String = buildJsonObject { put("type", "response.create") }.toString()
+
+    /** Agent mode setup: sent before `session.update` (contract §3.5). */
+    fun agentConfigure(instructions: String, tools: JsonArray = JsonArray(emptyList())): String =
+        buildJsonObject {
+            put("type", "conduit.agent")
+            put("instructions", instructions)
+            put("tools", tools)
+        }.toString()
 
     fun readinessCheck(marker: String): String = buildJsonObject {
         put("type", "response.create")
@@ -142,7 +218,12 @@ object LocalLiveApi {
  * `response.output_audio.delta` / `response.audio.delta` in). Callbacks arrive on OkHttp's reader
  * thread; the owner is responsible for hopping to its own thread.
  */
-class LocalLiveSocket(private val api: HermesApi, private val listener: Listener) {
+class LocalLiveSocket(
+    private val api: HermesApi,
+    private val listener: Listener,
+    /** Classic voice's reply voice: dials `/local-live/socket?mode=speak` (a "speaks" call). */
+    val speak: Boolean = false,
+) {
 
     interface Listener {
         fun onOpen()
@@ -157,6 +238,10 @@ class LocalLiveSocket(private val api: HermesApi, private val listener: Listener
         fun onTurnCancel(turnId: String)
         fun onStopPlayback()
         fun onClosed(reason: String)
+        /** `response.done` with its status (completed/cancelled/failed); null when absent. */
+        fun onResponseDone(status: String?) {}
+        /** Agent mode: the server's model called a tool the phone owns (contract §3.5). */
+        fun onToolCall(callId: String, name: String, arguments: String) {}
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -190,9 +275,10 @@ class LocalLiveSocket(private val api: HermesApi, private val listener: Listener
 
     suspend fun connect() {
         val ticket = api.mintTicket()
-        val url = api.httpUrl(LocalLiveApi.SOCKET_PATH).newBuilder()
+        val builder = api.httpUrl(LocalLiveApi.SOCKET_PATH).newBuilder()
             .addQueryParameter("ticket", ticket)
-            .build()
+        if (speak) builder.addQueryParameter("mode", "speak")
+        val url = builder.build()
         val req = Request.Builder()
             .url(url)
             .header("X-Conduit-Client", "android")
@@ -209,6 +295,26 @@ class LocalLiveSocket(private val api: HermesApi, private val listener: Listener
     // ------------------------------------------------------------ frames out
 
     fun sendSessionUpdate() = send(LocalLiveApi.sessionUpdate())
+
+    fun sendSpeakSessionUpdate() = send(LocalLiveApi.speakSessionUpdate())
+
+    /** Classic speak request: user item with the words, then response.create to read them back. */
+    fun sendSpeak(text: String) {
+        send(LocalLiveApi.speakItem(text))
+        send(LocalLiveApi.speakResponseCreate())
+    }
+
+    fun sendAgent(instructions: String = LocalLiveApi.AGENT_INSTRUCTIONS, tools: JsonArray = JsonArray(emptyList())) =
+        send(LocalLiveApi.agentConfigure(instructions, tools))
+
+    fun sendToolResult(callId: String, output: String, speak: Boolean = false) {
+        send(buildJsonObject {
+            put("type", "conduit.tool.result")
+            put("call_id", callId)
+            put("output", output.take(16_000))
+            if (speak) put("speak", true)
+        }.toString())
+    }
 
     fun sendReadiness(marker: String) = send(LocalLiveApi.readinessCheck(marker))
 
@@ -272,6 +378,18 @@ class LocalLiveSocket(private val api: HermesApi, private val listener: Listener
                 if (id.isNotEmpty()) listener.onTurnCancel(id)
             }
             "conduit.agent.ready", "conduit.tool.late" -> {}
+            "conduit.tool.call" -> {
+                val callId = obj.str("call_id") ?: return
+                val name = obj.str("name") ?: return
+                if (callId.isEmpty() || name.isEmpty()) return
+                val raw = obj["arguments"]
+                val args = when {
+                    raw is JsonPrimitive && raw.isString -> raw.content
+                    raw != null && raw !is JsonNull -> raw.toString()
+                    else -> "{}"
+                }
+                listener.onToolCall(callId, name, args)
+            }
             // Speech server events (OpenAI Realtime dialect, §3.4/§3.5).
             "session.created" -> {}
             "session.updated" -> listener.onSessionUpdated()
@@ -312,7 +430,9 @@ class LocalLiveSocket(private val api: HermesApi, private val listener: Listener
             "output_audio_buffer.clear", "output_audio_buffer.cleared",
             "response.cancel", "response.cancelled" -> listener.onStopPlayback()
             "response.done" -> {
-                if (obj.obj("response")?.str("status") == "cancelled") listener.onStopPlayback()
+                val status = obj.obj("response")?.str("status")
+                if (status == "cancelled") listener.onStopPlayback()
+                listener.onResponseDone(status)
             }
         }
     }

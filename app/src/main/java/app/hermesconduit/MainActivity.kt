@@ -177,7 +177,7 @@ class MainActivity : ComponentActivity() {
             s.showArtifacts -> { vm.closeArtifacts(); true }
             s.showPages -> { vm.closePages(); true }
             s.showWorkspace -> { vm.closeWorkspace(); true }
-            s.showLocalLive -> { vm.closeLocalLive(); true }
+            s.localLive.show -> { vm.closeLocalLive(); true }
             s.showPulse -> { vm.closePulse(); true }
             s.showTasks -> { vm.closeTasks(); true }
             s.showInbox -> { vm.closeInbox(); true }
@@ -185,7 +185,7 @@ class MainActivity : ComponentActivity() {
             s.rooms.showRooms -> { vm.closeRooms(); true }
             s.botOverviewName != null -> { vm.closeBotOverview(); true }
             s.showBots -> { vm.closeBots(); true }
-            s.showVoice -> { vm.closeVoice(); true }
+            s.voice.show -> { vm.closeVoice(); true }
             s.showProjects -> { vm.closeProjects(); true }
             s.current != null -> { vm.closeSession(); true }
             else -> false

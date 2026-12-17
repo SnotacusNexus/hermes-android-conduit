@@ -57,6 +57,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.ui.text.font.FontFamily
 import app.hermesconduit.ApprovalRequest
@@ -201,7 +202,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showArtifacts -> ArtifactsScreen(state, vm)
                 state.showPages -> PagesScreen(state, vm)
                 state.showWorkspace -> WorkspaceScreen(state, vm)
-                state.showLocalLive -> LocalLiveScreen(state, vm)
+                state.localLive.show -> LocalLiveScreen(state, vm)
                 state.showPulse -> PulseScreen(state, vm)
                 state.showTasks -> TasksScreen(state, vm)
                 state.showInbox -> InboxScreen(state, vm)
@@ -209,7 +210,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.rooms.showRooms -> RoomsScreen(state, vm)
                 state.botOverviewName != null -> BotOverviewScreen(state, vm)
                 state.showBots -> BotsScreen(state, vm)
-                state.showVoice -> VoiceScreen(state, vm)
+                state.voice.show -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
                 // Wide windows (tablet / unfolded foldable): two-pane chats list + chat. Phones keep the stack.
@@ -2268,7 +2269,7 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
             )
         },
     ) { pad ->
-        Column(Modifier.padding(pad).fillMaxSize().padding(16.dp)) {
+        Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
             }
@@ -2291,12 +2292,16 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 }
             }
+            var speakText by remember { mutableStateOf("") }
+            LaunchedEffect(state.voice.transcript) {
+                if (state.voice.transcript.isNotBlank()) speakText = state.voice.transcript
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("Voice mode", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        state.voiceDetails.ifBlank {
-                            when (state.voiceAvailable) {
+                        state.voice.details.ifBlank {
+                            when (state.voice.available) {
                                 true -> "Available on the gateway"
                                 false -> "Not available on the gateway"
                                 null -> "Checking…"
@@ -2307,12 +2312,12 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         maxLines = 3,
                     )
                 }
-                Switch(checked = state.voiceOn, onCheckedChange = { vm.setVoiceOn(it) })
+                Switch(checked = state.voice.on, onCheckedChange = { vm.setVoiceOn(it) })
             }
             Spacer(Modifier.height(8.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("Speak replies (TTS)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                Switch(checked = state.voiceTts, onCheckedChange = { vm.toggleVoiceTts() })
+                Switch(checked = state.voice.tts, onCheckedChange = { vm.toggleVoiceTts() })
             }
             Spacer(Modifier.height(20.dp))
             Text("Transcript", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
@@ -2322,8 +2327,8 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
             ) {
-                val shown = state.voiceTranscript.ifBlank { state.voicePartial }
-                    .ifBlank { if (state.voiceRecording) "Listening…" else "Nothing yet — press Start talking" }
+                val shown = state.voice.transcript.ifBlank { state.voice.partial }
+                    .ifBlank { if (state.voice.recording) "Listening…" else "Nothing yet — press Start talking" }
                 Text(
                     shown,
                     modifier = Modifier.padding(12.dp),
@@ -2332,8 +2337,8 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
             Spacer(Modifier.height(16.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Button(onClick = { vm.voiceRecord(!state.voiceRecording) }) {
-                    Text(if (state.voiceRecording) "⏹ Stop" else "🎤 Start talking")
+                Button(onClick = { vm.voiceRecord(!state.voice.recording) }) {
+                    Text(if (state.voice.recording) "⏹ Stop" else "🎤 Start talking")
                 }
                 Spacer(Modifier.width(8.dp))
                 TextButton(onClick = { vm.clearVoiceTranscript() }) { Text("Clear") }
@@ -2341,9 +2346,77 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
             Spacer(Modifier.height(8.dp))
             Button(
                 onClick = { vm.sendVoiceTranscript() },
-                enabled = state.voiceTranscript.isNotBlank(),
+                enabled = state.voice.transcript.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Send transcript to chat") }
+
+            if ("local-live" in state.capabilities) {
+                Spacer(Modifier.height(20.dp))
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("Read aloud via speech server", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Classic speak socket (?mode=speak): your speech server reads the words back verbatim. " +
+                                "Counts as a speaks call, not a Local Live call.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        OutlinedTextField(
+                            value = speakText,
+                            onValueChange = { speakText = it },
+                            label = { Text("Text to read aloud") },
+                            modifier = Modifier.fillMaxWidth(),
+                            minLines = 2,
+                            maxLines = 4,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Button(
+                                onClick = { vm.speakWithSpeechServer(speakText) },
+                                enabled = speakText.isNotBlank() && !state.voice.speakActive,
+                            ) { Text("Speak") }
+                            Spacer(Modifier.width(8.dp))
+                            if (state.voice.speakActive || state.voice.speakSpeaking) {
+                                OutlinedButton(onClick = { vm.stopVoiceSpeak() }) { Text("Stop") }
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                when {
+                                    state.voice.speakActive -> "Opening…"
+                                    state.voice.speakSpeaking -> "Speaking…"
+                                    else -> ""
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        state.voice.speakError?.let { err ->
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Row {
+                            if (state.voice.transcript.isNotBlank()) {
+                                TextButton(onClick = { speakText = state.voice.transcript }) { Text("Use transcript") }
+                            }
+                            val lastReply = state.messages.lastOrNull {
+                                it.role == "assistant" && !it.streaming && it.text.isNotBlank()
+                            }?.text
+                            if (!lastReply.isNullOrBlank()) {
+                                TextButton(onClick = { speakText = lastReply }) { Text("Use last reply") }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
