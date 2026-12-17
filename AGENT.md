@@ -142,6 +142,9 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   (used by `::preview{file="…"}` WebView); `GET /api/fs/default-cwd` → `{cwd, branch}`; `GET /api/fs/list?path=`
   → `{entries:[{name,path,isDirectory}]}`; `GET /api/fs/read-text?path=` → `{text,binary,truncated,…}`;
   `POST /api/fs/write-text {path, content}` → `{ok:true,byteSize}`. Files browser/editor screens use these.
+- Background survival: `HermesConnectionService` (foreground service, `foregroundServiceType="specialUse"` on API 34 with
+  `FOREGROUND_SERVICE_SPECIAL_USE` permission + property) is started when `connect()` succeeds and stopped on
+  disconnect/close — without it the WS dies in the background with `Broken pipe` after ~1 min.
 - Quick reply: RemoteInput "Reply" → `ReplyReceiver` (broadcast) → `ConduitViewModel.instance.onQuickReply()` directly (a
   background activity start is blocked by BAL: "Indirect notification activity start (trampoline) blocked"). Only works while
   the socket is alive — the WS dies in background after ~1 min ("Broken pipe"), so reliable delivery needs a foreground service.

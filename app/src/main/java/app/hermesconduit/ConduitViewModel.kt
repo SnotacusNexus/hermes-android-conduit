@@ -290,6 +290,22 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearError() = _state.update { it.copy(error = null) }
 
+    private fun startConnectionService() {
+        val ctx = getApplication<Application>()
+        try {
+            ContextCompat.startForegroundService(ctx, Intent(ctx, HermesConnectionService::class.java))
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun stopConnectionService() {
+        val ctx = getApplication<Application>()
+        try {
+            ctx.stopService(Intent(ctx, HermesConnectionService::class.java))
+        } catch (_: Exception) {
+        }
+    }
+
     fun connect() {
         val s = _state.value
         if (s.connecting) return
@@ -318,11 +334,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     client.closed.collect { reason ->
                         if (reason != null && rpc === client) {
                             rpc = null
+                            stopConnectionService()
                             _state.update { it.copy(connected = false, error = reason) }
                         }
                     }
                 }
                 _state.update { it.copy(connected = true, connecting = false) }
+                startConnectionService()
                 launch {
                     try {
                         client.call("client.capabilities", buildJsonObject { put("server_requests", true) })
@@ -339,6 +357,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun disconnect() {
         rpc?.close()
         rpc = null
+        stopConnectionService()
         eventJob?.cancel()
         closedJob?.cancel()
         requestJob?.cancel()
