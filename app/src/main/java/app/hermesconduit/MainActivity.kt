@@ -3,15 +3,22 @@ package app.hermesconduit
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.core.content.IntentCompat
+import androidx.lifecycle.lifecycleScope
 import app.hermesconduit.ui.ConduitApp
 import app.hermesconduit.ui.ShortcutBus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     private val vm: ConduitViewModel by viewModels()
@@ -20,7 +27,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handleShareIntent(intent)
+        if (savedInstanceState == null) handleShareIntent(intent)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -64,11 +71,56 @@ class MainActivity : ComponentActivity() {
             if (!reply.isNullOrBlank()) vm.onQuickReply(reply, sessionId)
             return
         }
-        if (intent.action != Intent.ACTION_SEND) return
-        val type = intent.type ?: return
-        if (!type.startsWith("text/")) return
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-        if (!text.isNullOrBlank()) vm.onShareText(text)
+        if (intent.action != Intent.ACTION_SEND && intent.action != Intent.ACTION_SEND_MULTIPLE) return
+        val type = intent.type
+        val uris: List<Uri> = when (intent.action) {
+            Intent.ACTION_SEND ->
+                listOfNotNull(IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java))
+            Intent.ACTION_SEND_MULTIPLE ->
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.filterNotNull().orEmpty()
+            else -> emptyList()
+        }
+        val extraText = intent.getStringExtra(Intent.EXTRA_TEXT)
+        if (uris.isEmpty()) {
+            if (!extraText.isNullOrBlank()) vm.onShareText(extraText)
+            return
+        }
+        lifecycleScope.launch {
+            val staged = mutableListOf<ShareAttachmentInput>()
+            val failures = mutableListOf<String>()
+            for (uri in uris) {
+                val mime = MediaIntake.mimeOf(this@MainActivity, uri, type)
+                val name = MediaIntake.displayName(this@MainActivity, uri, mime)
+                val bytes = MediaIntake.readBytes(this@MainActivity, uri).getOrElse { e ->
+                    val reason = when (e) {
+                        is AttachmentTooLargeException -> e.message ?: "too large"
+                        is SecurityException -> "permission denied"
+                        else -> e.message ?: "could not read"
+                    }
+                    failures += "$name: $reason"
+                    null
+                } ?: continue
+                if (bytes.isEmpty()) {
+                    failures += "$name: empty file"
+                } else {
+                    staged += ShareAttachmentInput(name, mime, bytes)
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (staged.isNotEmpty()) {
+                    vm.shareAttachments(staged)
+                    if (!extraText.isNullOrBlank()) vm.onShareText(extraText)
+                }
+                if (failures.isNotEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Couldn't attach " + failures.joinToString("; "),
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
     }
 
     /**

@@ -168,6 +168,9 @@ data class ModelChoice(val provider: String, val providerName: String, val model
 
 data class StagedAttachment(val path: String, val mime: String, val name: String, val ref: String? = null)
 
+/** Bytes read from a share-sheet stream, queued until a chat is open and resumed. */
+data class ShareAttachmentInput(val name: String, val mime: String, val bytes: ByteArray)
+
 data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
@@ -804,6 +807,39 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearSharedText() = _state.update { it.copy(sharedText = null) }
 
+    private val pendingShareAttachments = mutableListOf<ShareAttachmentInput>()
+
+    /** Share-sheet files/images: open a fresh chat and stage them once it is resumed. */
+    fun shareAttachments(items: List<ShareAttachmentInput>) {
+        if (items.isEmpty()) return
+        synchronized(pendingShareAttachments) { pendingShareAttachments.addAll(items) }
+        // A fresh shared chat starts clean; don't carry over chips staged in the previous chat.
+        _state.update { it.copy(attachments = emptyList()) }
+        val st = _state.value
+        if (st.connected && rpc != null) {
+            newSession()
+        } else {
+            _state.update { it.copy(pendingNewChat = true) }
+            if (rpc == null && st.baseUrl.isNotBlank() &&
+                (st.password.isNotEmpty() || st.token.isNotBlank()) && !st.connecting
+            ) connect()
+        }
+    }
+
+    private fun drainPendingShareAttachments() {
+        val items = synchronized(pendingShareAttachments) {
+            val copy = pendingShareAttachments.toList()
+            pendingShareAttachments.clear()
+            copy
+        }
+        if (items.isEmpty() || rpc == null || _state.value.current == null) return
+        for (item in items) {
+            val mime = item.mime.ifBlank { "application/octet-stream" }
+            if (mime.startsWith("image/")) attachImage(item.name, mime, item.bytes)
+            else attachFile(item.name, mime, item.bytes)
+        }
+    }
+
     fun setTheme(t: String) {
         store.theme = t
         _state.update { it.copy(theme = t) }
@@ -1057,12 +1093,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 refreshChatExtras()
                 if (!_state.value.botsSupported) loadBotRoster(silent = true)
                 val st = _state.value
-                if (st.current == null) {
+                if (st.pendingNewChat) {
+                    _state.update { it.copy(pendingNewChat = false) }
+                    newSession()
+                } else if (st.current == null) {
                     when {
-                        st.pendingNewChat -> {
-                            _state.update { it.copy(pendingNewChat = false) }
-                            newSession()
-                        }
                         st.sharedText != null -> newSession()
                         store.lastSession.isNotBlank() -> restoreLastSession()
                     }
@@ -1204,6 +1239,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     val method = o.str("method") ?: return@forEach
                     onServerRequest(ServerRequest(id, method, o.obj("params") ?: JsonObject(emptyMap())))
                 }
+                // image.attach_bytes needs a resumed session, so stage share-sheet files only now.
+                if (_state.value.current?.id == row.id) drainPendingShareAttachments()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }

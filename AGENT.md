@@ -920,6 +920,62 @@ clarify / 1003 reply):
   untouched; shared image cache files are not pruned; no swipe-down-to-dismiss or chrome
   auto-hide in the viewer.
 
+## Share-to-Conduit + paste clipboard image as attachment (Android)
+
+- `AndroidManifest.xml`: kept the existing `ACTION_SEND text/plain` filter; added `ACTION_SEND`
+  with `image/*`, `application/pdf`, `*/*` (generic files) and `ACTION_SEND_MULTIPLE` with
+  `image/*` on `MainActivity`.
+- `MediaIntake.kt` (new, package `app.hermesconduit`): `readBytes(ctx, uri, maxBytes = 16 MB)`
+  streams a `content://` URI on `Dispatchers.IO` with a 16 MB cap
+  (`AttachmentTooLargeException`), `mimeOf` prefers `contentResolver.getType`, `displayName`
+  queries `OpenableColumns.DISPLAY_NAME` and appends an image extension when missing. Used by
+  both the share intent intake and the clipboard paste.
+- `MainActivity.kt`: `handleShareIntent` handles `ACTION_SEND` / `ACTION_SEND_MULTIPLE`
+  streams on cold start (`savedInstanceState == null` guard so rotation doesn't re-share) and
+  `onNewIntent`. Reads `IntentCompat.getParcelableExtra/getParcelableArrayListExtra(EXTRA_STREAM)`,
+  resolves mime/name, enforces the size cap, and calls `vm.shareAttachments`; failures are
+  toasted (`Couldn't attach <name>: permission denied / File is too large (max 16 MB) / …`).
+  A non-blank `EXTRA_TEXT` caption still goes to `vm.onShareText`; shares with no stream fall
+  back to the old text-to-composer path.
+- `ConduitViewModel.kt`: added top-level `ShareAttachmentInput(name, mime, bytes)` + a private
+  `pendingShareAttachments` list (no `ConduitUiState` fields — still 237/255 JVM ctor slots,
+  declared 228). `shareAttachments` clears any chips staged in the previous chat, then opens a
+  fresh chat (`newSession()` when connected; otherwise `pendingNewChat = true` + ensure
+  `connect()`, and `loadSessions()` now honours `pendingNewChat` even when a chat is already
+  open). Attachments are drained from `openSession` only after `session.resume` succeeds
+  (`image.attach_bytes` needs a resumed session): `image/*` via `attachImage`, everything else
+  via `attachFile` (`file.attach` data URL → `@file:` ref).
+- `ui/ConduitApp.kt`: paste-clipboard-image. Android `ClipboardManager` is used because Compose's
+  `LocalClipboardManager` only reads text; `clipboardImageUri` inspects `primaryClip` items for
+  a URI with `image/*` mime (or image file extension). A `DisposableEffect` registers
+  `OnPrimaryClipChangedListener` and an `ON_RESUME` lifecycle observer (Android 10+ doesn't
+  notify background apps of clipboard changes). When an image URI is present, a
+  `ContentPaste` icon button appears next to the paperclip and the attach menu gains
+  "Paste image from clipboard"; tapping reads via `MediaIntake.readBytes` (16 MB cap) →
+  `vm.attachImage`, with toasts for `SecurityException`/oversize/empty/unreadable.
+- Verified on the phone (`adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp`): build green, `install -r`,
+  no FATAL in logcat/crash buffer. `cmd package query-activities` shows `app.hermesconduit.MainActivity`
+  for `ACTION_SEND image/png`, `ACTION_SEND application/pdf`, and `ACTION_SEND_MULTIPLE image/png`.
+  Cold-start `ACTION_SEND image/png` from a FileProvider URI opened a new chat and staged a
+  gateway-uploaded chip; cold-start PDF staged `test-2.pdf`; warm image share opened a fresh
+  chat with only the new chip (old chip cleared). Real Chrome share sheet → Hermes Conduit
+  (`image/png` + URL caption) opened a new chat with the uploaded image chip and the URL in the
+  composer draft. Copied an image in Chrome ("Copy image"), returned to Conduit → clipboard
+  paste icon appeared, tap staged an image chip (`upload_…png`). Screenshot
+  `~/.hermes/cache/scratch/share_to_conduit.png`; other captures `share_cold2.png`,
+  `share_cold3.png`, `share_pdf_cold.png`, `paste_offer3.png`, `paste_result.png`,
+  `share_sheet_result.png`.
+- Deferred (not in this slice): the system text-field long-press Paste action is not
+  intercepted when the clipboard holds only an image (Compose `OutlinedTextField` has no paste
+  hook) — the dedicated paste button/menu item is the affordance; bitmap-only clips without a
+  URI are not handled; the attachment chip row still does not wrap (pre-existing — >2 chips
+  can run off-screen); shared files are staged only, not auto-sent (user taps Send), and no
+  upload progress indicator; `ACTION_SEND_MULTIPLE` is filtered only for `image/*` (not PDFs or
+  mixed generic), and multi-URI was not exercised over adb; shared content from `file://` URIs
+  still needs storage permission (real shares use `content://` grants); PDFs are staged as
+  `@file:` references only (no inline PDF preview/render); a share received with no saved
+  credentials waits in `pendingNewChat` until the user connects manually.
+
 ## Waydroid testing notes
 
 - The guest needs a default route in the `eth0` table + DNS when its connectivity service has no

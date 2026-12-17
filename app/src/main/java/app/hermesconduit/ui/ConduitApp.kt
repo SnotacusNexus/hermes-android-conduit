@@ -34,6 +34,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -70,6 +71,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Scaffold
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
@@ -81,6 +83,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -107,7 +110,12 @@ import app.hermesconduit.FsFile
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import app.hermesconduit.BuildConfig
+import app.hermesconduit.AttachmentTooLargeException
+import app.hermesconduit.MediaIntake
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
 import app.hermesconduit.McpServer
@@ -658,6 +666,24 @@ private fun SessionItem(
     }
 }
 
+/** Image URI in the primary clipboard clip (image MIME or image file extension), if any. */
+private fun clipboardImageUri(ctx: Context): Uri? {
+    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return null
+    val clip = cm.primaryClip ?: return null
+    val desc = clip.description
+    for (i in 0 until clip.itemCount) {
+        val uri = clip.getItemAt(i).uri ?: continue
+        val declared = desc.getMimeType(i)
+        val resolved = runCatching { ctx.contentResolver.getType(uri) }.getOrNull()
+        val mime = resolved?.takeIf { it.isNotBlank() } ?: declared.orEmpty()
+        val ext = uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase() ?: ""
+        if (mime.startsWith("image/") || desc.hasMimeType("image/*") ||
+            ext in setOf("png", "jpg", "jpeg", "gif", "webp", "bmp", "heic", "heif")
+        ) return uri
+    }
+    return null
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
@@ -721,6 +747,50 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         if (t.isNotEmpty()) {
             vm.sendPrompt(t)
             draft = ""
+        }
+    }
+    // Clipboard image paste: Android ClipboardManager exposes the image URI (Compose's
+    // LocalClipboardManager only carries text). Listener refreshes the offered paste button.
+    val clipImageUriState = remember { mutableStateOf<Uri?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(ctx, lifecycleOwner) {
+        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val listener = android.content.ClipboardManager.OnPrimaryClipChangedListener {
+            main.post { clipImageUriState.value = clipboardImageUri(ctx) }
+        }
+        cm?.addPrimaryClipChangedListener(listener)
+        // Background clipboard changes aren't delivered to the listener; refresh when we return.
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) clipImageUriState.value = clipboardImageUri(ctx)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        clipImageUriState.value = clipboardImageUri(ctx)
+        onDispose {
+            cm?.removePrimaryClipChangedListener(listener)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    val pasteClipboardImage: () -> Unit = {
+        val uri = clipImageUriState.value
+        if (uri == null) {
+            Toast.makeText(ctx, "Clipboard has no image", Toast.LENGTH_SHORT).show()
+        } else {
+            val mime = MediaIntake.mimeOf(ctx, uri, "image/*").let { if (it.startsWith("image/")) it else "image/jpeg" }
+            val name = MediaIntake.displayName(ctx, uri, mime)
+            scope.launch {
+                MediaIntake.readBytes(ctx, uri).onSuccess { bytes ->
+                    if (bytes.isNotEmpty()) vm.attachImage(name, mime, bytes)
+                    else Toast.makeText(ctx, "Clipboard image is empty", Toast.LENGTH_SHORT).show()
+                }.onFailure { e ->
+                    val msg = when (e) {
+                        is SecurityException -> "Clipboard image access denied"
+                        is AttachmentTooLargeException -> e.message ?: "Clipboard image is too large"
+                        else -> e.message ?: "Couldn't read clipboard image"
+                    }
+                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
     LaunchedEffect(state.sharedText) {
@@ -959,7 +1029,10 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     Icon(Icons.Filled.Mic, contentDescription = "Voice")
                 }
                 Box {
-                    IconButton(onClick = { attachMenu = true }) {
+                    IconButton(onClick = {
+                        clipImageUriState.value = clipboardImageUri(ctx)
+                        attachMenu = true
+                    }) {
                         Icon(Icons.Filled.AttachFile, contentDescription = "Attach")
                     }
                     DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
@@ -977,6 +1050,17 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         )
                         DropdownMenuItem(text = { Text("Audio") }, onClick = { attachMenu = false; pickFile.launch(arrayOf("audio/*")) })
                         DropdownMenuItem(text = { Text("File") }, onClick = { attachMenu = false; pickFile.launch(arrayOf("*/*")) })
+                        if (clipImageUriState.value != null) {
+                            DropdownMenuItem(
+                                text = { Text("Paste image from clipboard") },
+                                onClick = { attachMenu = false; pasteClipboardImage() },
+                            )
+                        }
+                    }
+                }
+                if (clipImageUriState.value != null) {
+                    IconButton(onClick = { pasteClipboardImage() }) {
+                        Icon(Icons.Filled.ContentPaste, contentDescription = "Paste image")
                     }
                 }
                 OutlinedTextField(
