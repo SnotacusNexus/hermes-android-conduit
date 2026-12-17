@@ -157,6 +157,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showPages -> PagesScreen(state, vm)
                 state.showWorkspace -> WorkspaceScreen(state, vm)
                 state.showLocalLive -> LocalLiveScreen(state, vm)
+                state.showPulse -> PulseScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
@@ -335,6 +336,13 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 onClick = { menu = false; vm.openLocalLive() },
                             )
                         }
+                        if ("pulse" in state.capabilities && "pulse_feed" in state.capabilities) {
+                            val unseen = state.pulseFeed?.unseen ?: 0
+                            DropdownMenuItem(
+                                text = { Text(if (unseen > 0) "Pulse ($unseen new)" else "Pulse") },
+                                onClick = { menu = false; vm.openPulse() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Settings") },
                             onClick = { menu = false; vm.openSettings() },
@@ -383,7 +391,9 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 placeholder = { Text("Search chats") },
                 singleLine = true,
             )
-            val shown = if (query.isBlank()) state.sessions else state.sessions.filter {
+            val homeChatId = state.pulseFeed?.homeChatId ?: ""
+            val visible = if (homeChatId.isNotBlank()) state.sessions.filter { it.id != homeChatId } else state.sessions
+            val shown = if (query.isBlank()) visible else visible.filter {
                 it.title.contains(query, ignoreCase = true) || it.preview.contains(query, ignoreCase = true)
             }
             if (state.loadingSessions && state.sessions.isEmpty()) {
@@ -600,6 +610,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         state.sharedText?.let { t ->
             draft = t
             vm.clearSharedText()
+        }
+    }
+    LaunchedEffect(state.pendingDraft) {
+        state.pendingDraft?.let { t ->
+            draft = t
+            vm.clearPendingDraft()
         }
     }
     val listState = rememberLazyListState()

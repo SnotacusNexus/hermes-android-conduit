@@ -32,6 +32,13 @@ import app.hermesconduit.model.MutedChat
 import app.hermesconduit.model.PageMeta
 import app.hermesconduit.model.PageSummary
 import app.hermesconduit.model.Prediction
+import app.hermesconduit.model.PulseCard
+import app.hermesconduit.model.PulseFeed
+import app.hermesconduit.model.PulseLearned
+import app.hermesconduit.model.PulseLeftOut
+import app.hermesconduit.model.PulseMemoryItem
+import app.hermesconduit.model.PulseResult
+import app.hermesconduit.model.PulseState
 import app.hermesconduit.model.ReplySpeed
 import app.hermesconduit.model.ResolveResult
 import app.hermesconduit.model.ReviewChangeSet
@@ -68,6 +75,7 @@ import app.hermesconduit.net.UpdateRelease
 import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
+import app.hermesconduit.net.PulseClient
 import app.hermesconduit.net.LocalLiveApi
 import app.hermesconduit.net.LocalLiveSocket
 import app.hermesconduit.net.PluginTerminalSocket
@@ -181,6 +189,20 @@ data class LocalLiveLine(
     val role: String,
     val text: String,
     val streaming: Boolean = false,
+)
+
+/**
+ * The ~6 s undo bar after a Pulse action (Done, Not now, brief-line mark, proposal Add).
+ * [kind] picks the reversing call: done → done:false, dismiss → dismissed:false,
+ * brief → brief_line mark:null, proposal → /pulse/proposals/{proposalId}/undo.
+ */
+data class PulseUndo(
+    val message: String,
+    val kind: String,
+    val cardId: Int,
+    val proposalId: Int? = null,
+    val itemId: Int? = null,
+    val mark: String? = null,
 )
 
 data class SessionStats(
@@ -359,6 +381,21 @@ data class ConduitUiState(
     val localLiveError: String? = null,
     val localLivePartial: String = "",
     val localLiveTranscript: List<LocalLiveLine> = emptyList(),
+    // ---- Pulse (docs/CONTRACT_PULSE.md) ----
+    val showPulse: Boolean = false,
+    val pulseFeed: PulseFeed? = null,
+    val pulseFeedLoading: Boolean = false,
+    val pulseState: PulseState? = null,
+    val pulseStateLoading: Boolean = false,
+    val pulseLearned: PulseLearned? = null,
+    val pulseLeftOut: List<PulseLeftOut> = emptyList(),
+    val pulseMemory: List<PulseMemoryItem> = emptyList(),
+    val pulseMemoryLoading: Boolean = false,
+    val pulseBusy: Boolean = false,
+    val pulseError: String? = null,
+    val pulseUndo: PulseUndo? = null,
+    /** Text Do it / Ask (or share) leaves in the chat composer; ChatScreen consumes it once. */
+    val pendingDraft: String? = null,
     // ---- in-app update (download portal) ----
     val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
@@ -577,6 +614,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     private var rpc: HermesRpc? = null
     private var api: HermesApi? = null
+    private var pulse: PulseClient? = null
+    private var pulsePollJob: Job? = null
+    private var pulseSeenMarked: Boolean = false
     private var extras: ConduitExtras? = null
     private var surfaces: ConduitSurfaces? = null
     private var terminalSocket: PluginTerminalSocket? = null
@@ -664,6 +704,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val extrasClient = ConduitExtras(api)
                 extras = extrasClient
                 surfaces = ConduitSurfaces(api, extrasClient)
+                pulse = PulseClient(api, extrasClient)
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client
@@ -713,8 +754,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         rpc?.close()
         rpc = null
         stopLivePolling()
+        stopPulsePolling()
         extras = null
         surfaces = null
+        pulse = null
         terminalSocket?.close()
         terminalSocket = null
         stopConnectionService()
@@ -733,6 +776,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 showPluginTerminals = false, pluginTerminal = null, pluginTerminalOutput = "",
                 showLocalLive = false, localLiveConnected = false, localLiveReady = false,
                 showVoice = false,
+                showPulse = false, pulseFeed = null, pulseState = null, pulseLearned = null,
+                pulseLeftOut = emptyList(), pulseMemory = emptyList(), pulseError = null,
+                pulseUndo = null, pulseBusy = false, pendingDraft = null,
                 pagePreview = null, mediaDataUrl = null, wsFile = null, wsGitDiff = null,
             )
         }
@@ -3157,6 +3203,410 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             val existing = st.messages.lastOrNull()
             if (existing != null && existing.streaming) st
             else st.copy(messages = st.messages + ChatMessage("s-" + UUID.randomUUID(), "assistant", "", streaming = true))
+        }
+    }
+
+    // ======================================================================
+    // Pulse (docs/CONTRACT_PULSE.md): feed cards + actions, learned / left out / memory,
+    // and the host on/off toggle. Every route is capability-gated in PulseClient and every
+    // response/refusal is parsed defensively; a missing plugin leaves the screen unavailable.
+    // ======================================================================
+
+    fun pulseCapable(cap: String = "pulse_feed"): Boolean = pulse?.has(cap) == true
+
+    fun openPulse() {
+        _state.update { it.copy(showPulse = true, pulseError = null) }
+        pulseSeenMarked = false
+        loadPulseFeed(showLoading = true)
+        loadPulseState()
+        loadPulseLearned()
+        loadPulseLeftOut()
+        loadPulseMemory()
+        startPulsePolling()
+    }
+
+    fun closePulse() {
+        stopPulsePolling()
+        _state.update { it.copy(showPulse = false, pulseUndo = null) }
+    }
+
+    /** Poll GET /pulse/feed every 60 s while the Pulse screen is visible and the app is in front. */
+    private fun startPulsePolling() {
+        pulsePollJob?.cancel()
+        pulsePollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(60_000)
+                val st = _state.value
+                if (!st.showPulse || !st.connected) break
+                if (!inForeground) continue
+                if (st.current != null) break
+                loadPulseFeed()
+            }
+        }
+    }
+
+    private fun stopPulsePolling() {
+        pulsePollJob?.cancel()
+        pulsePollJob = null
+    }
+
+    fun refreshPulse() {
+        loadPulseFeed()
+        loadPulseState()
+        loadPulseLearned()
+        loadPulseLeftOut()
+        loadPulseMemory()
+    }
+
+    fun clearPulseError() = _state.update { it.copy(pulseError = null) }
+
+    fun clearPulseUndo() = _state.update { it.copy(pulseUndo = null) }
+
+    fun clearPendingDraft() = _state.update { it.copy(pendingDraft = null) }
+
+    fun loadPulseState() {
+        val p = pulse ?: return
+        if (!p.has("pulse")) return
+        viewModelScope.launch {
+            _state.update { it.copy(pulseStateLoading = true) }
+            when (val r = p.state()) {
+                is PulseResult.Ok -> _state.update { it.copy(pulseState = r.value, pulseStateLoading = false) }
+                else -> _state.update { it.copy(pulseStateLoading = false, pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun loadPulseFeed(showLoading: Boolean = false) {
+        val p = pulse ?: return
+        if (!p.has("pulse_feed")) return
+        val proposals = p.has("pulse_proposals")
+        val looks = p.has("pulse_looks")
+        viewModelScope.launch {
+            if (showLoading) _state.update { it.copy(pulseFeedLoading = true) }
+            when (val r = p.feed(proposals, looks)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseFeed = r.value, pulseFeedLoading = false) }
+                    val cur = _state.value
+                    // Mark every shown card seen once per visit when there are unseen cards.
+                    if (r.value.unseen > 0 && !pulseSeenMarked && cur.showPulse) {
+                        pulseSeenMarked = true
+                        viewModelScope.launch {
+                            p.markSeen(null, proposals)
+                            loadPulseFeed()
+                        }
+                    }
+                }
+                else -> _state.update { it.copy(pulseFeedLoading = false, pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseRate(card: PulseCard, up: Boolean, reason: String? = null) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.rate(card.id, up, reason)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseError = null, pulseUndo = null) }
+                    loadPulseFeed()
+                    loadPulseLearned()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseDone(card: PulseCard, done: Boolean = true) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.done(card.id, done)) {
+                is PulseResult.Ok -> {
+                    _state.update {
+                        it.copy(
+                            pulseError = null,
+                            pulseUndo = if (done) PulseUndo("Done", "done", card.id) else null,
+                        )
+                    }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseDismiss(card: PulseCard, until: String? = null, dismissed: Boolean = true) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.dismiss(card.id, dismissed, until)) {
+                is PulseResult.Ok -> {
+                    val msg = when {
+                        !dismissed -> "Put back"
+                        until == "half_hour" -> "Put off for 30 minutes. It comes back as new then."
+                        until == "later_today" -> "Put off until later today. It comes back as new then."
+                        until == "tomorrow" -> "Put off until tomorrow. It comes back as new then."
+                        until == "next_week" -> "Put off until next week. It comes back as new then."
+                        else -> "Put away for good"
+                    }
+                    _state.update {
+                        it.copy(
+                            pulseError = null,
+                            pulseUndo = if (dismissed) PulseUndo(msg, "dismiss", card.id) else null,
+                        )
+                    }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseBriefLine(card: PulseCard, item: Int, mark: String?) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.briefLine(card.id, item, mark)) {
+                is PulseResult.Ok -> {
+                    val msg = if (mark == "done") "Done" else "Kept out of the brief for a week"
+                    _state.update {
+                        it.copy(
+                            pulseError = null,
+                            pulseUndo = if (mark != null)
+                                PulseUndo(msg, "brief", card.id, itemId = item, mark = mark)
+                            else null,
+                        )
+                    }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseProposal(proposalId: Int, action: String) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.proposalAction(proposalId, action)) {
+                is PulseResult.Ok -> {
+                    val msg = when (action) {
+                        "add" -> "Added — Undo to take it back"
+                        "dismiss" -> "Set aside"
+                        else -> "Removed"
+                    }
+                    _state.update {
+                        it.copy(
+                            pulseError = null,
+                            pulseUndo = if (action == "add")
+                                PulseUndo(msg, "proposal", 0, proposalId = proposalId)
+                            else null,
+                        )
+                    }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    /** Reverses the last Pulse action shown in the undo bar (~6 s window, UI clears it). */
+    fun undoPulseAction() {
+        val u = _state.value.pulseUndo ?: return
+        val p = pulse ?: return
+        _state.update { it.copy(pulseUndo = null) }
+        viewModelScope.launch {
+            val r: PulseResult<*>? = when (u.kind) {
+                "done" -> p.done(u.cardId, false)
+                "dismiss" -> p.dismiss(u.cardId, false)
+                "brief" -> u.itemId?.let { p.briefLine(u.cardId, it, null) }
+                "proposal" -> u.proposalId?.let { p.proposalAction(it, "undo") }
+                else -> null
+            }
+            if (r == null) return@launch
+            if (r is PulseResult.Ok) {
+                _state.update { it.copy(pulseError = null) }
+                loadPulseFeed()
+            } else {
+                _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    /** Open a card's chat from the Pulse screen (the "Open chat" link; no /pulse/acted call). */
+    fun pulseChatLink(card: PulseCard) {
+        if (card.chatId.isEmpty()) return
+        val row = _state.value.sessions.firstOrNull { it.id == card.chatId }
+            ?: SessionRow(id = card.chatId, title = card.chatTitle.ifBlank { "Chat" })
+        stopPulsePolling()
+        _state.update { it.copy(showPulse = false, pulseUndo = null) }
+        openSession(row)
+    }
+
+    /**
+     * Do it / Ask: open the card's chat (or a new one) with the reminder text left in the composer,
+     * then tell the host via POST /pulse/acted. [words] overrides the default actionMessage (Ask).
+     */
+    fun pulseDoIt(card: PulseCard, words: String? = null) {
+        val p = pulse ?: return
+        val caps = _state.value.capabilities
+        val text = words ?: card.actionMessage
+        val hasOwn = card.chatId.isNotEmpty() && card.kanbanTask == null
+        val elsewhere = card.doItElsewhere != null && "pulse_do_it_elsewhere" in caps
+        val like = card.doItLike?.takeIf { "pulse_do_it_like" in caps }
+        val openOwn = hasOwn && (!elsewhere || like?.route == "own")
+        if (openOwn) {
+            val row = _state.value.sessions.firstOrNull { it.id == card.chatId }
+                ?: SessionRow(id = card.chatId, title = card.chatTitle.ifBlank { "Chat" })
+            stopPulsePolling()
+            _state.update { it.copy(showPulse = false, pulseUndo = null, pendingDraft = text) }
+            openSession(row)
+            viewModelScope.launch {
+                val r = p.acted(card.id)
+                if (r !is PulseResult.Ok) _state.update { it.copy(pulseError = r.errorText) }
+            }
+            return
+        }
+        // Another chat: a new chat with the reminder and where it came from. A Bot Chat in
+        // another profile can't be resolved from the feed on this build, so it falls back to a
+        // new chat and reports `new_chat` when the card's own chat was passed over.
+        val newText = if (hasOwn) text + "\n\n" + card.cameFromLine else text
+        stopPulsePolling()
+        _state.update { it.copy(showPulse = false, pulseUndo = null, pendingDraft = newText) }
+        newSession()
+        viewModelScope.launch {
+            val r = p.acted(card.id, newChat = hasOwn && "pulse_do_it_elsewhere" in caps)
+            if (r !is PulseResult.Ok) _state.update { it.copy(pulseError = r.errorText) }
+        }
+    }
+
+    /** PUT /pulse with a settings subset; replaces state from the PUT response (single source of truth). */
+    fun pulseUpdate(body: kotlinx.serialization.json.JsonObject) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(pulseBusy = true, pulseError = null) }
+            when (val r = p.updateState(body)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseState = r.value, pulseBusy = false) }
+                    loadPulseFeed()
+                    loadPulseLearned()
+                }
+                else -> _state.update { it.copy(pulseBusy = false, pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseSetEnabled(on: Boolean) {
+        pulseUpdate(buildJsonObject { put("enabled", on) })
+    }
+
+    fun pulseSendReport() {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.report()) {
+                is PulseResult.Ok -> _state.update { it.copy(pulseError = null, pulseUndo = PulseUndo("Report asked for", "none", 0)) }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun loadPulseLearned() {
+        val p = pulse ?: return
+        if (!p.has("pulse_feed")) return
+        viewModelScope.launch {
+            val r = p.learned()
+            if (r is PulseResult.Ok) _state.update { it.copy(pulseLearned = r.value) }
+        }
+    }
+
+    fun pulseUndoLesson(id: Int) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.undoLesson(id)) {
+                is PulseResult.Ok -> _state.update { it.copy(pulseLearned = r.value, pulseError = null) }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseResetLearned(scope: String, value: String) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.resetLearned(scope, value)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseLearned = r.value, pulseError = null) }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseSetLevel(kind: String, level: String) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.setLevel(kind, level)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseLearned = r.value, pulseError = null) }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun loadPulseLeftOut() {
+        val p = pulse ?: return
+        if (!p.has("pulse_explains")) return
+        viewModelScope.launch {
+            val r = p.leftOut()
+            if (r is PulseResult.Ok) _state.update { it.copy(pulseLeftOut = r.value) }
+        }
+    }
+
+    fun pulseBringUp(id: Int) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.bringUp(id)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseError = null) }
+                    loadPulseFeed()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun loadPulseMemory() {
+        val p = pulse ?: return
+        if (!p.has("pulse")) return
+        viewModelScope.launch {
+            _state.update { it.copy(pulseMemoryLoading = true) }
+            when (val r = p.memory()) {
+                is PulseResult.Ok -> _state.update { it.copy(pulseMemory = r.value, pulseMemoryLoading = false) }
+                else -> _state.update { it.copy(pulseMemoryLoading = false, pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseForget(id: Int) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.forget(id)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseError = null) }
+                    loadPulseMemory()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
+        }
+    }
+
+    fun pulseAsk(what: String, at: Double? = null) {
+        val p = pulse ?: return
+        viewModelScope.launch {
+            when (val r = p.ask(what, at)) {
+                is PulseResult.Ok -> {
+                    _state.update { it.copy(pulseError = null, pulseUndo = null) }
+                    loadPulseMemory()
+                }
+                else -> _state.update { it.copy(pulseError = r.errorText) }
+            }
         }
     }
 

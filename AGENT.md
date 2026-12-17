@@ -323,6 +323,79 @@ Contract: `docs/CONTRACT_VOICE.md` §3.5 (Local Live), §6 (relay), §7 (Android
   path (mic capture/playback) is untested on-device over adb by design; socket handshake was only
   exercised through the status screen.
 
+## conduit_push Pulse (Android)
+
+Contract: `docs/CONTRACT_PULSE.md` (all 24 Pulse routes, card/feed shape, derived client states,
+action rules, capability map). Pulse is reachable from the chats overflow menu ("Pulse", badge
+with unseen count) only when both `pulse` and `pulse_feed` are in the probed capabilities; the
+screen renders an "unavailable" card instead of crashing when a cap is missing.
+
+- `model/Pulse.kt`: defensive parsers + types for `PulseState` (requires boolean `enabled`),
+  `PulseCard` (id required; look / proposal / learned / do_it_like parsed nullable),
+  `PulseFeed`, `PulseProposal` (unknown state → null), `PulseLook`/`PulseLookAction` (at most 2,
+  unique `does`, ask/open/draft values validated; brief lines paired with `today_items` +
+  `line_marks`), `PulseLearned` (`lessons`, `levels`, `preferences`), `PulseLeftOut`,
+  `PulseMemoryItem` (id + text required), `PulseRefusal` (iOS wording table + `note` fallback),
+  `PulseResult` (Ok / Refused / Failed). iOS derived-state rules mirrored as Kotlin helpers:
+  `isCleared`, `isHeld`, `isInProgress`, `isResting`, `isAwayForWrongTime`, `isRatable`,
+  `canBeDone`, `doneAllowed(caps)`, `isActionable`, `actionAllowed(caps)`, `showsWhy(caps)`,
+  `actionMessage`, `cameFromLine`, `lookedText`, `backText`, `restChoices(caps, night, briefTime)`,
+  `canPutAwayForGood(caps)`, `heading`/`displayTitle`; `PulseRest.choices` mirrors iOS
+  (night / brief-time aware, `half_hour` only with `pulse_half_hour`), `pulseDownReasons(caps)`
+  drops `wrong_time` without `pulse_hours`.
+- `net/PulseClient.kt`: capability-gated REST client over `HermesApi` (20 s timeouts on
+  state/feed/learned/left_out/bring_up, 15 s on actions). Unlike `ConduitExtras`, calls return
+  `PulseResult` so 400/409 `{"detail":{"code","note"}}` refusals reach the UI with the iOS wording;
+  missing cap → `Failed("… (cap missing)")`. Routes: GET/PUT `/pulse`, POST `/pulse/report`,
+  GET `/pulse/memory` (+`kind`), POST `/pulse/memory/forget`, POST `/pulse/asks`,
+  GET `/pulse/feed?proposals=1&looks=1`, POST `/pulse/feed/seen`, `/pulse/rate`, `/pulse/done`,
+  `/pulse/dismiss`, `/pulse/brief_line`, `/pulse/acted`, `/pulse/proposals/{id}/add|dismiss|undo`,
+  GET `/pulse/learned`, POST `/pulse/learned/undo`, `/pulse/learned/reset`, GET `/pulse/left_out`,
+  POST `/pulse/left_out/bring_up`, PUT `/pulse/levels`.
+- `ConduitViewModel.kt`: state `showPulse`, `pulseFeed`, `pulseState`, `pulseLearned`,
+  `pulseLeftOut`, `pulseMemory`, `pulseError`, `pulseUndo`, `pulseBusy`, `pendingDraft`
+  (`ChatScreen` consumes it into the composer once, like `sharedText`). `openPulse()` loads
+  feed/state/learned/left_out/memory and starts a 60 s poll job that stops when the screen closes,
+  a chat opens, the app is backgrounded (`inForeground` false skips fetches) or on disconnect.
+  Feed is refetched after every action; the first feed with `unseen > 0` in a visit POSTs
+  `/pulse/feed/seen {"ids":null,"proposals":true}` once. Actions: `pulseRate`, `pulseDone`,
+  `pulseDismiss(until?)`, `pulseBriefLine(mark: done|rest|null)`, `pulseProposal(id, add|dismiss|undo)`,
+  `pulseDoIt(card, words?)` (opens the card's chat or a new chat, prefills `actionMessage` /
+  Ask `say` (+ `cameFromLine` in another chat), then POSTs `/pulse/acted` with `new_chat:true`
+  when the card's own chat was passed over), `pulseChatLink`, `pulseUpdate(json)`/`pulseSetEnabled`,
+  `pulseSendReport`, `pulseUndoLesson`, `pulseResetLearned`, `pulseSetLevel`, `pulseBringUp`,
+  `pulseForget`, `pulseAsk`; `undoPulseAction()` reverses the ~6 s undo bar (Done, Not now,
+  brief-line mark, proposal Add → `/undo`).
+- `ui/Pulse.kt`: `PulseScreen` with tabs Feed / Learned / Left out / Memory / Settings. Feed tab:
+  "N new" + quiet + trouble header, cards (heading, new / held labels, title/quote/news, look
+  line/detail + generic facts, brief sections with per-line Done/Not now/Undo on `item` lines,
+  proposal line + state + Add/Not now/Undo, in-progress / cleared / resting labels, timestamps),
+  action row gated per §3 capability table (Done / Undo done, Not now menu with rest choices +
+  "Don't bring it back" when the card has no Done, 👍/👎 with down-reason dialog, Why? expander
+  with why/learned/looked/back, Do it, look Ask / Open / Draft(copy), Open chat), cleared cards
+  collapsed behind "Done and cleared (N)". Learned tab: level pickers (followup/deadline/next →
+  push/screen/brief/off), lessons with Undo, preference lines, Reset everything (confirm, gated
+  `pulse_explains`). Left out tab: entries + Bring it up. Memory tab: Ask field (`pulse_asks`) +
+  items with Forget. Settings tab: `pulseState` summary, enabled Switch (PUT `enabled`), host/
+  home problems, next report, Send a report now when enabled. Error banner shows refusals;
+  undo bar auto-clears after 6 s.
+- `ui/ConduitApp.kt`: overflow entry gated on `pulse` + `pulse_feed`, router branch
+  `showPulse -> PulseScreen`, `pendingDraft` consumed by ChatScreen, chats list hides the known
+  Pulse home chat (`feed.homeChatId`).
+- Deferred (not in this slice): Pulse settings beyond on/off (report times, brief time, quiet,
+  night hours, memory/follow-up budgets, model picker, backfill estimate/start/pause/cancel,
+  profile exclusions, where/look_first/spots/private toggles, note editing — `PUT /pulse` keys
+  are all supported by `pulseUpdate`, only the UI is absent); `/pulse/followups` list;
+  Do it's Bot Chat target (`do_it_like.route:"bot"` falls back to a new chat; another profile's
+  chat can't be opened from the default-profile gateway); proposal phone changes
+  (`change_id`/`undo_id` are not applied to a phone calendar/reminders store — Add/Undo still
+  call the host and show the returned state); Kanban task deep link (shown as text only);
+  `pulse-more-shapes` (`number`/`waiting`/`found` looks render as generic key/value facts, not
+  advertised); per-preference reset buttons (reset-everything works); brief-line marks update
+  only after the feed refresh; no "held for next brief" grouping section — held cards stay in
+  the open list with a "Held for the brief" tag; `POST /pulse/backfill` and `POST /pulse/asks`
+  with a chosen time are not wired in the UI.
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response
