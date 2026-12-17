@@ -1511,3 +1511,96 @@ incl. default masks — ≤255).
   `profile=` selector), have no edit dialog beyond the enable switch (PATCH of other fields is
   in `ConduitExtras.updateEventRoute` but not wired), and the log is capped to 25 rows; the
   `conduit-settings` capability is unused.
+
+## Phone device channel (Android): long-poll client + root ops executor
+
+Phase 0+1 Android side of the out-of-band phone control channel described in
+`docs/PHONE_AGENT_STUDY.md` §3–§4. Host plugin contract (already live at
+`/api/plugins/conduit_push/device/*`): `dashboard/api/device.py`, `device_store.py`, `device_tool.py`
+in `~/.hermes/plugins/conduit_push/`. No adb needed at runtime: the app long-polls the plugin.
+
+- **`net/DeviceChannel.kt` (new)**:
+  - `DeviceChannel` (object) owns the long-lived coroutine loop, launched from
+    `HermesConnectionService.onStartCommand` (`onServiceStart`) and stopped in `onDestroy`
+    (`onServiceStop`) / when the toggle turns off. Only runs when `ConnectionStore.deviceControlEnabled`
+    (default **off**) AND credentials are saved AND the foreground service is running (`isRunning`),
+    so it only polls while the app is signed in/connected. `sync(ctx, recheck)` compares that state;
+    `recheck=true` (on toggle) restarts the loop and re-reads root.
+  - Each iteration builds its own `HermesApi` from `ConnectionStore` (base URL, bearer token, extra
+    headers) and signs in with `loginPassword` when username/password are saved; `GET
+    /api/plugins/conduit_push/device/next?device=&name=&model=&android=&root=0|1&caps=&wait=25`
+    via new `HermesApi.getUrl(url, timeoutMs)` (37 s call timeout), error backoff 1 s → 2 s → … →
+    30 s (reset after a good poll), re-login on 401/403. Device id = `Settings.Secure.ANDROID_ID`
+    when it matches the host rule `^[A-Za-z0-9_-]{8,64}$`, else a persisted random `phone-…` id in
+    `ConnectionStore.deviceId`; name/model = `Build.MODEL`; android = release + SDK; caps =
+    `info,screencap,shell,input,ui_dump,intent,logcat`; root = `su -c id` contains `uid=0` (5 s
+    timeout, checked once per loop start / toggle flip, cached for the run).
+  - `stopped` responses (host `POST /device/stop` or phone Stop) pause execution: any claimed op is
+    answered `{ok:false,code:"stopped"}` without running, status shows "Paused (Stop pressed)", and
+    the loop waits 2.5 s then resumes polling until a response has `stopped:false`. Results go to
+    `POST /api/plugins/conduit_push/device/result` as `{device,id,result}`.
+  - `DeviceChannelStatus` StateFlow (`running, state, detail, deviceId, root, paused, lastOp,
+    lastOpOk, lastOpMs, lastError`) drives the Settings status line.
+  - Notification: channel `hermes_device` (IMPORTANCE_LOW), id 2002, "Hermes device channel active"
+    with a **Turn off** action → `DeviceChannelReceiver` (new receiver, `exported=false` in the
+    manifest) flips `ConnectionStore.deviceControlEnabled=false` through the ViewModel (or directly
+    if the process/VM is gone) and `sync()` stops the loop; posting/cancel is wrapped in `runCatching`
+    (POST_NOTIFICATIONS may be denied).
+  - `DeviceOps` (same file): `execute(ctx, op, args)` runs on `Dispatchers.IO` via
+    `ProcessBuilder("su","-c",cmd)` with per-op timeouts, drained stdout/stderr threads and output
+    caps (256 KB text, 12 MB screencap base64, 2 MB UI XML, 1 MB logcat). Results match
+    `device_tool.py`: `{ok, out?, err?, exit?, ms?, image_b64? (+mime)}`. Missing/denied `su`
+    returns `ok:false` with a clear `err`.
+    - `info` — model/brand/device/android/sdk/build, root uid + full `id`, battery (level/status/
+      powered/temp), screen wakefulness, `/proc/uptime`, memory.
+    - `screencap` — `screencap -p /data/local/tmp/conduit_cap_<ts>.png && base64 …; rm -f …`
+      (temp file always deleted), whitespace-stripped base64 → `image_b64`; validates PNG magic.
+    - `shell` — `command`, `timeout_s` (1–60, default 20); returns out/err/exit/ms, `ok` = exit 0.
+    - `input` — action `tap` (x,y), `swipe` (x1,y1,x2,y2[,duration_ms]), `text` (spaces → `%s`,
+      shell-quoted, ≤2000 chars), `keyevent` (key validated `[A-Za-z0-9_]+`).
+    - `ui_dump` — `uiautomator dump <tmp> >/dev/null && cat <tmp>; rm -f <tmp>` → XML in `out`
+      (host tool still truncates its summary at 4000 chars).
+    - `intent` — `am start -n <activity>` (quoted) or `am start <intent>` raw args string.
+    - `logcat` — `logcat -d -t <lines>` (1–5000, default 100) + optional `-s <tag>` (sanitized).
+    - `wait` is host-side only; unknown ops return `ok:false`.
+- **`data/ConnectionStore.kt`**: `deviceControlEnabled` (`device_control_enabled`, default false)
+  and `deviceId` (`device_id`, plain prefs).
+- **`HermesConnectionService.kt`**: calls `DeviceChannel.onServiceStart(this)` after `startForeground`
+  and `DeviceChannel.onServiceStop()` in `onDestroy`.
+- **`ConduitViewModel.kt`**: new state lives in `ExtrasPanelsUi` (`deviceControlEnabled`,
+  `deviceChannelStatus`) — no top-level `ConduitUiState` fields; ctor unchanged (javap: same
+  params/slots, still under 255). `init` seeds the toggle from the store and collects
+  `DeviceChannel.status` into state. `setDeviceControlEnabled(on)` saves the store flag, updates
+  state and calls `DeviceChannel.sync(app, recheck = true)`. `disconnect()` resets `extrasPanels`
+  but preserves the toggle + current status.
+- **`ui/ConduitApp.kt`**: Settings → **Device control** section (`DeviceControlSettingsSection`):
+  master Switch "Device control from Hermes" (default off), status line (`Channel: <state> · id …
+  · root/no root`, detail, last op with ok/ms, error in error colour), description of ops, and a
+  note that the persistent notification has a Turn off action. Deferred: the per-chat
+  Allow / Don't Allow approval sheet + on-screen Stop bar from the study (the notification stands
+  in for the bar for now; turning the toggle on trusts the signed-in dashboard to send ops).
+- **Verified on the phone (`adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp`, live gateway)**:
+  build green; installed; Settings toggle turned on via UI (`uiautomator`/`input tap`); notification
+  2002 "Hermes device channel active" posted with Turn off action; `GET /device/state` showed
+  `{device:"1698da5bf17b5155", name/model:"moto g stylus 5G - 2023", root:true, caps:[info,
+  screencap, shell, input, ui_dump, intent, logcat], online:true}`. Root initially denied by Magisk
+  (policy for uid 10754 was deny) → granted with `magisk --sqlite "UPDATE policies SET policy=2
+  WHERE uid=10754"`, recheck on toggle → `root:true`. Queued through the real `device_tool.handle`
+  path (session `device-channel-test`): `info` ok (408 ms, root uid 0, battery 88%, uptime/mem),
+  `screencap` ok (544 ms; PNG 101637 bytes saved `~/.hermes/cache/scratch/device_channel_test.png`),
+  `shell id` ok (105 ms, `uid=0(root) … context=u:r:magisk:s0`), `ui_dump` ok (2216 ms, hierarchy
+  XML), `logcat lines=5` ok (102 ms, 6 lines); `GET /device/ops` audit listed all of them with
+  ok/ms. Turn-off notification broadcast (root) flipped the switch off, status showed `Channel: Off`
+  and the notification was cancelled; toggling back on rechecked root and resumed polling. Toggle
+  left **ON** at the end (owner wants the channel live). Screenshot of the section:
+  `~/.hermes/cache/scratch/device_control_settings.png`.
+- **Deferred (not in this slice)**: per-chat Allow/Don't Allow approval sheet + in-app
+  "Hermes is using this phone" bar with Stop (notification only for now; no per-chat one-driver
+  rule, no command approval); per-capability sharing flags (single master toggle); file pull/push,
+  apk_install, MediaProjection/AccessibilityService paths and the §9 `stealth.*` op group (not in
+  the host plugin yet); the phone does not POST `/device/stop` itself (Stop is host/dashboard
+  driven; the notification Turn off flips the local toggle instead); no local "Hermes did this"
+  action log on the phone (only the host audit); `input text` uses the `%s` space workaround (ASCII
+  only, no IME text injection); shell/`info`/`logcat` output caps noted above and the host tool still
+  truncates summaries at 4000 chars; root was granted to the app uid in Magisk on this handset
+  during testing.

@@ -201,6 +201,12 @@ class HermesApi(
         executeJson(req, timeoutMs)
     }
 
+    /** GET a pre-built same-host URL (query params included), with the same auth headers. */
+    suspend fun getUrl(url: HttpUrl, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
+        val req = newAuthedRequest(url).get().build()
+        executeJson(req, timeoutMs)
+    }
+
     suspend fun post(path: String, body: JsonObject, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(httpUrl(path)).post(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
         executeJson(req, timeoutMs)

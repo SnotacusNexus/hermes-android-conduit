@@ -152,6 +152,8 @@ import app.hermesconduit.net.UpdateRelease
 import app.hermesconduit.net.ConduitKanban
 import app.hermesconduit.net.ConduitRooms
 import app.hermesconduit.net.ConduitSurfaces
+import app.hermesconduit.net.DeviceChannel
+import app.hermesconduit.net.DeviceChannelStatus
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
 import app.hermesconduit.net.PulseClient
@@ -570,6 +572,9 @@ data class ExtrasPanelsUi(
     val eventRoutesBusy: Boolean = false,
     val eventRoutesError: String? = null,
     val eventRoutesNotice: String? = null,
+    // Device control channel (conduit_phone_device): Hermes drives this phone
+    val deviceControlEnabled: Boolean = false,
+    val deviceChannelStatus: DeviceChannelStatus = DeviceChannelStatus(),
 )
 
 data class ConduitUiState(
@@ -834,6 +839,17 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     init {
         instance = this
         Appearance.dynamicColor = store.dynamicColor
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(
+                deviceControlEnabled = store.deviceControlEnabled,
+                deviceChannelStatus = DeviceChannel.status.value,
+            ))
+        }
+        viewModelScope.launch {
+            DeviceChannel.status.collect { st ->
+                _state.update { s -> s.copy(extrasPanels = s.extrasPanels.copy(deviceChannelStatus = st)) }
+            }
+        }
         // Creds are saved: go straight back in on launch.
         if (_state.value.baseUrl.isNotBlank() &&
             (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank())
@@ -1980,6 +1996,14 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Settings → Device control: the master switch for the phone device channel (default off). */
+    fun setDeviceControlEnabled(on: Boolean) {
+        store.deviceControlEnabled = on
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(deviceControlEnabled = on)) }
+        // Flipping restarts the loop when on (re-reads root with `su -c id`); stops it when off.
+        DeviceChannel.sync(getApplication(), recheck = true)
+    }
+
     fun connect() {
         val s = _state.value
         if (s.connecting) return
@@ -2124,7 +2148,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 showPulse = false, pulseFeed = null, pulseState = null, pulseLearned = null,
                 pulseLeftOut = emptyList(), pulseMemory = emptyList(), pulseError = null,
                 pulseUndo = null, pulseBusy = false, pendingDraft = null,
-                extrasPanels = ExtrasPanelsUi(),
+                extrasPanels = ExtrasPanelsUi(
+                    deviceControlEnabled = store.deviceControlEnabled,
+                    deviceChannelStatus = DeviceChannel.status.value,
+                ),
                 showTasks = false, kanbanAvailable = true, kanbanBoards = emptyList(),
                 kanbanBoardSlug = null, kanbanBoard = null, kanbanBoardLoading = false,
                 kanbanTaskDetail = null, kanbanTaskDetailId = null, kanbanDetailLoading = false,

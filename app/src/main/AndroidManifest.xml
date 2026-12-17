@@ -99,6 +99,10 @@
             android:exported="false" />
 
         <receiver
+            android:name=".net.DeviceChannelReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".HermesWidgetProvider"
             android:exported="false">
             <intent-filter>

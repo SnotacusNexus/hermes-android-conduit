@@ -119,6 +119,16 @@ class ConnectionStore(context: Context) {
         get() = prefs.getLong(KEY_UPDATE_CHECK, 0L)
         set(v) = prefs.edit().putLong(KEY_UPDATE_CHECK, v).apply()
 
+    /** "Device control from Hermes" toggle: lets Hermes drive this phone over the device channel. Off by default. */
+    var deviceControlEnabled: Boolean
+        get() = prefs.getBoolean(KEY_DEVICE_CONTROL, false)
+        set(v) = prefs.edit().putBoolean(KEY_DEVICE_CONTROL, v).apply()
+
+    /** Stable id for the phone device channel (ANDROID_ID or a persisted random id). */
+    var deviceId: String
+        get() = prefs.getString(KEY_DEVICE_ID, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_DEVICE_ID, v).apply()
+
     // ------------------------------------------------------------------ encrypted secrets
 
     private fun getSecret(key: String): String {
@@ -167,6 +177,8 @@ class ConnectionStore(context: Context) {
         private const val KEY_SEEN_AT = "seen_at"
         private const val KEY_PREDICT = "predict_replies"
         private const val KEY_EXTRA_HEADERS = "extra_headers"
+        private const val KEY_DEVICE_CONTROL = "device_control_enabled"
+        private const val KEY_DEVICE_ID = "device_id"
 
         private const val SECURE_PREFS = "conduit_secure"
         private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN, KEY_EXTRA_HEADERS)

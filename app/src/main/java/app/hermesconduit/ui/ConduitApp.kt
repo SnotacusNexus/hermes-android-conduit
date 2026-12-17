@@ -2654,6 +2654,57 @@ private fun AppLockScreen(onRequestUnlock: () -> Unit) {
     }
 }
 
+/** Settings → Device control: master switch + channel status for the phone device channel. */
+@Composable
+private fun DeviceControlSettingsSection(state: ConduitUiState, vm: ConduitViewModel) {
+    val ep = state.extrasPanels
+    val st = ep.deviceChannelStatus
+    Spacer(Modifier.height(16.dp))
+    Text("Device control", style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(4.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Device control from Hermes", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Let Hermes drive this phone through the Conduit device channel: info, screenshots, root shell, taps/swipes/text/key events, UI hierarchy dump, intents and logcat. Runs only while Conduit is connected and this switch is on; rooted ops use su.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = ep.deviceControlEnabled,
+            onCheckedChange = { vm.setDeviceControlEnabled(it) },
+        )
+    }
+    Spacer(Modifier.height(4.dp))
+    val statusLine = buildString {
+        append("Channel: ").append(st.state)
+        if (st.deviceId.isNotBlank()) append(" · id ").append(st.deviceId)
+        if (st.running) append(if (st.root) " · root" else " · no root")
+    }
+    Text(statusLine, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (st.detail.isNotBlank()) {
+        Text(st.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (st.lastOp.isNotBlank()) {
+        val okText = when (st.lastOpOk) {
+            true -> "ok"
+            false -> "failed"
+            else -> ""
+        }
+        val tail = if (okText.isNotEmpty()) " ($okText, ${st.lastOpMs} ms)" else ""
+        Text("Last op: ${st.lastOp}$tail", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (st.lastError.isNotBlank() && st.state.startsWith("Error")) {
+        Text(st.lastError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
+    Text(
+        "Ops offered: info, screencap, shell, input, ui_dump, intent, logcat. While on, a persistent notification shows \"Hermes device channel active\" with a Turn off action. The per-chat Allow / Don't Allow approval sheet is not built yet — turning this on trusts the signed-in Hermes dashboard.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
@@ -2824,6 +2875,7 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     Switch(checked = state.predictEnabled, onCheckedChange = { vm.setPredictEnabled(it) })
                 }
             }
+            DeviceControlSettingsSection(state, vm)
             NotificationSettingsSection(state, vm)
             SpeechServerSettingsSection(state, vm)
             PrefsSettingsSection(state, vm)
