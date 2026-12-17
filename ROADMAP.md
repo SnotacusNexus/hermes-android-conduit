@@ -18,7 +18,8 @@ Checked boxes are in the code today.
 
 ## Chat
 
-- [ ] Markdown, syntax highlighting, math, Mermaid, task lists
+- [x] Markdown: headings, bullets, fenced code, inline code, bold/italic/strike, tables (monospace columns), task boxes, blockquotes, rules, clickable links
+- [ ] Syntax highlighting, math, Mermaid
 - [x] Thinking / tool calls live and folded
 - [x] Long-press a message to copy its text
 - [ ] Rich cards (maps, places, media, diff, review)
@@ -29,7 +30,8 @@ Checked boxes are in the code today.
 - [ ] Attachments: audio, paste-to-attachment
 - [ ] Image mosaic, viewer, swipe, save/share
 - [x] Steer (mid-turn `session.steer`), stop with generation fence, context meter (`session.stats`), Usage dialog, Compress Now (`session.mutate operation=compress`)
-- [ ] Queue display + cost ($)
+- [x] Queue strip (queued admissions from `session.info`/resume/receipt, ✕ → `prompt.cancel`)
+- [ ] Cost ($)
 - [x] Rename / archive / delete sessions (row ⋮ menu: `session.mutate` operation=rename|archive|delete on the authority, `session.title`/`session.archive`/`session.delete` otherwise)
 - [ ] Branch, pin, Done marks, categories
 - [ ] Projects + project chats

@@ -410,6 +410,21 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         }
                     }
                 }
+                if (state.queued.isNotEmpty()) {
+                    Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+                        for (q in state.queued) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "⏳ " + q.text.lineSequence().firstOrNull().orEmpty().take(80),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.weight(1f),
+                                    maxLines = 1,
+                                )
+                                TextButton(onClick = { vm.cancelQueued(q) }) { Text("✕") }
+                            }
+                        }
+                    }
+                }
                 if (state.attachments.isNotEmpty()) {
                     Row(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
                         for (a in state.attachments) {

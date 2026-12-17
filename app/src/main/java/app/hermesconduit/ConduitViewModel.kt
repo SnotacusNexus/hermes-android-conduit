@@ -8,6 +8,7 @@ import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.StreamEvent
 import app.hermesconduit.model.bool
+import app.hermesconduit.model.arr
 import app.hermesconduit.model.int
 import app.hermesconduit.model.messageFromRow
 import app.hermesconduit.model.parseSessionRow
@@ -55,6 +56,8 @@ data class StagedAttachment(val path: String, val mime: String, val name: String
 
 data class CommandEntry(val name: String, val desc: String)
 
+data class QueuedPrompt(val admissionId: String, val text: String)
+
 data class SessionStats(
     val contextTokens: Int,
     val contextLength: Int?,
@@ -92,6 +95,7 @@ data class ConduitUiState(
     val stats: SessionStats? = null,
     val showStats: Boolean = false,
     val theme: String = "system",
+    val queued: List<QueuedPrompt> = emptyList(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -234,6 +238,35 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun parsePending(p: JsonObject?): List<QueuedPrompt>? {
+        val arr = p?.arr("pending") ?: return null
+        return arr.mapNotNull { el ->
+            val o = el as? JsonObject ?: return@mapNotNull null
+            val st = o.str("status") ?: ""
+            if (st != "queued") return@mapNotNull null
+            val id = o.str("admission_id") ?: return@mapNotNull null
+            val text = o.str("text") ?: ""
+            QueuedPrompt(id, text)
+        }
+    }
+
+    fun cancelQueued(q: QueuedPrompt) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        _state.update { it.copy(queued = it.queued.filterNot { p -> p.admissionId == q.admissionId }) }
+        if (q.admissionId.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                client.call("prompt.cancel", buildJsonObject {
+                    put("session_id", cur.id)
+                    put("admission_id", q.admissionId)
+                })
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
     fun openSession(row: SessionRow) {
         val client = rpc ?: return
         _state.update { it.copy(current = row, messages = emptyList(), busy = false, error = null) }
@@ -260,6 +293,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 loadCommands()
                 loadStats()
+                res.jsonObject.int("revision")?.let { revision = maxOf(revision, it) }
+                parsePending(res.jsonObject)?.let { q -> _state.update { it.copy(queued = q) } }
+                res.jsonObject.bool("running")?.let { r -> if (r) _state.update { it.copy(busy = true) } }
                 // Approvals/clarify requests still waiting (reconnect snapshot).
                 (res.jsonObject["open_requests"] as? JsonArray)?.forEach { el ->
                     val o = el as? JsonObject ?: return@forEach
@@ -344,8 +380,17 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 })
-                receipt.jsonObject.int("execution_generation")?.let { g -> generation = maxOf(generation, g) }
-                _state.update { it.copy(attachments = emptyList()) }
+                val rc = receipt.jsonObject
+                rc.int("execution_generation")?.let { g -> generation = maxOf(generation, g) }
+                val queuedNow = rc.str("status") == "queued"
+                val admissionId = rc.str("admission_id") ?: ""
+                _state.update {
+                    it.copy(
+                        attachments = emptyList(),
+                        queued = if (queuedNow && admissionId.isNotEmpty())
+                            it.queued + QueuedPrompt(admissionId, text) else it.queued,
+                    )
+                }
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
@@ -566,25 +611,35 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         fencesGeneration: Boolean = false,
         timeoutMs: Long = 60_000,
     ): kotlinx.serialization.json.JsonElement {
+        val isCurrent = _state.value.current?.id == sessionId
+        var revNow = rev ?: (if (isCurrent) revision else 0)
+        var genNow = if (isCurrent) generation else 0
         fun params(r: Int) = buildJsonObject {
             put("session_id", sessionId)
             put("request_id", UUID.randomUUID().toString())
             put("operation", operation)
             put("expected_revision", r)
-            if (fencesGeneration) put("expected_generation", generation)
+            // delete/model/compress/branch/rewind/reset refuse without the generation fence.
+            if (fencesGeneration) put("expected_generation", genNow)
             put("payload", payload)
         }
-        var first = rev ?: (_state.value.current?.let { if (it.id == sessionId) revision else null } ?: 0)
-        return try {
-            client.call("session.mutate", params(first), timeoutMs = timeoutMs)
-        } catch (e: app.hermesconduit.net.RpcException) {
-            val msg = e.message ?: ""
-            val rm = Regex("\"revision\"\\s*:\\s*(\\d+)").find(msg)
-            val gm = Regex("\"execution_generation\"\\s*:\\s*(\\d+)").find(msg)
-            if (rm == null && gm == null) throw e
-            if (rm != null) { first = rm.groupValues[1].toInt(); revision = maxOf(revision, first) }
-            if (gm != null) generation = maxOf(generation, gm.groupValues[1].toInt())
-            client.call("session.mutate", params(first), timeoutMs = timeoutMs)
+        var attempt = 0
+        while (true) {
+            try {
+                return client.call("session.mutate", params(revNow), timeoutMs = timeoutMs)
+            } catch (e: app.hermesconduit.net.RpcException) {
+                val msg = e.message ?: ""
+                val rm = Regex("\"revision\"\\s*:\\s*(\\d+)").find(msg)
+                val gm = Regex("\"execution_generation\"\\s*:\\s*(\\d+)").find(msg)
+                if ((rm == null && gm == null) || attempt >= 2) throw e
+                if (rm != null) revNow = rm.groupValues[1].toInt()
+                if (gm != null) genNow = gm.groupValues[1].toInt()
+                if (isCurrent) {
+                    if (rm != null) revision = revNow
+                    if (gm != null) generation = maxOf(generation, genNow)
+                }
+                attempt++
+            }
         }
     }
 
@@ -632,7 +687,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 if (client.sessionAuthority.value) {
-                    authorityMutate(client, row.id, "delete", buildJsonObject { })
+                    authorityMutate(client, row.id, "delete", buildJsonObject { }, fencesGeneration = true)
                 } else {
                     client.call("session.delete", buildJsonObject { put("session_id", row.id) })
                 }
@@ -837,6 +892,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         current = st.current?.let { c -> if (c.id == e.sessionId) c.copy(title = e.title) else c },
                     )
                 }
+            }
+            "session.info" -> if (mine || e.sessionId.isEmpty()) {
+                val p = e.payload
+                p?.int("revision")?.let { revision = maxOf(revision, it) }
+                p?.int("execution_generation")?.let { g -> generation = maxOf(generation, g) }
+                parsePending(p)?.let { q -> _state.update { it.copy(queued = q) } }
+                p?.bool("running")?.let { r -> if (r) _state.update { it.copy(busy = true) } }
             }
             "sessions.changed" -> loadSessions()
         }

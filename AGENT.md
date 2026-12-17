@@ -123,6 +123,14 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   staged images go with `prompt.submit.attachments: [{path, mime}]` on the authority.
 - `session.stats` → `context_tokens / context_length / compression_count / input_tokens / …` powers the
   top-bar meter (tap → Usage dialog → Compress now).
+- `session.mutate operation=delete` (and model/compress/branch/rewind/reset) requires
+  `expected_generation` — omitting it is a bare `invalid_params` (hermes_state_runtime.py:
+  `if operation in {'delete', ...} and expected_generation is None: raise invalid_params`).
+  `authorityMutate` retries on revision_conflict/stale_generation by reading the fresh
+  revision/generation numbers out of the error JSON and resending once.
+- `session.info` events carry `{pending, running, execution_generation, revision}` — `pending` rows with
+  `status: "queued"` are the queue strip; cancel with `prompt.cancel {session_id, admission_id}`.
+  `prompt.submit` receipts with `status: "queued"` add a row too.
 
 ## Server→client requests (approval / clarify)
 
