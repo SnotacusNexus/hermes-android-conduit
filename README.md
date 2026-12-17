@@ -106,6 +106,10 @@ plugin's REST surfaces directly — the same contracts the iOS app and Conduit f
 Apple Watch, CarPlay, Live Activities, HealthKit, iCloud, App Clips, the Shortcuts app, SF Symbols.
 The iOS feature map is otherwise fully covered — see `ROADMAP.md`.
 
+**Android Auto parity** is planned separately (CarPlay → AA mechanisms, sideload-visibility
+verdicts, phasing): see `docs/CONTRACT_ANDROID_AUTO.md` and the Android Auto checklist in
+`ROADMAP.md`. Not built yet.
+
 ---
 
 ## The edge: the phone becomes the agent's hands
