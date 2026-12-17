@@ -9,11 +9,17 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -168,8 +174,37 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
+                // Wide windows (tablet / unfolded foldable): two-pane chats list + chat. Phones keep the stack.
+                LocalConfiguration.current.screenWidthDp >= 600 -> TwoPaneMain(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TwoPaneMain(state: ConduitUiState, vm: ConduitViewModel) {
+    Row(Modifier.fillMaxSize()) {
+        Box(Modifier.weight(0.42f).fillMaxHeight()) {
+            SessionsScreen(state, vm)
+        }
+        VerticalDivider(Modifier.fillMaxHeight())
+        Box(Modifier.weight(0.58f).fillMaxHeight()) {
+            if (state.current != null) {
+                ChatScreen(state, vm)
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Pick a chat", style = MaterialTheme.typography.titleMedium)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            "Select a conversation on the left, or start a new one.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }
@@ -246,6 +281,15 @@ private fun ConnectionScreen(state: ConduitUiState, vm: ConduitViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    val searchFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(ShortcutBus.searchFocusPending) {
+        if (ShortcutBus.searchFocusPending) {
+            ShortcutBus.searchFocusPending = false
+            runCatching { searchFocus.requestFocus() }
+            keyboard?.show()
+        }
+    }
     state.renameTarget?.let { target ->
         RenameDialog(target, onCancel = { vm.cancelRename() }) { title -> vm.renameSession(target, title) }
     }
@@ -420,7 +464,7 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).focusRequester(searchFocus),
                 placeholder = { Text("Search chats") },
                 singleLine = true,
             )
@@ -590,6 +634,16 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var draft by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
     var chatQuery by remember { mutableStateOf("") }
+    val chatSearchFocus = remember { FocusRequester() }
+    LaunchedEffect(ShortcutBus.chatSearchPending) {
+        if (ShortcutBus.chatSearchPending) {
+            ShortcutBus.chatSearchPending = false
+            searching = true
+        }
+    }
+    LaunchedEffect(searching) {
+        if (searching) runCatching { chatSearchFocus.requestFocus() }
+    }
     var viewerUrl by remember { mutableStateOf<String?>(null) }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -924,7 +978,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     OutlinedTextField(
                         value = chatQuery,
                         onValueChange = { chatQuery = it },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.weight(1f).focusRequester(chatSearchFocus),
                         placeholder = { Text("Search messages") },
                         singleLine = true,
                     )
@@ -2160,6 +2214,8 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
 @Composable
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
     val ctx = LocalContext.current
+    var showShortcuts by remember { mutableStateOf(false) }
+    if (showShortcuts) ShortcutsDialog { showShortcuts = false }
     // Launch the Android package installer once a downloaded APK is ready.
     LaunchedEffect(state.update.updateInstallPath) {
         val path = state.update.updateInstallPath ?: return@LaunchedEffect
@@ -2275,6 +2331,8 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.height(8.dp))
+            TextButton(onClick = { showShortcuts = true }) { Text("Keyboard shortcuts") }
             Spacer(Modifier.height(20.dp))
             Text("Updates", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))

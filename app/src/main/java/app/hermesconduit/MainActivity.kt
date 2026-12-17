@@ -5,11 +5,13 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import app.hermesconduit.ui.ConduitApp
+import app.hermesconduit.ui.ShortcutBus
 
 class MainActivity : ComponentActivity() {
     private val vm: ConduitViewModel by viewModels()
@@ -67,5 +69,74 @@ class MainActivity : ComponentActivity() {
         if (!type.startsWith("text/")) return
         val text = intent.getStringExtra(Intent.EXTRA_TEXT)
         if (!text.isNullOrBlank()) vm.onShareText(text)
+    }
+
+    /**
+     * Hardware-keyboard shortcuts (tablet / foldable / Chromebook). Only Ctrl-modified keys and
+     * plain Esc are claimed, so normal typing (including unmodified keys in text fields) passes
+     * through untouched. Content is documented in AGENT.md and Settings → Keyboard shortcuts.
+     */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            val ctrl = event.isCtrlPressed && !event.isAltPressed
+            if (ctrl) {
+                when (event.keyCode) {
+                    KeyEvent.KEYCODE_N -> { vm.newSession(); return true }
+                    KeyEvent.KEYCODE_K -> { handleSearchChats(); return true }
+                    KeyEvent.KEYCODE_F -> {
+                        if (vm.state.value.current != null) {
+                            ShortcutBus.chatSearchPending = true
+                            return true
+                        }
+                    }
+                    KeyEvent.KEYCODE_R -> { vm.loadSessions(); return true }
+                    KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_B -> {
+                        if (handleCloseOrBack()) return true
+                    }
+                }
+            } else if (event.keyCode == KeyEvent.KEYCODE_ESCAPE && !event.isAltPressed) {
+                if (handleCloseOrBack()) return true
+            }
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    /** Ctrl+K: focus the chats search field; on phones leave the open chat first. */
+    private fun handleSearchChats() {
+        val s = vm.state.value
+        val wide = resources.configuration.screenWidthDp >= 600
+        if (s.current != null && !wide) vm.closeSession()
+        ShortcutBus.searchFocusPending = true
+    }
+
+    /** Ctrl+W / Ctrl+B / Esc: close the open chat or overflow screen, back to the chats list. */
+    private fun handleCloseOrBack(): Boolean {
+        val s = vm.state.value
+        return when {
+            s.showSettings -> { vm.closeSettings(); true }
+            s.showCron -> { vm.closeCron(); true }
+            s.showMcp -> { vm.closeMcp(); true }
+            s.showProfiles -> { vm.closeProfiles(); true }
+            s.showSkills -> { vm.closeSkills(); true }
+            s.showTools -> { vm.closeTools(); true }
+            s.showTerminal -> { vm.closeTerminal(); true }
+            s.showPluginTerminals -> { vm.closePluginTerminals(); true }
+            s.showFiles -> { vm.closeFiles(); true }
+            s.showArtifacts -> { vm.closeArtifacts(); true }
+            s.showPages -> { vm.closePages(); true }
+            s.showWorkspace -> { vm.closeWorkspace(); true }
+            s.showLocalLive -> { vm.closeLocalLive(); true }
+            s.showPulse -> { vm.closePulse(); true }
+            s.showTasks -> { vm.closeTasks(); true }
+            s.showInbox -> { vm.closeInbox(); true }
+            s.rooms.openRoomId != null -> { vm.closeRoom(); true }
+            s.rooms.showRooms -> { vm.closeRooms(); true }
+            s.botOverviewName != null -> { vm.closeBotOverview(); true }
+            s.showBots -> { vm.closeBots(); true }
+            s.showVoice -> { vm.closeVoice(); true }
+            s.showProjects -> { vm.closeProjects(); true }
+            s.current != null -> { vm.closeSession(); true }
+            else -> false
+        }
     }
 }

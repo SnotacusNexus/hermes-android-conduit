@@ -802,6 +802,49 @@ clarify / 1003 reply):
   raw message text); no caching between sessions/recomposition across list recycling (WebView is
   rebuilt when a bubble re-enters composition); KaTeX font scale ignores system font scale.
 
+## Tablet / foldable two-pane + hardware-keyboard shortcuts (Android-native)
+
+- `ui/ConduitApp.kt`: the router checks `LocalConfiguration.current.screenWidthDp >= 600`
+  **after** all overflow screens (Settings, Pulse, Tasks, Rooms, Bots, etc. stay full-screen
+  over the top) and before the chat/list stack. Wide → `TwoPaneMain(state, vm)`: a `Row` with a
+  vertical divider, left pane weight 0.42f = the normal `SessionsScreen` (Chats top bar, Bots
+  strip, search field, list, FAB), right pane weight 0.58f = `ChatScreen` when `state.current !=
+  null`, else a centered "Pick a chat" placeholder. Selecting a row in wide mode calls the same
+  `vm.openSession(row)`; the chat renders in the right pane and the list stays. No
+  `ConduitUiState` fields were added (still 234/255 ctor slots, javap-checked); activity is
+  recreated on configuration change (no `configChanges` in the manifest), so unfolding /
+  resizing between narrow and wide recomposes the router. Phone (<600dp) keeps the exact old
+  stack: `current != null -> ChatScreen else SessionsScreen`.
+- `MainActivity.kt` (`dispatchKeyEvent`) + `ui/Shortcuts.kt` (`ShortcutBus` snapshot flags +
+  `ShortcutsDialog`): hardware-keyboard shortcuts only claim Ctrl-modified keys and plain Esc,
+  so normal typing in text fields passes through. **Ctrl+N** new chat (`vm.newSession()`),
+  **Ctrl+K** focus the chats search field (on phones leaves the open chat first; sets
+  `ShortcutBus.searchFocusPending`, consumed by `SessionsScreen` via `FocusRequester` +
+  software keyboard show), **Ctrl+F** open + focus the in-chat search field
+  (`ShortcutBus.chatSearchPending` consumed by `ChatScreen`), **Ctrl+W / Ctrl+B / Esc** back
+  out one level (closes the open chat or whichever overflow screen is showing, back to the
+  chats list; overflow close fns are enumerated in `handleCloseOrBack`), **Ctrl+R** refresh the
+  chats list (`vm.loadSessions()`). Settings → About has a "Keyboard shortcuts" button that
+  opens `ShortcutsDialog`.
+- Verified on the phone (serial `adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp`): build green,
+  `install -r`, launch, no FATAL. Phone screenshot `~/.hermes/cache/scratch/two_pane_phone.png`
+  (single-pane chat). Simulated tablet with `wm size 1600x1000` + `wm density 240`:
+  `~/.hermes/cache/scratch/two_pane_wide.png` (list left, chat right),
+  `two_pane_empty.png` (after `input keycombination KEYCODE_CTRL_LEFT KEYCODE_W` → "Pick a
+  chat"), `two_pane_open.png` (row tap reopens chat in right pane), Ctrl+K showed the IME
+  (`mInputShown=true`). Reset with `wm size reset; wm density reset` (back to 1080x2400 @400).
+- Deferred (not in this slice): Material3 `adaptive`/`WindowSizeClass` dependency — width
+  threshold is a plain `LocalConfiguration.screenWidthDp >= 600` check (no hinge/half-open
+  folding-feature awareness, no three-pane tabletop); in wide mode both panes keep their own
+  `Scaffold`/top bar (so "Chats" and the chat title bars sit side by side, and the list FAB
+  floats in the left pane) rather than a single merged `NavigationSuite`/drawer; the chat
+  composer/actions are not recollected per-pane state beyond what the composables already keep
+  locally; Ctrl+Enter / Ctrl+Shift+Enter send semantics and Ctrl+1..9 chat jumping are not
+  implemented (Enter/Send in the composer still goes through the IME action); shortcut handling
+  is Activity-level `dispatchKeyEvent`, so it does not apply inside other windows (dialogs
+  handle their own keys) and does not rebind; no swipe/nav-rail redesign for phones in
+  landscape; no per-shortcut remapping or discoverability hints outside Settings.
+
 ## Waydroid testing notes
 
 - The guest needs a default route in the `eth0` table + DNS when its connectivity service has no
