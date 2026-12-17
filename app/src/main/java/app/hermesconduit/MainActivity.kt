@@ -51,6 +51,10 @@ class MainActivity : ComponentActivity() {
                 vm.requestNewChat()
                 return
             }
+            "app.hermesconduit.OPEN_PULSE" -> {
+                vm.requestOpenPulse()
+                return
+            }
         }
         if (intent.action == ReplyReceiver.ACTION_REPLY_TEXT) {
             val reply = intent.getStringExtra(ReplyReceiver.EXTRA_REPLY_TEXT)

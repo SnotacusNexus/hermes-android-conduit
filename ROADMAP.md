@@ -107,7 +107,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 ## Extra features (docs/EXTRA_FEATURES.md, post-parity)
 
 - [x] #1 Notification actions: approval/clarify choice buttons + quick-reply to recent chats from the shade (NotificationActionReceiver; live RPC or /waiting/approval fallback)
-- [ ] #2 Home-screen widgets: Bots faces, Pulse, Inbox unread, Plan limits
+- [x] #2 Home-screen widgets: Bots faces, Pulse (Done/Not now), Inbox unread (+All read), Plan limits (usage windows)
 - [ ] #3 Math (LaTeX) + Mermaid in chat markdown
 - [ ] #4 Multi-decision review sheet with notes
 - [ ] #5 Tablet/foldable two-pane + keyboard shortcuts

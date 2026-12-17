@@ -1,0 +1,47 @@
+<resources>
+    <style name="WidgetBotCell">
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_weight">1</item>
+        <item name="android:orientation">vertical</item>
+        <item name="android:gravity">center_horizontal</item>
+    </style>
+
+    <style name="WidgetBotFace">
+        <item name="android:layout_width">34dp</item>
+        <item name="android:layout_height">34dp</item>
+        <item name="android:background">@drawable/widget_bot_bg_0</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textSize">13sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+
+    <style name="WidgetBotName">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginTop">2dp</item>
+        <item name="android:ellipsize">end</item>
+        <item name="android:gravity">center_horizontal</item>
+        <item name="android:maxLines">1</item>
+        <item name="android:textColor">#C0C0C0</item>
+        <item name="android:textSize">10sp</item>
+    </style>
+
+    <string name="widget_refresh">↻</string>
+    <string name="widget_pulse_title">Pulse</string>
+    <string name="widget_pulse_empty">Open Conduit to see Pulse</string>
+    <string name="widget_pulse_done">Done</string>
+    <string name="widget_pulse_not_now">Not now</string>
+    <string name="widget_inbox_title">Inbox</string>
+    <string name="widget_inbox_empty">Open Conduit to see your feeds</string>
+    <string name="widget_inbox_read_all">All read</string>
+    <string name="widget_bots_title">Bots</string>
+    <string name="widget_bots_empty">Open Conduit to see your bots</string>
+    <string name="widget_plan_title">Plan limits</string>
+    <string name="widget_plan_empty">Open Conduit to see plan limits</string>
+    <string name="widget_pulse_description">See what Pulse brought up, and handle it without opening Conduit</string>
+    <string name="widget_inbox_description">Your unread feed reports, newest first</string>
+    <string name="widget_bots_description">Your bots, each one tap from its Bot Chat</string>
+    <string name="widget_plan_description">See how much of your plan\'s limits you\'ve used, and when they reset</string>
+</resources>

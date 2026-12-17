@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg"
+    android:orientation="vertical"
+    android:padding="12dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="@string/widget_bots_title"
+            android:textColor="#FFD700"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_refresh"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingLeft="8dp"
+            android:paddingRight="4dp"
+            android:text="@string/widget_refresh"
+            android:textColor="#C0C0C0"
+            android:textSize="15sp" />
+    </LinearLayout>
+
+    <TextView
+        android:id="@+id/widget_bots_empty"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:gravity="center"
+        android:text="@string/widget_bots_empty"
+        android:textColor="#C0C0C0"
+        android:textSize="12sp" />
+
+    <LinearLayout
+        android:id="@+id/widget_bots_row1"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_0" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_0" style="@style/WidgetBotName" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_1" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_1" style="@style/WidgetBotName" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_2" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_2" style="@style/WidgetBotName" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_3" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_3" style="@style/WidgetBotName" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <LinearLayout
+        android:id="@+id/widget_bots_row2"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:orientation="horizontal">
+
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_4" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_4" style="@style/WidgetBotName" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_5" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_5" style="@style/WidgetBotName" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_6" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_6" style="@style/WidgetBotName" />
+        </LinearLayout>
+        <LinearLayout style="@style/WidgetBotCell">
+            <TextView android:id="@+id/widget_bot_face_7" style="@style/WidgetBotFace" />
+            <TextView android:id="@+id/widget_bot_name_7" style="@style/WidgetBotName" />
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>

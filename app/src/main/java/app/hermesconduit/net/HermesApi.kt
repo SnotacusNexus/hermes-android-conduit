@@ -109,7 +109,7 @@ class HermesApi(baseUrl: String, private val token: String) {
     }
 
     /** Dashboard sign-in. Provider "basic" is the built-in username/password provider. */
-    suspend fun loginPassword(username: String, password: String, provider: String = "basic") =
+    suspend fun loginPassword(username: String, password: String, provider: String = "basic", timeoutMs: Long = 0) =
         withContext(Dispatchers.IO) {
             val body = buildJsonObject {
                 put("provider", provider)
@@ -121,19 +121,23 @@ class HermesApi(baseUrl: String, private val token: String) {
                 .post(body.toRequestBody(JSON_MEDIA))
                 .header("X-Conduit-Client", "android")
                 .build()
-            client.newCall(req).execute().use { resp ->
+            val call = client.newCall(req)
+            if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+            call.execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) throw ApiException(resp.code, text.take(300))
             }
         }
 
-    suspend fun mintTicket(): String = withContext(Dispatchers.IO) {
+    suspend fun mintTicket(timeoutMs: Long = 10_000): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
             .url(httpUrl("/api/auth/ws-ticket"))
             .post("{}".toRequestBody(JSON_MEDIA))
             .auth()
             .build()
-        client.newCall(req).execute().use { resp ->
+        val call = client.newCall(req)
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        call.execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw ApiException(resp.code, body.take(300))
             val obj = json.parseToJsonElement(body) as? JsonObject

@@ -713,6 +713,44 @@ clarify / 1003 reply):
 - Test note: comparing against `lastUpdateTime` means a build installed *after* the portal file's
   mtime reports "Up to date" — publish a newer APK (newer mtime) to see "Update available".
 
+## Home-screen widgets (Pulse / Inbox / Bots / Plan limits)
+
+- `ConduitWidgetProviders.kt`: four `AppWidgetProvider`s (`PulseWidgetProvider`, `InboxWidgetProvider`,
+  `BotsWidgetProvider`, `PlanLimitsWidgetProvider`) sharing `ConduitAsyncWidgetProvider` (paints from
+  cache immediately, then refreshes in a `goAsync()` coroutine with a 12 s cap and repaints) and
+  `WidgetRender` (RemoteViews layouts `widget_pulse/inbox/bots/plan.xml`, click PendingIntents). Manifest
+  declares all four receivers (`exported=false`, `APPWIDGET_UPDATE` filter + `xml/widget_*_info.xml`
+  with `updatePeriodMillis=1800000`) plus `WidgetActionReceiver` (`exported=false`).
+- `WidgetCache.kt`: JSON cache in SharedPreferences `conduit_widgets` (no credentials): pulse top open
+  card (heading/title/sentence/time + capability flags `canDone`/`canDismiss`), inbox unread count +
+  up to 3 newest titles, bot faces (name/label/hex color, no bitmap avatars), plan providers/windows.
+  `ConduitViewModel` writes it on `loadPulseFeed` Ok, `loadFeeds` Ok, and `loadBotRoster` Ok and repaints
+  the matching widget; the cache is what the widgets show before/without a refresh.
+- `WidgetUpdater.kt`: standalone short REST/RPC refreshes using `ConnectionStore` creds (password login
+  cookie or bearer): Pulse `GET /pulse/feed` (plus `GET /pulse` enabled check; off → "Pulse is off");
+  Inbox `GET /feeds` + `GET /feeds/reports?unread=true&unmuted=true&limit=3` (cap `feeds` missing →
+  "Feeds aren't available on this host"); Bots short `HermesRpc` `profiles.list` (9 s cap, socket closed
+  after) — the app cache is the primary path; Plan limits `GET /api/model/options?explicit_only=true`
+  (provider `usage.windows`/pool accounts/`limit` account scope, windows whose reset passed dropped;
+  empty → "No plan limits reported"). Failures keep the cached data. `HermesApi.loginPassword` and
+  `mintTicket` gained optional `timeoutMs` so widget broadcasts can't hang on a dead host.
+- `WidgetActionReceiver.kt`: widget buttons open their own REST session (same routes as the app):
+  Pulse Done → `POST /pulse/done {card, done:true}`; Not now → `POST /pulse/dismiss {card,
+  dismissed:true, until:"later_today"}` when `pulse_rest` is present; Inbox "All read" →
+  `POST /feeds/reports/read-all`; the ↻ button re-fetches that widget. Each action refreshes the cache
+  and repaints.
+- Taps: Pulse root opens `MainActivity` with action `app.hermesconduit.OPEN_PULSE` →
+  `ConduitViewModel.requestOpenPulse()` (opens now if connected, else waits for `connect()` and opens
+  right after capabilities load — private `pendingOpenPulse`, no `ConduitUiState` field added); Inbox/
+  Bots/Plan roots and bot faces open MainActivity.
+- Deferrals (not in this slice): widget avatars use initials + colored circles (no per-bot image fetch/
+  download); tapping a bot opens the app's main screen, not that bot's Bot Chat directly; Pulse widget
+  shows only the top open card with Done / Not now (no Do it, no multi-card scrolling); Inbox has only
+  "All read" + latest titles (no per-report open); Plan limits shows up to 2 providers × 2 windows and
+  uses plain system progress bars, not Material You; refresh is the 30-minute `updatePeriodMillis`
+  (+ manual ↻ + app-state writes), no WorkManager; widgets still read from SharedPreferences cache
+  (plain, like `ConnectionStore`).
+
 ## Waydroid testing notes
 
 - The guest needs a default route in the `eth0` table + DNS when its connectivity service has no

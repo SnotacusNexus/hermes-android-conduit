@@ -802,6 +802,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var pulse: PulseClient? = null
     private var pulsePollJob: Job? = null
     private var pulseSeenMarked: Boolean = false
+    private var pendingOpenPulse: Boolean = false
     private var extras: ConduitExtras? = null
     private var surfaces: ConduitSurfaces? = null
     private var kanban: ConduitKanban? = null
@@ -932,6 +933,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     // Probe the conduit_push plugin once; every chat extra is gated on its caps.
                     val caps = extrasClient.loadCapabilities()
                     _state.update { it.copy(capabilities = caps) }
+                    if (pendingOpenPulse) {
+                        pendingOpenPulse = false
+                        openPulse()
+                    }
                     if (caps.isNotEmpty()) refreshChatExtras()
                     if (caps.contains("board-checklists")) _state.value.current?.id?.let { loadChecklistTicks(it) }
                     if (caps.contains("feeds")) loadFeeds(silent = true)
@@ -3578,6 +3583,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     fun pulseCapable(cap: String = "pulse_feed"): Boolean = pulse?.has(cap) == true
 
+    /** Widget / deep-link tap: open the Pulse screen now, or as soon as the host connects. */
+    fun requestOpenPulse() {
+        if (_state.value.connected) {
+            openPulse()
+        } else {
+            pendingOpenPulse = true
+            if (rpc == null && _state.value.baseUrl.isNotBlank() &&
+                (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank()) &&
+                !_state.value.connecting
+            ) connect()
+        }
+    }
+
     fun openPulse() {
         _state.update { it.copy(showPulse = true, pulseError = null) }
         pulseSeenMarked = false
@@ -3650,6 +3668,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             when (val r = p.feed(proposals, looks)) {
                 is PulseResult.Ok -> {
                     _state.update { it.copy(pulseFeed = r.value, pulseFeedLoading = false) }
+                    WidgetCache.savePulse(
+                        getApplication(),
+                        WidgetCache.pulseDataFromFeed(r.value, _state.value.capabilities),
+                    )
+                    PulseWidgetProvider.refresh(getApplication())
                     val cur = _state.value
                     // Mark every shown card seen once per visit when there are unseen cards.
                     if (r.value.unseen > 0 && !pulseSeenMarked && cur.showPulse) {
@@ -5174,6 +5197,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     feedsLoading = false,
                 )
             }
+            WidgetCache.saveInbox(getApplication(), WidgetCache.inboxDataFromListing(listing.feeds))
+            InboxWidgetProvider.refresh(getApplication())
         }
     }
 
@@ -5491,6 +5516,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     return@launch
                 }
                 _state.update { it.copy(bots = roster, botsLoading = false, botsError = null, botsSupported = true) }
+                WidgetCache.saveBots(getApplication(), WidgetCache.botsDataFromRoster(roster))
+                BotsWidgetProvider.refresh(getApplication())
                 loadBotAvatars()
                 loadBotPreviews(roster)
                 if (_state.value.showBots || _state.value.botOverviewName != null) refreshBotStatuses()
