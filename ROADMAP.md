@@ -11,7 +11,9 @@ Checked boxes are in the code today.
 - [x] Send prompt, stream deltas, complete message, interrupt
 - [x] Markdown subset (fenced code, inline code, bold, italic, headings, bullets, links)
 - [x] Tool-call rows + reasoning fold (▸ Thinking toggle expands reasoning; tool rows show ⚙ tool name)
-- [ ] Settings screen (server, token, theme)
+- [x] Theme picker (System / Light / Dark, persisted)
+- [x] Chats search filter
+- [ ] Settings screen (server, token, notifications)
 - [ ] Persist last-open chat
 
 ## Chat

@@ -86,8 +86,13 @@ import app.hermesconduit.model.SessionRow
 @Composable
 fun ConduitApp(vm: ConduitViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
+    val dark = when (state.theme) {
+        "dark" -> true
+        "light" -> false
+        else -> isSystemInDarkTheme()
+    }
     MaterialTheme(
-        colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()
+        colorScheme = if (dark) darkColorScheme() else lightColorScheme()
     ) {
         Surface(modifier = Modifier.fillMaxSize()) {
             when {
@@ -186,6 +191,12 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         Icon(Icons.Filled.MoreVert, contentDescription = "Menu")
                     }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        for ((key, label) in listOf("system" to "Theme: System", "light" to "Theme: Light", "dark" to "Theme: Dark")) {
+                            DropdownMenuItem(
+                                text = { Text((if (state.theme == key) "✓ " else "  ") + label) },
+                                onClick = { menu = false; vm.setTheme(key) },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
                             onClick = { menu = false; vm.disconnect() },
@@ -204,11 +215,22 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
             }
+            var query by remember { mutableStateOf("") }
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                placeholder = { Text("Search chats") },
+                singleLine = true,
+            )
+            val shown = if (query.isBlank()) state.sessions else state.sessions.filter {
+                it.title.contains(query, ignoreCase = true) || it.preview.contains(query, ignoreCase = true)
+            }
             if (state.loadingSessions && state.sessions.isEmpty()) {
                 CircularProgressIndicator(modifier = Modifier.padding(24.dp))
             }
             LazyColumn(Modifier.fillMaxSize()) {
-                items(state.sessions, key = { it.id }) { row ->
+                items(shown, key = { it.id }) { row ->
                     SessionItem(
                         row = row,
                         onOpen = { vm.openSession(row) },

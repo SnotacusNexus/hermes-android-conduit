@@ -91,6 +91,7 @@ data class ConduitUiState(
     val commands: List<CommandEntry> = emptyList(),
     val stats: SessionStats? = null,
     val showStats: Boolean = false,
+    val theme: String = "system",
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -102,9 +103,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             username = store.username,
             password = store.password,
             token = store.token,
+            theme = store.theme,
         )
     )
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
+
+    fun setTheme(t: String) {
+        store.theme = t
+        _state.update { it.copy(theme = t) }
+    }
 
     private var rpc: HermesRpc? = null
     private var revision = 0

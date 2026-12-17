@@ -27,10 +27,16 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_TOKEN, "") ?: ""
         set(v) = prefs.edit().putString(KEY_TOKEN, v).apply()
 
+    /** "system" | "light" | "dark" */
+    var theme: String
+        get() = prefs.getString(KEY_THEME, "system") ?: "system"
+        set(v) = prefs.edit().putString(KEY_THEME, v).apply()
+
     companion object {
         private const val KEY_URL = "base_url"
         private const val KEY_USER = "username"
         private const val KEY_PASS = "password"
         private const val KEY_TOKEN = "token"
+        private const val KEY_THEME = "theme"
     }
 }
