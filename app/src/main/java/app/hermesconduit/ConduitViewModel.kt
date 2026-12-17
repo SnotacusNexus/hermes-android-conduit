@@ -55,6 +55,18 @@ data class StagedAttachment(val path: String, val mime: String, val name: String
 
 data class CommandEntry(val name: String, val desc: String)
 
+data class SessionStats(
+    val contextTokens: Int,
+    val contextLength: Int?,
+    val inputTokens: Int,
+    val outputTokens: Int,
+    val cacheReadTokens: Int,
+    val totalTokens: Int,
+    val compressions: Int,
+    val model: String,
+    val provider: String,
+)
+
 data class ConduitUiState(
     val baseUrl: String = "",
     val username: String = "",
@@ -77,6 +89,8 @@ data class ConduitUiState(
     val renameTarget: SessionRow? = null,
     val attachments: List<StagedAttachment> = emptyList(),
     val commands: List<CommandEntry> = emptyList(),
+    val stats: SessionStats? = null,
+    val showStats: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -238,6 +252,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 loadCommands()
+                loadStats()
                 // Approvals/clarify requests still waiting (reconnect snapshot).
                 (res.jsonObject["open_requests"] as? JsonArray)?.forEach { el ->
                     val o = el as? JsonObject ?: return@forEach
@@ -279,8 +294,28 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val authority = client.sessionAuthority.value
                 val staged = _state.value.attachments
+                // A turn is already running: the authority takes a mid-turn steering line instead of a
+                // second prompt (a second prompt queues behind the turn and never reaches the agent).
+                if (authority && _state.value.busy) {
+                    val steerParams = {
+                        buildJsonObject {
+                            put("session_id", cur.id)
+                            put("execution_generation", generation)
+                            put("text", text)
+                        }
+                    }
+                    val status = try {
+                        client.call("session.steer", steerParams()).jsonObject.str("status")
+                    } catch (e: Exception) {
+                        if ((e.message ?: "").contains("stale_generation")) {
+                            refreshFences(client, cur.id)
+                            client.call("session.steer", steerParams()).jsonObject.str("status")
+                        } else throw e
+                    }
+                    if (status != "rejected") return@launch
+                }
                 // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
-                client.call("prompt.submit", buildJsonObject {
+                val receipt = client.call("prompt.submit", buildJsonObject {
                     put("session_id", cur.id)
                     put("text", text)
                     if (authority) {
@@ -295,6 +330,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 })
+                receipt.jsonObject.int("execution_generation")?.let { g -> generation = maxOf(generation, g) }
                 _state.update { it.copy(attachments = emptyList()) }
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
@@ -302,12 +338,98 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private suspend fun refreshFences(client: HermesRpc, sessionId: String) {
+        val r = client.call("session.resume", buildJsonObject {
+            put("session_id", sessionId)
+            put("cols", 96)
+            put("source", "desktop")
+        }, timeoutMs = 120_000)
+        revision = r.jsonObject.int("revision") ?: revision
+        generation = r.jsonObject.int("execution_generation") ?: generation
+    }
+
     fun interrupt() {
         val client = rpc ?: return
         val cur = _state.value.current ?: return
         viewModelScope.launch {
             try {
-                client.call("session.interrupt", buildJsonObject { put("session_id", cur.id) })
+                val params = { buildJsonObject {
+                    put("session_id", cur.id)
+                    if (client.sessionAuthority.value) put("execution_generation", generation)
+                } }
+                try {
+                    client.call("session.interrupt", params())
+                } catch (e: Exception) {
+                    if ((e.message ?: "").contains("stale_generation")) {
+                        refreshFences(client, cur.id)
+                        client.call("session.interrupt", params())
+                    } else throw e
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ stats
+
+    fun loadStats() {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                val r = client.call("session.stats", buildJsonObject { put("session_id", cur.id) }, timeoutMs = 60_000).jsonObject
+                val st = SessionStats(
+                    contextTokens = r.int("context_tokens") ?: 0,
+                    contextLength = r.int("context_length") ?: r.int("config_context_length"),
+                    inputTokens = r.int("input_tokens") ?: 0,
+                    outputTokens = r.int("output_tokens") ?: 0,
+                    cacheReadTokens = r.int("cache_read_tokens") ?: 0,
+                    totalTokens = r.int("total_tokens") ?: 0,
+                    compressions = r.int("compression_count") ?: 0,
+                    model = r.str("model") ?: "",
+                    provider = r.str("provider") ?: "",
+                )
+                _state.update { it.copy(stats = st) }
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun openStats() {
+        _state.update { it.copy(showStats = true) }
+        loadStats()
+    }
+
+    fun closeStats() = _state.update { it.copy(showStats = false) }
+
+    private suspend fun refreshTranscript(client: HermesRpc, row: SessionRow) {
+        val res = client.call("session.resume", buildJsonObject {
+            put("session_id", row.id)
+            put("cols", 96)
+            put("source", "desktop")
+        }, timeoutMs = 120_000).jsonObject
+        val msgs = (res["messages"] as? JsonArray)?.mapNotNull { (it as? JsonObject)?.let(::messageFromRow) } ?: emptyList()
+        revision = res.int("revision") ?: revision
+        generation = res.int("execution_generation") ?: generation
+        _state.update { it.copy(messages = msgs) }
+    }
+
+    fun compressNow() {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        _state.update { it.copy(showStats = false) }
+        viewModelScope.launch {
+            try {
+                if (client.sessionAuthority.value) {
+                    // On the authority compression is a mutation (not slash.exec: a big session outlives
+                    // the generic timeout) and names the running generation.
+                    authorityMutate(client, cur.id, "compress", buildJsonObject { }, fencesGeneration = true, timeoutMs = 600_000)
+                } else {
+                    client.call("session.compress", buildJsonObject { put("session_id", cur.id) }, timeoutMs = 600_000)
+                }
+                refreshTranscript(client, cur)
+                loadStats()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
@@ -387,20 +509,28 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         operation: String,
         payload: JsonObject,
         rev: Int? = null,
+        fencesGeneration: Boolean = false,
+        timeoutMs: Long = 60_000,
     ): kotlinx.serialization.json.JsonElement {
         fun params(r: Int) = buildJsonObject {
             put("session_id", sessionId)
             put("request_id", UUID.randomUUID().toString())
             put("operation", operation)
             put("expected_revision", r)
+            if (fencesGeneration) put("expected_generation", generation)
             put("payload", payload)
         }
-        val first = rev ?: (_state.value.current?.let { if (it.id == sessionId) revision else null } ?: 0)
+        var first = rev ?: (_state.value.current?.let { if (it.id == sessionId) revision else null } ?: 0)
         return try {
-            client.call("session.mutate", params(first), timeoutMs = 60_000)
+            client.call("session.mutate", params(first), timeoutMs = timeoutMs)
         } catch (e: app.hermesconduit.net.RpcException) {
-            val m = Regex("\"revision\"\\s*:\\s*(\\d+)").find(e.message ?: "")
-            if (m != null) client.call("session.mutate", params(m.groupValues[1].toInt()), timeoutMs = 60_000) else throw e
+            val msg = e.message ?: ""
+            val rm = Regex("\"revision\"\\s*:\\s*(\\d+)").find(msg)
+            val gm = Regex("\"execution_generation\"\\s*:\\s*(\\d+)").find(msg)
+            if (rm == null && gm == null) throw e
+            if (rm != null) { first = rm.groupValues[1].toInt(); revision = maxOf(revision, first) }
+            if (gm != null) generation = maxOf(generation, gm.groupValues[1].toInt())
+            client.call("session.mutate", params(first), timeoutMs = timeoutMs)
         }
     }
 
@@ -614,12 +744,22 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private fun onEvent(e: StreamEvent) {
         val cur = _state.value.current
         val mine = cur != null && e.sessionId == cur.id
+        // Every authority event names the running turn's generation: only moves forward.
+        e.generation?.let { g ->
+            if (cur == null || e.sessionId.isEmpty() || mine) generation = maxOf(generation, g)
+        }
         when (e.type) {
-            "message.start" -> if (mine) appendStreaming()
+            "message.start" -> if (mine) {
+                _state.update { it.copy(busy = true) }
+                appendStreaming()
+            }
             "message.delta", "thinking.delta" -> if (mine) appendText(e.text)
             "reasoning.delta", "message.reasoning", "message.reasoning.delta" ->
                 if (mine) appendReasoning(e.reasoning ?: e.text)
-            "message.complete" -> if (mine) completeMessage(e)
+            "message.complete" -> if (mine) {
+                completeMessage(e)
+                loadStats()
+            }
             "message.interim" -> if (mine) appendStreaming()
             "message.error", "error" -> if (mine || e.sessionId.isEmpty()) {
                 _state.update {

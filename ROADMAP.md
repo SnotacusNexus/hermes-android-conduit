@@ -24,7 +24,8 @@ Checked boxes are in the code today.
 - [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)
 - [ ] Attachments: camera, files, audio, paste-to-attachment
 - [ ] Image mosaic, viewer, swipe, save/share
-- [ ] Steer / queue / stop; context meter, Compress Now, cost
+- [x] Steer (mid-turn `session.steer`), stop with generation fence, context meter (`session.stats`), Usage dialog, Compress Now (`session.mutate operation=compress`)
+- [ ] Queue display + cost ($)
 - [x] Rename / archive / delete sessions (row ⋮ menu: `session.mutate` operation=rename|archive|delete on the authority, `session.title`/`session.archive`/`session.delete` otherwise)
 - [ ] Branch, pin, Done marks, categories
 - [ ] Projects + project chats

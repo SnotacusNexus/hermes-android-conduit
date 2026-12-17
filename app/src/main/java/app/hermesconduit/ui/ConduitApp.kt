@@ -30,6 +30,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import java.util.Locale
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -304,6 +305,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         ClarifyDialog(c) { answers -> vm.respondClarify(answers) }
     }
     if (state.showModelPicker) ModelPickerDialog(state, vm)
+    if (state.showStats) StatsDialog(state, vm)
     Scaffold(
         topBar = {
             TopAppBar(
@@ -314,6 +316,14 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    state.stats?.let { st ->
+                        val label = if (st.contextLength != null && st.contextLength > 0)
+                            "${fmtTokens(st.contextTokens)}/${fmtTokens(st.contextLength)}"
+                        else fmtTokens(st.contextTokens)
+                        TextButton(onClick = { vm.openStats() }) {
+                            Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        }
+                    }
                     TextButton(onClick = { vm.openModelPicker() }) {
                         Text(
                             state.model?.substringAfterLast('/') ?: "Model",
@@ -560,5 +570,43 @@ private fun RenameDialog(row: SessionRow, onCancel: () -> Unit, onRename: (Strin
             TextButton(onClick = { if (title.isNotBlank()) onRename(title.trim()) }) { Text("Rename") }
         },
         dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+    )
+}
+
+
+private fun fmtTokens(n: Int): String = when {
+    n >= 1_000_000 -> String.format(Locale.US, "%.1fM", n / 1_000_000.0)
+    n >= 100_000 -> "${n / 1000}k"
+    n >= 1_000 -> String.format(Locale.US, "%.1fk", n / 1_000.0)
+    else -> n.toString()
+}
+
+@Composable
+private fun StatsDialog(state: ConduitUiState, vm: ConduitViewModel) {
+    val st = state.stats
+    AlertDialog(
+        onDismissRequest = { vm.closeStats() },
+        title = { Text("Usage") },
+        text = {
+            Column {
+                if (st == null) {
+                    Text("Loading…")
+                } else {
+                    val pct = if (st.contextLength != null && st.contextLength > 0)
+                        " (${(100.0 * st.contextTokens / st.contextLength).toInt()}%)" else ""
+                    Text("Context: ${fmtTokens(st.contextTokens)}" + (st.contextLength?.let { " / ${fmtTokens(it)}" } ?: "") + pct)
+                    Spacer(Modifier.height(4.dp))
+                    Text("In ${fmtTokens(st.inputTokens)} · Out ${fmtTokens(st.outputTokens)} · Cache ${fmtTokens(st.cacheReadTokens)}")
+                    Spacer(Modifier.height(4.dp))
+                    Text("Total ${fmtTokens(st.totalTokens)} · Compressions ${st.compressions}")
+                    Spacer(Modifier.height(4.dp))
+                    Text("${st.provider}/${st.model}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { vm.compressNow() }) { Text("Compress now") }
+        },
+        dismissButton = { TextButton(onClick = { vm.closeStats() }) { Text("Close") } },
     )
 }

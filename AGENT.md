@@ -109,6 +109,21 @@ requests), attachments/images, folders/projects, model picker (`model.options`,
 The iOS client tolerates older gateways by catching `refusesUnknownParam(field)` and retrying without;
 our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
 
+**Execution generation is the turn fence** (this is the one that bites):
+- `session.interrupt` and `session.steer` take `execution_generation` on the authority; send 0 or omit it
+  and the gateway answers `stale_generation`. We keep it from `session.resume`, from every event's
+  `execution_generation` field (only moves forward), and from the `prompt.submit` receipt.
+- On `stale_generation`, re-`session.resume` to read the fresh fences and retry the control once.
+- A turn already running: `session.steer {session_id, execution_generation, text}` instead of a second
+  `prompt.submit` (`status: rejected` → fall back to submit).
+- Compression: `session.mutate {operation: "compress", expected_generation, payload: {}}` on the authority
+  (long timeout — 10 min), not `slash.exec "/compress"`; legacy is `session.compress`. Re-resume after to
+  adopt the compressed transcript.
+- Image attach: `image.attach_bytes` only works on a resumed session (`permission_denied` otherwise);
+  staged images go with `prompt.submit.attachments: [{path, mime}]` on the authority.
+- `session.stats` → `context_tokens / context_length / compression_count / input_tokens / …` powers the
+  top-bar meter (tap → Usage dialog → Compress now).
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response
@@ -129,3 +144,5 @@ frame: `{"jsonrpc":"2.0","id":"srq-…","result":{…}}`.
   is the reliable screenshot path; `uiautomator dump` returns nothing there.
 - Phone (wireless debugging, port changes): `adb connect 192.168.10.159:<port>` (found via
   `adb mdns services` / nmap on 30000-45000); wireless debugging dies on reboot.
+- `waydroid app install` returns before the package replace settles: force-stop, install, wait ~12 s
+  before launching or `installPackageLI` kills the process you just started.
