@@ -160,6 +160,8 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showPulse -> PulseScreen(state, vm)
                 state.showTasks -> TasksScreen(state, vm)
                 state.showInbox -> InboxScreen(state, vm)
+                state.botOverviewName != null -> BotOverviewScreen(state, vm)
+                state.showBots -> BotsScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
@@ -358,6 +360,12 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 onClick = { menu = false; vm.openPulse() },
                             )
                         }
+                        if (state.botsSupported) {
+                            DropdownMenuItem(
+                                text = { Text("Bots") },
+                                onClick = { menu = false; vm.openBots() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Settings") },
                             onClick = { menu = false; vm.openSettings() },
@@ -399,6 +407,7 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 }
             }
+            BotsStrip(state, vm)
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
@@ -749,6 +758,14 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 DropdownMenuItem(
                                     text = { Text("Inbox") },
                                     onClick = { chatMenu = false; vm.openInbox() },
+                                )
+                            }
+                            val botName = state.currentBotProfile
+                            val botRow = if (botName != null) state.bots.firstOrNull { it.name == botName } else null
+                            if (botRow != null) {
+                                DropdownMenuItem(
+                                    text = { Text("Bot info") },
+                                    onClick = { chatMenu = false; vm.openBotOverview(botRow) },
                                 )
                             }
                         }

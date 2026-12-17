@@ -473,6 +473,91 @@ class ConduitExtras(private val api: HermesApi) {
         parseChatKanbanTasks(api.get(path("sessions/kanban-tasks") + "?" + sid(sessionId), timeoutMs = 10_000))
     }
 
+    // ---------------------------------------- Bots Home REST (docs/CONTRACT_BOTS.md §5-§9)
+
+    /**
+     * Per-bot plugin routes answer 404 `Plugin not found` when the bot's own Conduit plugin is
+     * off; that is a normal per-bot state and must NOT flip the dashboard's [available] off,
+     * so bot helpers use this catcher instead of [call].
+     */
+    private suspend fun <T> botCall(block: suspend () -> T?): T? = try {
+        block()
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    /** `?profile=<name>` — omitted for the default profile (contract §10.2). */
+    private fun profileQuery(profile: String?, extra: String = ""): String {
+        val parts = ArrayList<String>()
+        val p = profile?.trim() ?: ""
+        if (p.isNotEmpty() && p != "default") parts.add("profile=" + Uri.encode(p))
+        if (extra.isNotEmpty()) parts.add(extra)
+        return if (parts.isEmpty()) "" else "?" + parts.joinToString("&")
+    }
+
+    /** `GET /workstreams` for one bot (cap `bot-workstreams`). Null when plugin is off for it. */
+    suspend fun botWorkstreams(profile: String?): app.hermesconduit.model.BotWorkSnapshot? = botCall {
+        if (!has("bot-workstreams")) return@botCall null
+        val res = api.get(path("workstreams") + profileQuery(profile), timeoutMs = 20_000) ?: return@botCall null
+        app.hermesconduit.model.parseBotWorkSnapshot(res)
+    }
+
+    /** `GET /waiting?profile=` → count of the bot's waiting rows (cap `waiting-list`). */
+    suspend fun botWaitingCount(profile: String?): Int? = botCall {
+        if (!has("waiting-list")) return@botCall null
+        val res = api.get(path("waiting") + profileQuery(profile), timeoutMs = 20_000)
+        app.hermesconduit.model.parseWaitingCount(res)
+    }
+
+    /** `GET /live-steps?profile=<bot>` (cap `live-steps`, 6 s timeout). */
+    suspend fun botLiveSteps(profile: String?): Map<String, LiveStep> = botCall {
+        if (!has("live-steps")) return@botCall emptyMap()
+        parseLiveSteps(api.get(path("live-steps") + profileQuery(profile), timeoutMs = 6_000))
+    } ?: emptyMap()
+
+    /** `GET /directory/holds?profile=` (cap `bot-directory`). */
+    suspend fun botHolds(profile: String?): app.hermesconduit.model.BotHolds? = botCall {
+        if (!has("bot-directory")) return@botCall null
+        val res = api.get(path("directory/holds") + profileQuery(profile), timeoutMs = 20_000) ?: return@botCall null
+        app.hermesconduit.model.parseBotHolds(res)
+    }
+
+    /** `GET /directory/policy` — host-wide table (cap `bot-directory`). */
+    suspend fun botPolicy(): app.hermesconduit.model.BotDirectoryPolicy? = botCall {
+        if (!has("bot-directory")) return@botCall null
+        val res = api.get(path("directory/policy"), timeoutMs = 20_000) ?: return@botCall null
+        app.hermesconduit.model.parseBotPolicy(res)
+    }
+
+    /** `GET /profiles/plugin?name=<bot>` (cap `bot-plugin`). Names the bot with `name=`, never `profile=`. */
+    suspend fun botPluginState(name: String): app.hermesconduit.model.BotPluginState? = botCall {
+        if (!has("bot-plugin") || name.isBlank()) return@botCall null
+        val res = api.get(path("profiles/plugin") + "?name=" + Uri.encode(name), timeoutMs = 20_000)
+        app.hermesconduit.model.parseBotPluginState(res)
+    }
+
+    /**
+     * `POST /profiles/plugin {name}` — turns the bot's own Conduit plugin on (server timeout 90 s;
+     * client 100 s). Returns the state, or sets [error] to the plugin's `detail`.
+     */
+    suspend fun botTurnOnPlugin(name: String): FeedOp<app.hermesconduit.model.BotPluginState> {
+        if (!has("bot-plugin") || name.isBlank()) return FeedOp(null, "This host can't turn the plugin on.")
+        return try {
+            val body = buildJsonObject { put("name", name) }
+            val res = api.post(path("profiles/plugin"), body, timeoutMs = 100_000)
+            val st = app.hermesconduit.model.parseBotPluginState(res)
+            if (st == null) FeedOp(null, "Unexpected answer from the host") else FeedOp(st, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
     private companion object {
         const val BASE = "/api/plugins/conduit_push"
     }

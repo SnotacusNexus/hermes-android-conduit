@@ -17,6 +17,25 @@ import androidx.lifecycle.viewModelScope
 import app.hermesconduit.data.ConnectionStore
 import app.hermesconduit.model.ArtifactItem
 import app.hermesconduit.model.ArtifactPin
+import app.hermesconduit.model.BotChatLookupRow
+import app.hermesconduit.model.BotChatResolution
+import app.hermesconduit.model.BotDetails
+import app.hermesconduit.model.BotDirectoryPolicy
+import app.hermesconduit.model.BotHolds
+import app.hermesconduit.model.BotPluginState
+import app.hermesconduit.model.BotProfile
+import app.hermesconduit.model.BotSlug
+import app.hermesconduit.model.BotStatus
+import app.hermesconduit.model.BotWorkSnapshot
+import app.hermesconduit.model.BOT_CHAT_TITLE
+import app.hermesconduit.model.botStatusFrom
+import app.hermesconduit.model.isBotChatTitleCollision
+import app.hermesconduit.model.isMissingMethodError
+import app.hermesconduit.model.isShapeRefusal
+import app.hermesconduit.model.parseBotChatLookup
+import app.hermesconduit.model.parseBotDetails
+import app.hermesconduit.model.parseBotRoster
+import app.hermesconduit.model.resolveBotChat
 import app.hermesconduit.model.CardAction
 import app.hermesconduit.model.ChatDoneMark
 import app.hermesconduit.model.ChatKanbanTask
@@ -435,6 +454,36 @@ data class ConduitUiState(
     val feedReport: FeedReport? = null,
     val feedBusy: Boolean = false,
     val feedError: String? = null,
+    // ---- Bots Home (docs/CONTRACT_BOTS.md) ----
+    /** True once `profiles.list` has answered successfully (the Bots menu entry gates on it). */
+    val botsSupported: Boolean = false,
+    val showBots: Boolean = false,
+    val bots: List<BotProfile> = emptyList(),
+    val botsLoading: Boolean = false,
+    val botsError: String? = null,
+    /** "grid" or "list" layout for Bots Home. */
+    val botsView: String = "grid",
+    val botNotice: String? = null,
+    val botOpError: String? = null,
+    val botAvatars: Map<String, String> = emptyMap(),
+    val botStatuses: Map<String, BotStatus> = emptyMap(),
+    /** Non-null while a bot overview is on screen. */
+    val botOverviewName: String? = null,
+    val botDetails: BotDetails? = null,
+    val botDetailsLoading: Boolean = false,
+    val botWork: BotWorkSnapshot? = null,
+    val botWorkLoading: Boolean = false,
+    val botHolds: BotHolds? = null,
+    val botHoldsLoading: Boolean = false,
+    val botPolicy: BotDirectoryPolicy? = null,
+    val botPolicyLoading: Boolean = false,
+    val botPlugin: BotPluginState? = null,
+    val botPluginBusy: Boolean = false,
+    val botBusy: Boolean = false,
+    val botDeleteTarget: BotProfile? = null,
+    /** Set while the open chat is a bot's canonical Bot Chat (drives profile-scoped RPCs). */
+    val currentBotProfile: String? = null,
+    val currentBotLabel: String? = null,
     // ---- in-app update (download portal) ----
     val updateChecking: Boolean = false,
     val updateDownloading: Boolean = false,
@@ -653,6 +702,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     private var rpc: HermesRpc? = null
     private var api: HermesApi? = null
+    /** Session id → bot profile for profile-scoped session RPCs (Bot Chats live in the bot's state.db). */
+    private val sessionProfiles = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private var botsPollJob: Job? = null
+    private var botOpenFlight: String? = null
+    private val botAvatarTried = java.util.Collections.synchronizedSet(HashSet<String>())
     private var pulse: PulseClient? = null
     private var pulsePollJob: Job? = null
     private var pulseSeenMarked: Boolean = false
@@ -800,6 +854,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 loadSessions()
+                launch { loadBotRoster(silent = true) }
             } catch (e: Exception) {
                 _state.update { it.copy(connecting = false, error = e.message ?: "Connection failed") }
             }
@@ -814,6 +869,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         stopPulsePolling()
         stopTasksPolling()
         stopFeedsPolling()
+        botsPollJob?.cancel()
+        botsPollJob = null
+        botOpenFlight = null
+        sessionProfiles.clear()
+        botAvatarTried.clear()
         extras = null
         surfaces = null
         pulse = null
@@ -849,6 +909,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 feedReportsLoading = false, feedReportsMore = false, feedReportsFeedId = null,
                 feedReportsUnreadOnly = false, feedReport = null, feedBusy = false, feedError = null,
                 pagePreview = null, mediaDataUrl = null, wsFile = null, wsGitDiff = null,
+                botsSupported = false, showBots = false, bots = emptyList(), botsLoading = false,
+                botsError = null, botNotice = null, botOpError = null, botAvatars = emptyMap(),
+                botStatuses = emptyMap(), botOverviewName = null, botDetails = null,
+                botDetailsLoading = false, botWork = null, botWorkLoading = false,
+                botHolds = null, botHoldsLoading = false, botPolicy = null, botPolicyLoading = false,
+                botPlugin = null, botPluginBusy = false, botBusy = false, botDeleteTarget = null,
+                currentBotProfile = null, currentBotLabel = null,
             )
         }
     }
@@ -865,6 +932,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val sorted = rows.sortedBy { if (it.id in pinned) 0 else 1 }
                 _state.update { it.copy(sessions = sorted, loadingSessions = false) }
                 refreshChatExtras()
+                if (!_state.value.botsSupported) loadBotRoster(silent = true)
                 val st = _state.value
                 if (st.current == null) {
                     when {
@@ -943,9 +1011,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         openSession(row)
     }
 
-    fun openSession(row: SessionRow) {
+    fun openSession(row: SessionRow, profile: String? = null, label: String? = null) {
         val client = rpc ?: return
-        store.lastSession = row.id
+        val botProfile = profile?.takeIf { it.isNotBlank() } ?: sessionProfiles[row.id]
+        if (botProfile != null) sessionProfiles[row.id] = botProfile
+        if (botProfile == null) store.lastSession = row.id
         if (row.title.isNotBlank()) {
             store.lastTitle = row.title
             HermesWidgetProvider.refresh(getApplication())
@@ -957,6 +1027,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(
                 current = row, messages = emptyList(), busy = false, error = null,
+                currentBotProfile = botProfile,
+                currentBotLabel = if (botProfile != null) (label ?: row.title.ifBlank { null }) else null,
                 chatUsage = null, replySpeeds = emptyList(), contextBaseline = null,
                 predictions = emptyList(), liveWork = null, liveStep = null,
                 loadingOlder = false, hasMoreHistory = false,
@@ -972,6 +1044,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     put("session_id", row.id)
                     put("cols", 96)
                     put("source", "desktop")
+                    if (botProfile != null) put("profile", botProfile)
                 }, timeoutMs = 120_000)
                 val msgs = (res.jsonObject["messages"] as? JsonArray)
                     ?.mapNotNull { it as? JsonObject }
@@ -1021,6 +1094,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(
                 current = null, messages = emptyList(), busy = false,
+                currentBotProfile = null, currentBotLabel = null,
                 chatUsage = null, replySpeeds = emptyList(), contextBaseline = null,
                 predictions = emptyList(), liveWork = null, liveStep = null,
                 loadingOlder = false, hasMoreHistory = false,
@@ -1031,6 +1105,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun sendPrompt(text: String) = sendPromptInternal(text, null, null)
+
+    /** Add the session's bot profile to a session-scoped RPC (Bot Chats live in the bot's profile db). */
+    private fun profiled(sessionId: String, params: JsonObject): JsonObject {
+        val p = sessionProfiles[sessionId]?.takeIf { it.isNotBlank() } ?: return params
+        return JsonObject(params + ("profile" to JsonPrimitive(p)))
+    }
 
     /**
      * Send a chat message. When [tapId] is given (a card tap already POSTed to /boards/taps), the
@@ -1056,10 +1136,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             var delivered = false
             try {
                 if (text.startsWith("/")) {
-                    val res = client.call("slash.exec", buildJsonObject {
+                    val res = client.call("slash.exec", profiled(cur.id, buildJsonObject {
                         put("session_id", cur.id)
                         put("command", text)
-                    }, timeoutMs = 120_000)
+                    }), timeoutMs = 120_000)
                     val o = res.jsonObject
                     val out = listOfNotNull(o.str("output"), o.str("display"), o.str("message"), o.str("notice"))
                         .firstOrNull { it.isNotBlank() } ?: o.str("type") ?: "ok"
@@ -1082,11 +1162,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 // second prompt (a second prompt queues behind the turn and never reaches the agent).
                 if (authority && _state.value.busy) {
                     val steerParams = {
-                        buildJsonObject {
+                        profiled(cur.id, buildJsonObject {
                             put("session_id", cur.id)
                             put("execution_generation", generation)
                             put("text", promptText)
-                        }
+                        })
                     }
                     val status = try {
                         client.call("session.steer", steerParams()).jsonObject.str("status")
@@ -1102,7 +1182,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
-                val receipt = client.call("prompt.submit", buildJsonObject {
+                val receipt = client.call("prompt.submit", profiled(cur.id, buildJsonObject {
                     put("session_id", cur.id)
                     put("text", promptText)
                     if (authority) {
@@ -1116,7 +1196,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                             })
                         }
                     }
-                })
+                }))
                 val rc = receipt.jsonObject
                 rc.int("execution_generation")?.let { g -> generation = maxOf(generation, g) }
                 val queuedNow = rc.str("status") == "queued"
@@ -1322,11 +1402,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private suspend fun refreshFences(client: HermesRpc, sessionId: String) {
-        val r = client.call("session.resume", buildJsonObject {
+        val r = client.call("session.resume", profiled(sessionId, buildJsonObject {
             put("session_id", sessionId)
             put("cols", 96)
             put("source", "desktop")
-        }, timeoutMs = 120_000)
+        }), timeoutMs = 120_000)
         revision = r.jsonObject.int("revision") ?: revision
         generation = r.jsonObject.int("execution_generation") ?: generation
     }
@@ -1336,10 +1416,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _state.value.current ?: return
         viewModelScope.launch {
             try {
-                val params = { buildJsonObject {
+                val params = { profiled(cur.id, buildJsonObject {
                     put("session_id", cur.id)
                     if (client.sessionAuthority.value) put("execution_generation", generation)
-                } }
+                }) }
                 try {
                     client.call("session.interrupt", params())
                 } catch (e: Exception) {
@@ -2403,7 +2483,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _state.value.current ?: return
         viewModelScope.launch {
             try {
-                val r = client.call("session.stats", buildJsonObject { put("session_id", cur.id) }, timeoutMs = 60_000).jsonObject
+                val r = client.call("session.stats", profiled(cur.id, buildJsonObject { put("session_id", cur.id) }), timeoutMs = 60_000).jsonObject
                 val st = SessionStats(
                     contextTokens = r.int("context_tokens") ?: 0,
                     contextLength = r.int("context_length") ?: r.int("config_context_length"),
@@ -2430,11 +2510,11 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun closeStats() = _state.update { it.copy(showStats = false) }
 
     private suspend fun refreshTranscript(client: HermesRpc, row: SessionRow) {
-        val res = client.call("session.resume", buildJsonObject {
+        val res = client.call("session.resume", profiled(row.id, buildJsonObject {
             put("session_id", row.id)
             put("cols", 96)
             put("source", "desktop")
-        }, timeoutMs = 120_000).jsonObject
+        }), timeoutMs = 120_000).jsonObject
         val msgs = (res["messages"] as? JsonArray)?.mapNotNull { it as? JsonObject }?.let { messagesFromRows(it) } ?: emptyList()
         revision = res.int("revision") ?: revision
         generation = res.int("execution_generation") ?: generation
@@ -2469,7 +2549,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val cur = _state.value.current ?: return
         viewModelScope.launch {
             try {
-                val res = client.call("commands.catalog", buildJsonObject { put("session_id", cur.id) }, timeoutMs = 60_000)
+                val res = client.call("commands.catalog", profiled(cur.id, buildJsonObject { put("session_id", cur.id) }), timeoutMs = 60_000)
                 val pairs = res.jsonObject["pairs"] as? JsonArray
                 val list = pairs?.mapNotNull { el ->
                     val arr = el as? JsonArray ?: return@mapNotNull null
@@ -2577,6 +2657,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         rev: Int? = null,
         fencesGeneration: Boolean = false,
         timeoutMs: Long = 60_000,
+        profile: String? = null,
     ): kotlinx.serialization.json.JsonElement {
         val isCurrent = _state.value.current?.id == sessionId
         var revNow = rev ?: (if (isCurrent) revision else 0)
@@ -2586,6 +2667,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             put("request_id", UUID.randomUUID().toString())
             put("operation", operation)
             put("expected_revision", r)
+            if (!profile.isNullOrBlank()) put("profile", profile)
             // delete/model/compress/branch/rewind/reset refuse without the generation fence.
             if (fencesGeneration) put("expected_generation", genNow)
             put("payload", payload)
@@ -2615,9 +2697,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 if (client.sessionAuthority.value) {
-                    authorityMutate(client, row.id, "rename", buildJsonObject { put("title", title) })
+                    authorityMutate(client, row.id, "rename", buildJsonObject { put("title", title) }, profile = sessionProfiles[row.id])
                 } else {
-                    client.call("session.title", buildJsonObject { put("session_id", row.id); put("title", title) })
+                    client.call("session.title", profiled(row.id, buildJsonObject { put("session_id", row.id); put("title", title) }))
                 }
                 _state.update { st ->
                     st.copy(
@@ -5150,6 +5232,529 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             }
             loadFeeds(silent = true)
             onDone(true)
+        }
+    }
+
+    // ======================================================================
+    // Bots Home / Bot Chat (docs/CONTRACT_BOTS.md)
+    // Bots are Hermes profiles: roster from RPC profiles.list, canonical chat = the
+    // profile's one session titled exactly "Bot Chat" (lookup → adopt/create → resume with
+    // "profile"). Workstreams / holds / policy / waiting / profiles-plugin are conduit_push
+    // REST calls on ConduitExtras, capability-gated; per-bot 404 Plugin not found is a normal
+    // "plugin off for that bot" state and shows as unavailable instead of an error.
+    // ======================================================================
+
+    fun openBots() {
+        _state.update { it.copy(showBots = true, botsError = null, botNotice = null, botOpError = null) }
+        loadBotRoster()
+        startBotsPolling()
+    }
+
+    fun closeBots() {
+        stopBotsPolling()
+        _state.update {
+            it.copy(
+                showBots = false, botOverviewName = null, botDetails = null, botWork = null,
+                botHolds = null, botPolicy = null, botPlugin = null, botOpError = null,
+                botDeleteTarget = null, botNotice = null,
+            )
+        }
+    }
+
+    fun setBotsView(v: String) = _state.update { it.copy(botsView = if (v == "list") "list" else "grid") }
+
+    fun clearBotNotice() = _state.update { it.copy(botNotice = null, botOpError = null) }
+
+    /** `profiles.list` → roster. Missing method (-32601) hides Bot Mode (`botsSupported=false`). */
+    fun loadBotRoster(silent: Boolean = false) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            if (!silent) _state.update { it.copy(botsLoading = true, botsError = null) }
+            try {
+                val res = client.call("profiles.list", buildJsonObject { }, timeoutMs = 45_000).jsonObject
+                val roster = parseBotRoster(res)
+                if (roster == null) {
+                    _state.update { it.copy(botsLoading = false, botsError = "Unexpected answer from the host") }
+                    return@launch
+                }
+                _state.update { it.copy(bots = roster, botsLoading = false, botsError = null, botsSupported = true) }
+                loadBotAvatars()
+                loadBotPreviews(roster)
+                if (_state.value.showBots || _state.value.botOverviewName != null) refreshBotStatuses()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val msg = e.message ?: "profiles.list failed"
+                if (isMissingMethodError(msg)) {
+                    _state.update { it.copy(botsLoading = false, botsSupported = false, showBots = false) }
+                } else {
+                    _state.update {
+                        it.copy(
+                            botsLoading = false,
+                            botsError = if (silent) it.botsError else "Couldn't load bots: " + msg,
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /** Avatars (`profiles.get_asset name, asset:"avatar"`) for visible bots, once per connection. */
+    private fun loadBotAvatars() {
+        val client = rpc ?: return
+        val targets = _state.value.bots
+            .filter { it.hasAvatar && !it.isHidden && !it.isDefault }
+            .map { it.name }
+            .filter { botAvatarTried.add(it) }
+            .take(24)
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            for (name in targets) {
+                try {
+                    val res = client.call("profiles.get_asset", buildJsonObject {
+                        put("name", name)
+                        put("asset", "avatar")
+                    }, timeoutMs = 15_000).jsonObject
+                    if (res.bool("found") == true) {
+                        val data = res.str("data") ?: continue
+                        if (data.startsWith("data:")) {
+                            _state.update { it.copy(botAvatars = it.botAvatars + (name to data)) }
+                        }
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /** `latest-preview` for each bot's canonical chat id (idle subtitle, cap `latest-preview`). */
+    private fun loadBotPreviews(roster: List<BotProfile>) {
+        val ex = extras ?: return
+        if (!ex.has("latest-preview")) return
+        val known = _state.value.previews.keys
+        val want = roster.mapNotNull { it.canonicalSessionId }.filter { it !in known }.take(60)
+        if (want.isEmpty()) return
+        viewModelScope.launch {
+            val got = ex.latestPreviews(want) ?: return@launch
+            if (got.isEmpty()) return@launch
+            _state.update { it.copy(previews = it.previews + got) }
+        }
+    }
+
+    /** Per-bot Bots Home status: `/workstreams` counts + `/waiting` count (caps gated inside extras). */
+    private fun refreshBotStatuses() {
+        val ex = extras ?: return
+        if (!ex.has("bot-workstreams") && !ex.has("waiting-list")) return
+        val bots = _state.value.bots.filter { !it.isHidden }
+        if (bots.isEmpty()) return
+        val canWork = ex.has("bot-workstreams") && ex.available
+        val canWait = ex.has("waiting-list") && ex.available
+        if (!canWork && !canWait) return
+        viewModelScope.launch {
+            val out = LinkedHashMap<String, BotStatus>()
+            for (b in bots) {
+                if (!_state.value.showBots && _state.value.botOverviewName == null) break
+                val work = if (canWork) ex.botWorkstreams(b.name) else null
+                val waiting = if (canWait) ex.botWaitingCount(b.name) else null
+                out[b.name] = botStatusFrom(work, waiting ?: 0)
+            }
+            if (out.isNotEmpty()) _state.update { it.copy(botStatuses = it.botStatuses + out) }
+        }
+    }
+
+    private fun startBotsPolling() {
+        botsPollJob?.cancel()
+        botsPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(20_000)
+                val st = _state.value
+                if (!st.showBots || !st.connected || !st.botsSupported) break
+                if (!inForeground) continue
+                loadBotRoster(silent = true)
+                st.botOverviewName?.let { name ->
+                    st.bots.firstOrNull { it.name == name }?.let { b -> loadBotOverviewWork(b) }
+                }
+            }
+        }
+    }
+
+    private fun stopBotsPolling() {
+        botsPollJob?.cancel()
+        botsPollJob = null
+    }
+
+    // ---- canonical Bot Chat open (§3) ----
+
+    private suspend fun lookupBotChat(client: HermesRpc, name: String): List<BotChatLookupRow> {
+        val res = client.call("session.list", buildJsonObject {
+            put("profile", name)
+            put("title", BOT_CHAT_TITLE)
+            put("limit", 200)
+            put("include_hidden", true)
+        }, timeoutMs = 30_000).jsonObject
+        return parseBotChatLookup(res)
+            ?: throw IllegalStateException("The host answered the Bot Chat lookup in an unexpected shape")
+    }
+
+    /** Tap on a bot: identity lookup → open confirmed row, refuse unconfirmed absence, or create. */
+    fun openBotChat(bot: BotProfile) {
+        val client = rpc ?: return
+        if (botOpenFlight != null) return
+        botOpenFlight = bot.name
+        _state.update { it.copy(botNotice = null, botOpError = null) }
+        viewModelScope.launch {
+            try {
+                val rows = lookupBotChat(client, bot.name)
+                when (val r = resolveBotChat(rows, bot.canonicalSessionId)) {
+                    is BotChatResolution.UnconfirmedAbsence -> _state.update {
+                        it.copy(botNotice = "Couldn't confirm " + bot.displayLabel + "'s Bot Chat — tap again to retry.")
+                    }
+                    is BotChatResolution.OpenExisting -> openBotChatSession(bot, r.registryId, r.resumeId)
+                    is BotChatResolution.Create -> createBotChatSessionFor(client, bot)
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(botNotice = "Couldn't open " + bot.displayLabel + "'s Bot Chat: " + (e.message ?: "error"))
+                }
+            } finally {
+                botOpenFlight = null
+            }
+        }
+    }
+
+    /** Create the forever chat only after confirmed absence, then title it "Bot Chat" eagerly (§3.3). */
+    private suspend fun createBotChatSessionFor(client: HermesRpc, bot: BotProfile) {
+        val authority = client.sessionAuthority.value
+        fun baseParams() = buildJsonObject {
+            put("profile", bot.name)
+            put("title", BOT_CHAT_TITLE)
+            put("hidden", true)
+            put("follow_profile_config", true)
+        }
+        fun authorityParams() = buildJsonObject {
+            put("profile", bot.name)
+            put("title", BOT_CHAT_TITLE)
+            put("hidden", true)
+            put("follow_profile_config", true)
+            put("source", "gui")
+            put("request_id", UUID.randomUUID().toString())
+        }
+        fun legacyParams() = buildJsonObject {
+            put("profile", bot.name)
+            put("title", BOT_CHAT_TITLE)
+            put("hidden", true)
+            put("follow_profile_config", true)
+            put("cols", 96)
+            put("source", "desktop")
+        }
+        val created = try {
+            try {
+                client.call("session.create", if (authority) authorityParams() else legacyParams(), timeoutMs = 45_000).jsonObject
+            } catch (e: Exception) {
+                if (!authority && isShapeRefusal(e)) {
+                    // Older/newer gateways want the authority shape (source gui + request_id).
+                    client.call("session.create", authorityParams(), timeoutMs = 45_000).jsonObject
+                } else throw e
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isBotChatTitleCollision(e)) {
+                adoptWinningBotChat(client, bot)
+                return
+            }
+            throw e
+        }
+        val sid = created.str("session_id")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: throw IllegalStateException("session.create returned no session id")
+        val stored = listOf("stored_session_id", "storedSessionId", "session_key")
+            .mapNotNull { created.str(it)?.trim() }.firstOrNull { it.isNotEmpty() }
+        // Eager title materializes the lazy hidden row before any open (adopt-before-mint on collision).
+        try {
+            if (client.sessionAuthority.value) {
+                authorityMutate(client, sid, "rename", buildJsonObject { put("title", BOT_CHAT_TITLE) }, profile = bot.name)
+            } else {
+                try {
+                    client.call("session.title", JsonObject(baseParams() + mapOf(
+                        "session_id" to JsonPrimitive(sid),
+                        "title" to JsonPrimitive(BOT_CHAT_TITLE),
+                    )), timeoutMs = 30_000)
+                } catch (e: Exception) {
+                    if (isShapeRefusal(e)) {
+                        authorityMutate(client, sid, "rename", buildJsonObject { put("title", BOT_CHAT_TITLE) }, profile = bot.name)
+                    } else throw e
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isBotChatTitleCollision(e)) {
+                adoptWinningBotChat(client, bot)
+                return
+            }
+            throw e
+        }
+        sessionProfiles[sid] = bot.name
+        if (stored == null) {
+            // No stored id named: the lookup just landed on the titled chat; open the winner.
+            adoptWinningBotChat(client, bot)
+            return
+        }
+        sessionProfiles[stored] = bot.name
+        openBotChatSession(bot, registryId = stored, resumeId = stored)
+    }
+
+    private suspend fun adoptWinningBotChat(client: HermesRpc, bot: BotProfile) {
+        val rows = lookupBotChat(client, bot.name)
+        when (val r = resolveBotChat(rows, bot.canonicalSessionId)) {
+            is BotChatResolution.OpenExisting -> openBotChatSession(bot, r.registryId, r.resumeId)
+            else -> _state.update {
+                it.copy(botNotice = "Couldn't confirm " + bot.displayLabel + "'s Bot Chat — tap again to retry.")
+            }
+        }
+    }
+
+    private fun openBotChatSession(bot: BotProfile, registryId: String, resumeId: String) {
+        sessionProfiles[resumeId] = bot.name
+        if (registryId.isNotBlank()) sessionProfiles[registryId] = bot.name
+        stopBotsPolling()
+        _state.update { it.copy(showBots = false, botOverviewName = null, botNotice = null) }
+        openSession(SessionRow(id = resumeId, title = bot.displayLabel), profile = bot.name, label = bot.displayLabel)
+    }
+
+    // ---- bot overview (§4): details, work, holds, policy, plugin state ----
+
+    fun openBotOverview(bot: BotProfile) {
+        _state.update {
+            it.copy(
+                botOverviewName = bot.name, botDetails = null, botWork = null, botHolds = null,
+                botPolicy = null, botPlugin = null, botOpError = null, botDeleteTarget = null,
+                botDetailsLoading = true, botWorkLoading = true, botHoldsLoading = true,
+                botPolicyLoading = true,
+            )
+        }
+        loadBotDetails(bot.name)
+        loadBotOverviewWork(bot)
+        loadBotHolds(bot)
+        loadBotPolicy()
+        loadBotPlugin(bot.name)
+    }
+
+    fun closeBotOverview() {
+        _state.update {
+            it.copy(
+                botOverviewName = null, botDetails = null, botDetailsLoading = false, botWork = null,
+                botWorkLoading = false, botHolds = null, botHoldsLoading = false, botPolicy = null,
+                botPolicyLoading = false, botPlugin = null, botPluginBusy = false, botDeleteTarget = null,
+                botOpError = null,
+            )
+        }
+    }
+
+    fun refreshBotOverview() {
+        val name = _state.value.botOverviewName ?: return
+        val bot = _state.value.bots.firstOrNull { it.name == name } ?: return
+        _state.update { it.copy(botDetailsLoading = true, botWorkLoading = true, botHoldsLoading = true, botPolicyLoading = true) }
+        loadBotDetails(name)
+        loadBotOverviewWork(bot)
+        loadBotHolds(bot)
+        loadBotPolicy()
+        loadBotPlugin(name)
+    }
+
+    private fun loadBotDetails(name: String) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                val res = client.call("profiles.describe", buildJsonObject { put("name", name) }, timeoutMs = 45_000).jsonObject
+                if (_state.value.botOverviewName != name) return@launch
+                _state.update { it.copy(botDetails = parseBotDetails(res), botDetailsLoading = false) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                if (_state.value.botOverviewName == name) _state.update { it.copy(botDetailsLoading = false) }
+            }
+        }
+    }
+
+    private fun loadBotOverviewWork(bot: BotProfile) {
+        val ex = extras ?: run {
+            _state.update { it.copy(botWorkLoading = false) }
+            return
+        }
+        if (!ex.has("bot-workstreams")) {
+            _state.update { it.copy(botWorkLoading = false, botWork = null) }
+            return
+        }
+        viewModelScope.launch {
+            val snap = ex.botWorkstreams(bot.name)
+            if (_state.value.botOverviewName != bot.name) return@launch
+            _state.update {
+                it.copy(
+                    botWork = snap,
+                    botWorkLoading = false,
+                    botStatuses = it.botStatuses + (bot.name to botStatusFrom(snap, it.botStatuses[bot.name]?.waiting ?: 0)),
+                )
+            }
+        }
+    }
+
+    private fun loadBotHolds(bot: BotProfile) {
+        val ex = extras ?: run {
+            _state.update { it.copy(botHoldsLoading = false) }
+            return
+        }
+        if (!ex.has("bot-directory")) {
+            _state.update { it.copy(botHoldsLoading = false, botHolds = null) }
+            return
+        }
+        viewModelScope.launch {
+            val holds = ex.botHolds(bot.name)
+            if (_state.value.botOverviewName != bot.name) return@launch
+            _state.update { it.copy(botHolds = holds, botHoldsLoading = false) }
+        }
+    }
+
+    private fun loadBotPolicy() {
+        val ex = extras ?: run {
+            _state.update { it.copy(botPolicyLoading = false) }
+            return
+        }
+        if (!ex.has("bot-directory")) {
+            _state.update { it.copy(botPolicyLoading = false, botPolicy = null) }
+            return
+        }
+        viewModelScope.launch {
+            val policy = ex.botPolicy()
+            if (_state.value.botOverviewName == null) return@launch
+            _state.update { it.copy(botPolicy = policy, botPolicyLoading = false) }
+        }
+    }
+
+    private fun loadBotPlugin(name: String) {
+        val ex = extras
+        if (ex == null || !ex.has("bot-plugin")) {
+            _state.update { it.copy(botPlugin = null) }
+            return
+        }
+        viewModelScope.launch {
+            val st = ex.botPluginState(name)
+            if (_state.value.botOverviewName != name) return@launch
+            _state.update { it.copy(botPlugin = st) }
+        }
+    }
+
+    /** Turn the bot's own Conduit plugin on (POST /profiles/plugin, 100 s client timeout). */
+    fun turnOnBotPlugin(name: String) {
+        val ex = extras ?: return
+        if (!ex.has("bot-plugin") || _state.value.botPluginBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(botPluginBusy = true, botOpError = null) }
+            val op = ex.botTurnOnPlugin(name)
+            _state.update {
+                it.copy(
+                    botPluginBusy = false,
+                    botPlugin = op.value ?: it.botPlugin,
+                    botOpError = op.error?.let { e -> "Couldn't turn the plugin on: $e" },
+                )
+            }
+            if (op.value != null) {
+                loadBotRoster(silent = true)
+                refreshBotStatuses()
+            }
+        }
+    }
+
+    // ---- create / delete (§9) ----
+
+    /** `profiles.create` with the slug derived from [typedName]; model pin needs provider + model. */
+    fun createBot(typedName: String, description: String, provider: String, model: String) {
+        val client = rpc ?: return
+        val slug = BotSlug.slug(typedName)
+        if (!BotSlug.isValid(slug)) {
+            _state.update { it.copy(botOpError = "That name doesn't make a valid bot id (needs a letter or digit).") }
+            return
+        }
+        if (_state.value.botBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(botBusy = true, botOpError = null, botNotice = null) }
+            try {
+                val pr = provider.trim()
+                val md = model.trim()
+                val pinsModel = pr.isNotEmpty() && md.isNotEmpty()
+                val params = buildJsonObject {
+                    put("name", slug)
+                    put("description", description.trim())
+                    if (pinsModel) {
+                        put("provider", pr)
+                        put("model", md)
+                    }
+                }
+                val res = client.call("profiles.create", params, timeoutMs = 60_000).jsonObject
+                val modelSet = res.bool("model_set") ?: true
+                var notice = "Created " + slug
+                if (pinsModel && !modelSet) notice += " (the model pin didn't apply)"
+                _state.update { it.copy(botBusy = false, botNotice = notice) }
+                loadBotRoster()
+                // Fresh profiles start with the Conduit plugin off; turn it on when the host can.
+                val ex = extras
+                if (ex?.has("bot-plugin") == true) {
+                    launch {
+                        val op = ex.botTurnOnPlugin(slug)
+                        if (op.error != null) {
+                            _state.update { it.copy(botNotice = (it.botNotice ?: "Created $slug") + " · plugin: " + op.error) }
+                        } else if (op.value != null) {
+                            _state.update { it.copy(botNotice = (it.botNotice ?: "Created $slug") + " · Conduit plugin on") }
+                        }
+                        loadBotRoster(silent = true)
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(botBusy = false, botOpError = "Couldn't create the bot: " + (e.message ?: "error"))
+                }
+            }
+        }
+    }
+
+    fun askDeleteBot(bot: BotProfile) = _state.update { it.copy(botDeleteTarget = bot) }
+
+    fun cancelDeleteBot() = _state.update { it.copy(botDeleteTarget = null) }
+
+    /** `DELETE /api/profiles/{name}` (dashboard route, 30 s timeout); never for the default profile. */
+    fun deleteBot(bot: BotProfile) {
+        val api = this.api ?: return
+        if (!bot.isDeletable) return
+        viewModelScope.launch {
+            _state.update { it.copy(botDeleteTarget = null, botBusy = true, botOpError = null, botNotice = null) }
+            try {
+                api.delete("/api/profiles/" + android.net.Uri.encode(bot.name), timeoutMs = 30_000)
+                _state.update {
+                    it.copy(
+                        botBusy = false,
+                        botNotice = "Deleted " + bot.displayLabel,
+                        bots = it.bots.filterNot { b -> b.name == bot.name },
+                    )
+                }
+                if (_state.value.botOverviewName == bot.name) closeBotOverview()
+                loadBotRoster()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: app.hermesconduit.net.ApiException) {
+                _state.update {
+                    it.copy(botBusy = false, botOpError = "Could not delete " + bot.displayLabel + ": " + app.hermesconduit.net.apiErrorDetail(e))
+                }
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(botBusy = false, botOpError = "Could not delete " + bot.displayLabel + ": " + (e.message ?: "error"))
+                }
+            }
         }
     }
 
