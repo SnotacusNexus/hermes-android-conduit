@@ -23,7 +23,8 @@ Checked boxes are in the code today.
 - [ ] Attachments: photos, camera, files, audio, paste-to-attachment
 - [ ] Image mosaic, viewer, swipe, save/share
 - [ ] Steer / queue / stop; context meter, Compress Now, cost
-- [ ] Branch, pin, archive, delete sessions; Done marks; categories
+- [x] Rename / archive / delete sessions (row ⋮ menu: `session.mutate` operation=rename|archive|delete on the authority, `session.title`/`session.archive`/`session.delete` otherwise)
+- [ ] Branch, pin, Done marks, categories
 - [ ] Projects + project chats
 - [ ] Artifacts browser, file browser/editor
 - [ ] Live Pages

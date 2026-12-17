@@ -3,6 +3,7 @@ package app.hermesconduit.ui
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -156,6 +157,9 @@ private fun ConnectionScreen(state: ConduitUiState, vm: ConduitViewModel) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    state.renameTarget?.let { target ->
+        RenameDialog(target, onCancel = { vm.cancelRename() }) { title -> vm.renameSession(target, title) }
+    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -192,7 +196,13 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
             LazyColumn(Modifier.fillMaxSize()) {
                 items(state.sessions, key = { it.id }) { row ->
-                    SessionItem(row) { vm.openSession(row) }
+                    SessionItem(
+                        row = row,
+                        onOpen = { vm.openSession(row) },
+                        onRename = { vm.askRename(row) },
+                        onArchive = { vm.archiveSession(row) },
+                        onDelete = { vm.deleteSession(row) },
+                    )
                     Divider()
                 }
             }
@@ -201,26 +211,48 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
 }
 
 @Composable
-private fun SessionItem(row: SessionRow, onClick: () -> Unit) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+private fun SessionItem(
+    row: SessionRow,
+    onOpen: () -> Unit,
+    onRename: () -> Unit,
+    onArchive: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    var menu by remember { mutableStateOf(false) }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            row.title.ifBlank { "(untitled)" },
-            style = MaterialTheme.typography.titleMedium,
-            fontWeight = FontWeight.Medium,
-        )
-        if (row.preview.isNotBlank()) {
-            Spacer(Modifier.height(2.dp))
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .clickable(onClick = onOpen)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
             Text(
-                row.preview,
-                style = MaterialTheme.typography.bodySmall,
-                maxLines = 2,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                row.title.ifBlank { "(untitled)" },
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium,
             )
+            if (row.preview.isNotBlank()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    row.preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 2,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        Box {
+            IconButton(onClick = { menu = true }) {
+                Icon(Icons.Filled.MoreVert, contentDescription = "Session menu")
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(text = { Text("Rename") }, onClick = { menu = false; onRename() })
+                DropdownMenuItem(text = { Text("Archive") }, onClick = { menu = false; onArchive() })
+                DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; onDelete() })
+            }
         }
     }
 }
@@ -444,5 +476,27 @@ private fun ModelPickerDialog(state: ConduitUiState, vm: ConduitViewModel) {
             }
         },
         confirmButton = { TextButton(onClick = { vm.closeModelPicker() }) { Text("Close") } },
+    )
+}
+
+
+@Composable
+private fun RenameDialog(row: SessionRow, onCancel: () -> Unit, onRename: (String) -> Unit) {
+    var title by remember(row.id) { mutableStateOf(row.title) }
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = { Text("Rename chat") },
+        text = {
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        },
+        confirmButton = {
+            TextButton(onClick = { if (title.isNotBlank()) onRename(title.trim()) }) { Text("Rename") }
+        },
+        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
     )
 }

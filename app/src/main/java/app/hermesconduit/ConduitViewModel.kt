@@ -69,6 +69,7 @@ data class ConduitUiState(
     val modelOptions: List<ModelChoice> = emptyList(),
     val loadingModels: Boolean = false,
     val showModelPicker: Boolean = false,
+    val renameTarget: SessionRow? = null,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -275,6 +276,95 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 client.call("session.interrupt", buildJsonObject { put("session_id", cur.id) })
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- session ops
+
+    fun askRename(row: SessionRow) = _state.update { it.copy(renameTarget = row) }
+    fun cancelRename() = _state.update { it.copy(renameTarget = null) }
+
+    private suspend fun authorityMutate(
+        client: HermesRpc,
+        sessionId: String,
+        operation: String,
+        payload: JsonObject,
+        rev: Int? = null,
+    ): kotlinx.serialization.json.JsonElement {
+        fun params(r: Int) = buildJsonObject {
+            put("session_id", sessionId)
+            put("request_id", UUID.randomUUID().toString())
+            put("operation", operation)
+            put("expected_revision", r)
+            put("payload", payload)
+        }
+        val first = rev ?: (_state.value.current?.let { if (it.id == sessionId) revision else null } ?: 0)
+        return try {
+            client.call("session.mutate", params(first), timeoutMs = 60_000)
+        } catch (e: app.hermesconduit.net.RpcException) {
+            val m = Regex("\"revision\"\\s*:\\s*(\\d+)").find(e.message ?: "")
+            if (m != null) client.call("session.mutate", params(m.groupValues[1].toInt()), timeoutMs = 60_000) else throw e
+        }
+    }
+
+    fun renameSession(row: SessionRow, title: String) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                if (client.sessionAuthority.value) {
+                    authorityMutate(client, row.id, "rename", buildJsonObject { put("title", title) })
+                } else {
+                    client.call("session.title", buildJsonObject { put("session_id", row.id); put("title", title) })
+                }
+                _state.update { st ->
+                    st.copy(
+                        renameTarget = null,
+                        sessions = st.sessions.map { if (it.id == row.id) it.copy(title = title) else it },
+                        current = st.current?.let { c -> if (c.id == row.id) c.copy(title = title) else c },
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "rename failed") }
+            }
+        }
+    }
+
+    fun archiveSession(row: SessionRow) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                if (client.sessionAuthority.value) {
+                    authorityMutate(client, row.id, "archive", buildJsonObject { put("archived", true) })
+                } else {
+                    client.call("session.archive", buildJsonObject { put("session_id", row.id); put("archived", true) })
+                }
+                _state.update { st -> st.copy(sessions = st.sessions.filterNot { it.id == row.id }) }
+                loadSessions()
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "archive failed") }
+            }
+        }
+    }
+
+    fun deleteSession(row: SessionRow) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                if (client.sessionAuthority.value) {
+                    authorityMutate(client, row.id, "delete", buildJsonObject { })
+                } else {
+                    client.call("session.delete", buildJsonObject { put("session_id", row.id) })
+                }
+                _state.update { st ->
+                    st.copy(
+                        sessions = st.sessions.filterNot { it.id == row.id },
+                        current = if (st.current?.id == row.id) null else st.current,
+                    )
+                }
+                loadSessions()
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "delete failed") }
             }
         }
     }
