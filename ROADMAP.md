@@ -135,12 +135,15 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 CarPlay parity on Android Auto. Sideload rule: `MessagingStyle` notifications (Unknown sources works);
 Car App Library templates are NOT covered by Unknown sources — gated on the AAXLU spike.
 
-- [ ] Phase 0 spikes: sideloaded template visible under AAXLU 2.0.1 + AA 18.1; `ConversationCallback` voice reply without Play; Local Live audio route in car; MessagingStyle card in AA; cold-start `CarAppService` connect
-- [ ] Manifest/build: `androidx.car.app:app:1.8.0` + `app-projected`, `CarAppService` + `MESSAGING` category, `minCarApiLevel 7`, `res/xml/automotive_app_desc.xml` (`notification` + `template`), `com.google.android.gms.car.application` meta-data
-- [ ] Notification messaging: `notifyReply` → `MessagingStyle` + reply/mark-as-read actions (existing `ReplyReceiver`, per-session id), importance ≤ default
-- [ ] `CarAutoBridge` over `ConduitViewModel.instance` (sessions, `sendQuickReplyToSession`, Local Live controls, state flow → `Screen.invalidate`)
-- [ ] CarHomeScreen: Talk (new voice chat / continue / shortcuts), Chats (pinned + recent), Jobs (running chats/cron — no VoiceBackgroundJob on Android), Voice (Classic + Local Live only)
-- [ ] ConversationScreen: `ConversationItem`/`CarMessage` API 7, host read-aloud, `onTextReply` → `prompt.submit`
+- [x] Phase 0 spike: sideloaded template app appears in the AA 18.1 launcher under AAXLU 2.0.1 and the templates render (DHU 2026-12-17: home/Talk/Chats/Jobs/Voice + conversation)
+- [x] Phase 0 spike: `MessagingStyle` reply notification shows in AA as a conversation with Play aloud + Reply (semantic reply/mark-as-read actions, showsUserInterface=false)
+- [x] Phase 0 spike: cold-start `CarAppService` connect (force-stop → AA rebinds, templates delivered, state loads)
+- [ ] Phase 0 spikes: `ConversationCallback` voice reply without Play; Local Live audio route in car (needs real car / Assistant dictation)
+- [x] Manifest/build: `androidx.car.app:app:1.8.0` + `app-projected`, `CarAppService` + `MESSAGING` category, `minCarApiLevel 7`, `res/xml/automotive_app_desc.xml` (`notification` + `template`), `com.google.android.gms.car.application` meta-data
+- [x] Notification messaging: `notifyReply` → `MessagingStyle` + reply/mark-as-read actions (existing `ReplyReceiver`, per-session id), importance ≤ default
+- [x] `CarAutoBridge` over `ConduitViewModel.instance` (sessions, `sendQuickReplyToSession`, Local Live controls, state flow → `Screen.invalidate`) — sessions/state flow verified live; sendQuickReply/Local Live from the car not exercised
+- [x] CarHomeScreen: Talk (new voice chat / continue / shortcuts), Chats (pinned + recent), Jobs (running chats/cron — no VoiceBackgroundJob on Android), Voice (Classic + Local Live only) — all four rendered on DHU
+- [x] ConversationScreen: `ConversationItem`/`CarMessage` API 7, host read-aloud, `onTextReply` → `prompt.submit` — renders with Play aloud; onTextReply not exercised (no dictation in DHU)
 - [ ] CarVoiceScreen: Ready/Listening/Thinking/Speaking/Error over Local Live (phone mic + phone audio), Listen/Mute/Stop/End, earcons; not `voice.record` (host mic)
-- [ ] Settings → Android Auto section: Choose a chat first, Status sounds, Shortcuts (≤8), Listen on Android Auto (no wake phrase), voice mode
+- [x] Settings → Android Auto section: Choose a chat first, Status sounds, Shortcuts (≤8), Listen on Android Auto (no wake phrase), voice mode — section renders; add-shortcut dialog and Choose-first reorder not exercised
 - [ ] Phase 3: Telecom "Call Hermes" connection service (`CALLING` category, beta) + optional media browse tree (`<uses name="media"/>`)

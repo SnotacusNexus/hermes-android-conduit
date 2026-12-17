@@ -4,7 +4,12 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.concurrent.ConcurrentHashMap
+
+/** One Android Auto "Talk" shortcut (title + prompt), stored device-wide in ConnectionStore. */
+data class AaShortcut(val title: String, val prompt: String)
 
 /**
  * Connection settings for dashboards the user has entered.
@@ -129,6 +134,36 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_DEVICE_ID, "") ?: ""
         set(v) = prefs.edit().putString(KEY_DEVICE_ID, v).apply()
 
+    // ---- Android Auto (Settings → Android Auto; CarPlay parity) ----
+
+    /** Land on Chats on Android Auto and require a chat before talking (CarPlay "Choose a chat first"). */
+    var aaChooseChatFirst: Boolean
+        get() = prefs.getBoolean(KEY_AA_CHOOSE_FIRST, false)
+        set(v) = prefs.edit().putBoolean(KEY_AA_CHOOSE_FIRST, v).apply()
+
+    /** Play soft earcons on voice state changes in the car (default on, like CarPlay "Status sounds"). */
+    var aaStatusSounds: Boolean
+        get() = prefs.getBoolean(KEY_AA_STATUS_SOUNDS, true)
+        set(v) = prefs.edit().putBoolean(KEY_AA_STATUS_SOUNDS, v).apply()
+
+    /**
+     * Android Auto analogue of CarPlay's "Listen on CarPlay" wake phrase: start a Local Live voice
+     * chat when Android Auto connects. Stored now; the connect wiring lands with the car voice screen.
+     */
+    var aaListenOnAuto: Boolean
+        get() = prefs.getBoolean(KEY_AA_LISTEN_ON_AUTO, false)
+        set(v) = prefs.edit().putBoolean(KEY_AA_LISTEN_ON_AUTO, v).apply()
+
+    /** Car voice mode: "local_live" (default — the only mode that hears the phone mic) or "classic". */
+    var aaVoiceMode: String
+        get() = prefs.getString(KEY_AA_VOICE_MODE, "local_live") ?: "local_live"
+        set(v) = prefs.edit().putString(KEY_AA_VOICE_MODE, v).apply()
+
+    /** Android Auto Talk shortcuts (max 8), stored as a JSON array of {title, prompt}. */
+    var aaShortcuts: List<AaShortcut>
+        get() = parseAaShortcuts(prefs.getString(KEY_AA_SHORTCUTS, "") ?: "")
+        set(v) = prefs.edit().putString(KEY_AA_SHORTCUTS, encodeAaShortcuts(v)).apply()
+
     // ------------------------------------------------------------------ encrypted secrets
 
     private fun getSecret(key: String): String {
@@ -179,6 +214,42 @@ class ConnectionStore(context: Context) {
         private const val KEY_EXTRA_HEADERS = "extra_headers"
         private const val KEY_DEVICE_CONTROL = "device_control_enabled"
         private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_AA_CHOOSE_FIRST = "aa_choose_chat_first"
+        private const val KEY_AA_STATUS_SOUNDS = "aa_status_sounds"
+        private const val KEY_AA_LISTEN_ON_AUTO = "aa_listen_on_auto"
+        private const val KEY_AA_VOICE_MODE = "aa_voice_mode"
+        private const val KEY_AA_SHORTCUTS = "aa_shortcuts"
+
+        /** Maximum number of Android Auto Talk shortcuts (matches iOS CarPlayPreferences.maximumShortcuts). */
+        const val MAX_AA_SHORTCUTS = 8
+
+        /** Tolerant parse of the stored shortcuts JSON: blank/malformed rows dropped, capped at 8. */
+        fun parseAaShortcuts(json: String): List<AaShortcut> {
+            if (json.isBlank()) return emptyList()
+            return try {
+                val arr = JSONArray(json)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val title = o.optString("title", "").trim()
+                    val prompt = o.optString("prompt", "").trim()
+                    if (title.isEmpty() || prompt.isEmpty()) null else AaShortcut(title, prompt)
+                }.take(MAX_AA_SHORTCUTS)
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        }
+
+        /** Encode shortcuts for storage: trim, drop blanks, cap at 8. */
+        fun encodeAaShortcuts(list: List<AaShortcut>): String {
+            val arr = JSONArray()
+            list.map { AaShortcut(it.title.trim(), it.prompt.trim()) }
+                .filter { it.title.isNotEmpty() && it.prompt.isNotEmpty() }
+                .take(MAX_AA_SHORTCUTS)
+                .forEach { sc ->
+                    arr.put(JSONObject().put("title", sc.title).put("prompt", sc.prompt))
+                }
+            return arr.toString()
+        }
 
         private const val SECURE_PREFS = "conduit_secure"
         private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN, KEY_EXTRA_HEADERS)

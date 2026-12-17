@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android Auto capabilities: MessagingStyle notifications + Car App Library templates
+     (templated messaging requires both "notification" and "template"). -->
+<automotiveApp>
+    <uses name="notification" />
+    <uses name="template" />
+</automotiveApp>

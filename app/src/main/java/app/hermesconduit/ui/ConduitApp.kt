@@ -127,6 +127,7 @@ import app.hermesconduit.AttachmentTooLargeException
 import app.hermesconduit.MediaIntake
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.data.ConnectionStore
+import app.hermesconduit.data.AaShortcut
 import androidx.biometric.BiometricManager
 import androidx.compose.material.icons.filled.Lock
 import app.hermesconduit.CronJob
@@ -2705,6 +2706,199 @@ private fun DeviceControlSettingsSection(state: ConduitUiState, vm: ConduitViewM
     )
 }
 
+@Composable
+private fun AndroidAutoSettingsSection(state: ConduitUiState, vm: ConduitViewModel) {
+    val ctx = LocalContext.current
+    val store = remember { ConnectionStore(ctx) }
+    Spacer(Modifier.height(20.dp))
+    Text("Android Auto", style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "CarPlay-style surface for Android Auto. Reply notifications are MessagingStyle conversations Android Auto can read aloud and take a dictated reply from (works on a sideloaded build with Unknown sources). The template screens (Talk / Chats / Jobs / Voice) appear when the Android Auto host lists this app.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Spacer(Modifier.height(8.dp))
+
+    var chooseFirst by remember { mutableStateOf(store.aaChooseChatFirst) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Choose a chat first", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Land on Chats and pick a chat before talking.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = chooseFirst,
+            onCheckedChange = {
+                chooseFirst = it
+                store.aaChooseChatFirst = it
+            },
+        )
+    }
+
+    var statusSounds by remember { mutableStateOf(store.aaStatusSounds) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Status sounds", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Play soft earcons when a voice turn moves from listening to thinking (Classic / Local Live).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = statusSounds,
+            onCheckedChange = {
+                statusSounds = it
+                store.aaStatusSounds = it
+            },
+        )
+    }
+
+    var listenOnAuto by remember { mutableStateOf(store.aaListenOnAuto) }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Listen on Android Auto", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Start a Local Live voice chat when Android Auto connects. Android has no always-on wake phrase; the connect wiring lands with the car voice screen.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = listenOnAuto,
+            onCheckedChange = {
+                listenOnAuto = it
+                store.aaListenOnAuto = it
+            },
+        )
+    }
+
+    Spacer(Modifier.height(8.dp))
+    var voiceMode by remember { mutableStateOf(store.aaVoiceMode) }
+    Text("Car voice mode", style = MaterialTheme.typography.titleSmall)
+    listOf(
+        "local_live" to "Local Live — phone mic + phone audio (works in the car)",
+        "classic" to "Classic — host-side push-to-talk (the Hermes host mic records, not the phone)",
+    ).forEach { (value, label) ->
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().clickable {
+                voiceMode = value
+                store.aaVoiceMode = value
+            },
+        ) {
+            Text(
+                if (voiceMode == value) "✓ " else "○ ",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (voiceMode == value) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(label, style = MaterialTheme.typography.bodySmall)
+        }
+    }
+
+    Spacer(Modifier.height(8.dp))
+    var shortcuts by remember { mutableStateOf(store.aaShortcuts) }
+    var editorOpen by remember { mutableStateOf(false) }
+    var editorIndex by remember { mutableStateOf(-1) }
+    Text(
+        "Shortcuts (${shortcuts.size}/${ConnectionStore.MAX_AA_SHORTCUTS})",
+        style = MaterialTheme.typography.titleSmall,
+    )
+    Text(
+        "One-tap Talk rows on Android Auto: a title and what to ask Hermes.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    shortcuts.forEachIndexed { idx, sc ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(sc.title, style = MaterialTheme.typography.titleSmall)
+                Text(
+                    sc.prompt,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                )
+            }
+            TextButton(onClick = {
+                editorIndex = idx
+                editorOpen = true
+            }) { Text("Edit") }
+            TextButton(onClick = {
+                val next = shortcuts.toMutableList()
+                if (idx in next.indices) next.removeAt(idx)
+                shortcuts = next
+                store.aaShortcuts = next
+            }) { Text("Delete") }
+        }
+    }
+    if (shortcuts.isEmpty()) {
+        Text("No shortcuts yet.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (shortcuts.size < ConnectionStore.MAX_AA_SHORTCUTS) {
+        TextButton(onClick = {
+            editorIndex = -1
+            editorOpen = true
+        }) { Text("Add shortcut…") }
+    }
+    if (editorOpen) {
+        val initial = shortcuts.getOrNull(editorIndex)
+        AaShortcutDialog(initial, onDismiss = { editorOpen = false }) { sc ->
+            val next = shortcuts.toMutableList()
+            if (editorIndex in next.indices) next[editorIndex] = sc else next.add(sc)
+            shortcuts = next.take(ConnectionStore.MAX_AA_SHORTCUTS)
+            store.aaShortcuts = shortcuts
+            editorOpen = false
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        "Shortcuts and car settings are stored on this phone. Shortcut rows submit their prompt to the open chat (or start a new chat) and the reply is read back through the phone's speech path.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun AaShortcutDialog(initial: AaShortcut?, onDismiss: () -> Unit, onSave: (AaShortcut) -> Unit) {
+    var title by remember { mutableStateOf(initial?.title ?: "") }
+    var prompt by remember { mutableStateOf(initial?.prompt ?: "") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (initial == null) "Add shortcut" else "Edit shortcut") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it.take(40) },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = { prompt = it },
+                    label = { Text("What to ask Hermes") },
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 4,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = title.trim().isNotEmpty() && prompt.trim().isNotEmpty(),
+                onClick = { onSave(AaShortcut(title.trim(), prompt.trim())) },
+            ) { Text(if (initial == null) "Add" else "Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
@@ -2876,6 +3070,7 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 }
             }
             DeviceControlSettingsSection(state, vm)
+            AndroidAutoSettingsSection(state, vm)
             NotificationSettingsSection(state, vm)
             SpeechServerSettingsSection(state, vm)
             PrefsSettingsSection(state, vm)

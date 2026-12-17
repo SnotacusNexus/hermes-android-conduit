@@ -1604,3 +1604,116 @@ in `~/.hermes/plugins/conduit_push/`. No adb needed at runtime: the app long-pol
   only, no IME text injection); shell/`info`/`logcat` output caps noted above and the host tool still
   truncates summaries at 4000 chars; root was granted to the app uid in Magisk on this handset
   during testing.
+
+## Android Auto (Phase 0+1): CarAppService templates + MessagingStyle + DHU verification
+
+Design: `docs/CONTRACT_ANDROID_AUTO.md`. Phase 0+1 shipped in this slice; Phase 2 (CarVoiceScreen,
+earcons, in-car Local Live audio) and Phase 3 (Telecom "Call Hermes", media browse tree) not built.
+
+- **Gradle / manifest**: `androidx.car.app:app:1.8.0` + `app-projected:1.8.0`
+  (`app/build.gradle.kts`). `AndroidManifest.xml`: `com.google.android.gms.car.application` →
+  `@xml/automotive_app_desc`, `androidx.car.app.minCarApiLevel=7`, exported
+  `.car.ConduitCarAppService` with `androidx.car.app.CarAppService` +
+  `androidx.car.app.category.MESSAGING`. `app/src/main/res/xml/automotive_app_desc.xml`:
+  `<uses name="notification"/>` + `<uses name="template"/>`.
+- **`car/ConduitCarAppService.kt`**: `CarAppService` (`createHostValidator` allows the
+  `com.google.android.projection.gearhead` host, `createSession` → `ConduitCarSession`) with
+  `onCreateScreen` → `CarHomeScreen`. Runs in the app process next to `MainActivity`.
+- **`car/CarAutoBridge.kt`**: acquires `ConduitViewModel.instance` (or builds + connects one from
+  `ConnectionStore` when AA cold-starts the process), `observe(screen, vm, signature)` listens on
+  `state` and calls `screen.invalidate()` only when the signature (chat list / open chat / messages /
+  localLive / profiles) changes, plus thin wrappers: `newSession`, `requestOpenSession`,
+  `sendQuickReplyToSession`, `sendCarPrompt` (→ `ConduitViewModel.sendCarPrompt`), `startLocalLive`,
+  `setLocalLiveAgentMode`, `refreshLocalLiveStatus`, `loadProfiles`, `markConversationRead`,
+  `conversationSignature`, `listSignature`.
+- **`car/CarHomeScreen.kt`**: root `ListTemplate` "Hermes" with the four CarPlay tabs as pushed
+  screens — **Talk** (New voice chat / Continue = open chat / shortcut rows ≤8 or hint), **Chats**
+  (New chat + pinned then recent, ≤11 + New), **Jobs** (running chats + cron jobs; "No voice jobs"),
+  **Voice** (✓ Local Live / Classic selector, Local Live agent-mode `Toggle`, read-only Profile).
+  "Choose a chat first" swaps Chats above Talk. Row titles/statuses only (no reply text).
+- **`car/ConversationScreen.kt`**: `ListTemplate` with one `ConversationItem` (API 7) whose
+  `CarMessage`s come from `state.messages` (last ≤5, "Thinking…" while busy), `ConversationCallback`
+  `onTextReply` → `sendQuickReplyToSession` (+ `CarToast`) and `onMarkAsRead` → cancel the reply
+  notification. `Person`s carry both `name` and `key` — `ConversationItem.validateSender` throws
+  NPE on a null key (`CarMessage.Builder.build` crashes the app process otherwise; fixed during
+  DHU testing).
+- **`ConduitViewModel.kt`**: `notifyReply` now posts a `NotificationCompat.MessagingStyle`
+  notification on its own `hermes_messages` channel (IMPORTANCE_DEFAULT, `CATEGORY_MESSAGE`,
+  `PRIORITY_DEFAULT`) with per-session notification id (`ReplyReceiver.notificationId(sid)`,
+  legacy 1003 when no session), last-5-messages history per chat (self flag + Hermes), conversation
+  title = chat title, reply `RemoteInput` actions (primary "Reply" + up to 2 recent chats) and a
+  "Mark as read" action. For Android Auto's `GH.MsgNotifParser`: reply actions carry
+  `.setSemanticAction(SEMANTIC_ACTION_REPLY)`, mark-as-read has
+  `SEMANTIC_ACTION_MARK_AS_READ`, and **both need `.setShowsUserInterface(false)`** — otherwise AA
+  logs "is a semantic reply action, but getShowsUserInterface() is true" and drops them. Also added
+  `sendCarPrompt(text)` (submit to the open chat, or create a session then submit). No new
+  `ConduitUiState` top-level fields.
+- **`ReplyReceiver.kt`**: handles `ACTION_MARK_READ` (cancels by `EXTRA_NOTIF_ID`) and replies
+  (cancels per-session id, logs `ConduitReply`); `notificationId(sessionId)` helper.
+- **`data/ConnectionStore.kt`**: `aaChooseChatFirst`, `aaStatusSounds`, `aaListenOnAA`,
+  `aaVoiceMode` (`local_live` default), `aaShortcuts` (encoded title/prompt list, ≤8) in plain
+  prefs.
+- **`ui/ConduitApp.kt`**: Settings → **Android Auto** section (Choose a chat first, Status sounds,
+  Listen on Android Auto, Car voice mode Local Live/Classic, Shortcuts 0/8 + Add shortcut…).
+  Rendered and screenshot-checked (`~/.hermes/cache/scratch/aa_phone_settings.png`).
+
+### Verified on the phone + DHU (2026-12-17, AA 18.1.664444, AAXLU 2.0.1, DHU 2.0)
+
+- Build green (`:app:assembleDebug`), installed over wireless adb (`192.168.10.159:42659`), app
+  launches with no FATAL; existing Chats/chat UI intact (`aa_phone_main.png`).
+- `dumpsys package app.hermesconduit` lists `.car.ConduitCarAppService` with
+  `androidx.car.app.CarAppService` + `category.MESSAGING`.
+- **AA/DHU spike #1 PASS**: the Hermes Conduit icon appears in the AA 18.1 app launcher under
+  AAXLU 2.0.1 (`aa_dhu_11.png`) and the template app runs:
+  home `Talk/Chats/Jobs/Voice` (`aa_dhu_12.png`), Chats with live sessions
+  (`aa_dhu_13.png`), conversation `ConversationItem` for "Port Conduit iOS app to Android" with
+  Play aloud (`aa_dhu_17.png`), Talk (`aa_dhu_talk.png`), Voice incl. Local Live ✓ + agent toggle
+  (`aa_dhu_voice.png`), Jobs empty state (`aa_dhu_jobs.png`).
+- **MessagingStyle in AA PASS**: `dumpsys notification` showed `MessagingStyle` with
+  `android.messages` (sender Hermes, text OK), `conversationTitle`, 3 actions (Reply / recent chat /
+  Mark as read) on channel `hermes_messages` importance 3. AA's notification center renders it as
+  the chat conversation with **Play aloud** + **Reply** + mute buttons
+  (`aa_dhu_notifcenter.png`); `GH.MsgNotifParser: Ignoring secondary reply action … (keeping
+  Reply)` confirms the semantic actions are accepted (`aa_msgnotif_log.txt`).
+- **Cold-start PASS**: `su -c am force-stop app.hermesconduit` while the AA template was open →
+  AA rebound `ConduitCarAppService`, process restarted, `Host received new template
+  (ListTemplate)` and the home screen showed live state ("2 chats · pinned + recent").
+- **Not exercised / deferred**: `ConversationCallback.onTextReply` dictation (no Assistant voice
+  dictation in DHU; Reply button present but not spoken), on-car Local Live audio routing,
+  shortcut add → tap-from-car round trip, Choose-a-chat-first reorder, Mark-as-read tap from AA.
+  CarVoiceScreen + earcons + audio focus (Phase 2), Telecom CALLING + media tree (Phase 3).
+
+### DHU on this box — how to actually run it (learned the hard way)
+
+- Libs: `LD_LIBRARY_PATH=$HOME/.hermes/cache/scratch/dhu-libs` (symlinks to Android Studio's
+  `libc++.so.1` / `libc++abi.so.1`).
+- **Give the DHU a TTY stdin**: without one its readline console reads EOF and the process exits(0)
+  ~0.4s after connecting (looks like "connected then quit", "ReaderThread: end of stream" on the
+  phone). Run it in a pty (`terminal(background=true, pty=true)`): `cd ~/Android/Sdk/extras/google/auto &&
+  LD_LIBRARY_PATH=… DISPLAY=:0 WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000
+  ./desktop-head-unit -c config/default.ini -i touch -a localhost:5277`.
+- Head unit server: the activity/service that backs AA's "Start head unit server" is
+  `com.google.android.projection.gearhead/.companion.DeveloperHeadUnitNetworkService`
+  (not exported) → `adb shell "su -c 'am start-foreground-service -n
+  com.google.android.projection.gearhead/.companion.DeveloperHeadUnitNetworkService'"`, then
+  `adb forward tcp:5277 tcp:5277`. It listens on 5277; `su -c am stopservice -n …` stops it.
+  `car_force_logging=true` in `action_developer_settings.xml` (AA stopped first) gets
+  `GH.DHU*`/`CAR.GAL*` logcat lines; set it back to false when done.
+- First connect: the phone shows the AA preflight **"Welcome to Android Auto … Continue"**
+  (`com.google.android.apps.auto.components.preflight.phone.PreflightPhoneWelcomeActivity`,
+  started via `su -c am start -n …`); tap Continue (phone coords ~750,2126) once and the DHU
+  leaves "When safe, check your phone to start Android Auto" and shows AA.
+- UI: Hyprland window `desktop-head-unit` at 1927,782 1267x1381 → `grim -g "1927,782 1267x1381"
+  out.png`. **`xdotool` does not move the Hyprland cursor** (hyprctl cursorpos unchanged); use
+  `ydotool` (`YDOTOOL_SOCKET=/run/user/1000/.ydotool_socket`) with damped relative moves in a
+  `hyprctl cursorpos` feedback loop (`~/.hermes/cache/scratch/click_dhu.py X Y --click`). Window
+  coords = screenshot_px × 1.3335 + (1927, 782).
+- The phone's AA projection is a **live device**: the owner may be using the phone while you poke
+  it; don't rely on long UI scripts staying in the foreground.
+
+### Cleanup state left on the device
+
+App installed (final build), device channel still ON, AA preflight accepted,
+`car_force_logging` restored to false, head unit server stopped, `adb forward` removed, DHU
+window killed. Test prompts ("Android Auto notification test…", "notification test: reply OK" →
+"OK") were added to the project chat session.

@@ -1040,6 +1040,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             return sendQuickReplyToSession(sessionId, text)
         }
         if (rpc != null && _state.value.connected && _state.value.current != null) {
+            recordReplyHistory(curId, self = true, text = text)
             sendPrompt(text)
             return true
         }
@@ -1053,11 +1054,51 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         if (!_state.value.connected || client.closed.value != null) return false
         val msg = text.trim()
         if (msg.isEmpty() || sessionId.isBlank()) return false
+        recordReplyHistory(sessionId, self = true, text = msg)
         viewModelScope.launch {
             try {
                 val authority = client.sessionAuthority.value
                 client.call("prompt.submit", profiled(sessionId, buildJsonObject {
                     put("session_id", sessionId)
+                    put("text", msg)
+                    if (authority) put("submission_id", UUID.randomUUID().toString())
+                }))
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "quick reply failed") }
+            }
+        }
+        return true
+    }
+
+    /**
+     * Android Auto shortcut / Talk row: submit [text] to the open chat, or start a new chat and
+     * submit there when no chat is open. Returns false only when the gateway isn't connected.
+     */
+    fun sendCarPrompt(text: String): Boolean {
+        val client = rpc ?: return false
+        if (!_state.value.connected || client.closed.value != null) return false
+        val msg = text.trim()
+        if (msg.isEmpty()) return false
+        val cur = _state.value.current
+        if (cur != null) return sendQuickReplyToSession(cur.id, msg)
+        viewModelScope.launch {
+            try {
+                val createParams = if (client.sessionAuthority.value) buildJsonObject {
+                    put("source", "gui")
+                    put("request_id", UUID.randomUUID().toString())
+                } else buildJsonObject {
+                    put("cols", 96)
+                    put("source", "desktop")
+                }
+                val res = client.call("session.create", createParams)
+                val sid = res.jsonObject.str("session_id") ?: return@launch
+                val row = SessionRow(id = sid, title = "New chat")
+                _state.update { it.copy(current = row, messages = emptyList(), busy = false) }
+                openSession(row)
+                loadSessions()
+                val authority = client.sessionAuthority.value
+                client.call("prompt.submit", profiled(sid, buildJsonObject {
+                    put("session_id", sid)
                     put("text", msg)
                     if (authority) put("submission_id", UUID.randomUUID().toString())
                 }))
@@ -4161,38 +4202,140 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         postEventNotification(1002, "Hermes asks", q?.question ?: "Hermes has a question", actions)
     }
 
+    // ---- reply notification history + MessagingStyle channel (Android Auto reads these aloud) ----
+
+    /** Last few messages per chat (self flag, text, timestamp) so MessagingStyle carries history. */
+    private val replyHistory = HashMap<String, ArrayDeque<Triple<Boolean, String, Long>>>()
+    private val replyHistoryLock = Any()
+
+    private fun historyKey(sessionId: String?): String =
+        sessionId?.trim().orEmpty().ifBlank { "_current" }
+
+    private fun recordReplyHistory(sessionId: String?, self: Boolean, text: String) {
+        val body = text.trim()
+        if (body.isEmpty()) return
+        synchronized(replyHistoryLock) {
+            val q = replyHistory.getOrPut(historyKey(sessionId)) { ArrayDeque() }
+            q.addLast(Triple(self, body.take(2000), System.currentTimeMillis()))
+            while (q.size > 5) q.removeFirst()
+        }
+    }
+
+    private fun replyHistoryFor(sessionId: String?): List<Triple<Boolean, String, Long>> {
+        synchronized(replyHistoryLock) {
+            return replyHistory[historyKey(sessionId)]?.toList() ?: emptyList()
+        }
+    }
+
+    /** DEFAULT-importance channel for reply notifications (AA messaging asks for ≤ DEFAULT). */
+    private fun ensureReplyChannel(ctx: Context) {
+        if (Build.VERSION.SDK_INT >= 26) {
+            val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            if (nm.getNotificationChannel(REPLY_CHANNEL) == null) {
+                nm.createNotificationChannel(
+                    NotificationChannel(REPLY_CHANNEL, "Hermes messages", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                        description = "Replies read aloud on Android Auto and in the shade"
+                    }
+                )
+            }
+        }
+    }
+
     /**
      * Reply notification: the existing quick-reply action for the open chat, plus RemoteInput
      * reply actions for the last two recent chats (each carrying its session id).
      */
     private fun notifyReply(text: String, sessionId: String?) {
         val ctx = getApplication<Application>()
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) return
+        val st = _state.value
+        val sid = sessionId?.takeIf { it.isNotBlank() } ?: st.current?.id
+        val title = st.sessions.firstOrNull { it.id == sid }?.title?.trim()?.ifBlank { null }
+            ?: st.current?.takeIf { it.id == sid }?.title?.trim()?.ifBlank { null }
+            ?: "Hermes"
+        val notifId = ReplyReceiver.notificationId(sid)
+        recordReplyHistory(sid, self = false, text = text)
+
+        // MessagingStyle conversation so Android Auto reads it aloud and takes a dictated reply.
+        val selfPerson = androidx.core.app.Person.Builder().setName("You").build()
+        val hermesPerson = androidx.core.app.Person.Builder().setName("Hermes").build()
+        val style = NotificationCompat.MessagingStyle(selfPerson)
+            .setConversationTitle(title.take(60))
+            .setGroupConversation(false)
+        for ((isSelf, body, ts) in replyHistoryFor(sid)) {
+            style.addMessage(
+                NotificationCompat.MessagingStyle.Message(body, ts, if (isSelf) selfPerson else hermesPerson),
+            )
+        }
+
         val actions = mutableListOf<NotificationCompat.Action>()
         fun replyAction(intent: Intent, code: Int, label: String, hint: String): NotificationCompat.Action {
             val remoteInput = androidx.core.app.RemoteInput.Builder(ReplyReceiver.KEY_REPLY)
                 .setLabel(hint)
                 .build()
             return NotificationCompat.Action.Builder(android.R.drawable.ic_menu_send, label, broadcastPi(ctx, code, intent, mutable = true))
+                .setAllowGeneratedReplies(true)
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                .setShowsUserInterface(false)
                 .addRemoteInput(remoteInput)
                 .build()
         }
         val openIntent = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_REPLY).apply {
             data = android.net.Uri.parse("conduit://notif/reply/open")
+            putExtra(ReplyReceiver.EXTRA_NOTIF_ID, notifId)
+            if (!sid.isNullOrBlank()) putExtra(ReplyReceiver.EXTRA_SESSION_ID, sid)
         }
         actions += replyAction(openIntent, 300, "Reply", "Reply to Hermes")
-        val currentId = _state.value.current?.id
-        _state.value.sessions
-            .filter { it.id != currentId && it.id.isNotBlank() }
+        val currentId = st.current?.id
+        st.sessions
+            .filter { it.id != currentId && it.id != sid && it.id.isNotBlank() }
             .take(2)
             .forEachIndexed { idx, row ->
                 val label = row.title.trim().ifBlank { "Recent chat" }.take(16)
                 val i = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_REPLY).apply {
                     data = android.net.Uri.parse("conduit://notif/reply/" + android.net.Uri.encode(row.id))
                     putExtra(ReplyReceiver.EXTRA_SESSION_ID, row.id)
+                    putExtra(ReplyReceiver.EXTRA_NOTIF_ID, notifId)
                 }
                 actions += replyAction(i, 320 + idx, label, "Reply to $label")
             }
-        postEventNotification(1003, "Hermes replied", text.take(200), actions)
+        // Mark-as-read needs to sit alongside the reply action for AA notification messaging.
+        val markIntent = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_MARK_READ).apply {
+            data = android.net.Uri.parse("conduit://notif/read/" + android.net.Uri.encode(sid ?: "open"))
+            putExtra(ReplyReceiver.EXTRA_NOTIF_ID, notifId)
+            if (!sid.isNullOrBlank()) putExtra(ReplyReceiver.EXTRA_SESSION_ID, sid)
+        }
+        actions += NotificationCompat.Action.Builder(
+            android.R.drawable.ic_menu_view, "Mark as read", broadcastPi(ctx, 340, markIntent),
+        ).setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
+            .setShowsUserInterface(false)
+            .build()
+
+        ensureReplyChannel(ctx)
+        val pi = PendingIntent.getActivity(
+            ctx, 0,
+            Intent(ctx, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = NotificationCompat.Builder(ctx, REPLY_CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle(title.take(60))
+            .setContentText(text.take(200))
+            .setStyle(style)
+            .setContentIntent(pi)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        for (action in actions) builder.addAction(action)
+        try {
+            NotificationManagerCompat.from(ctx).notify(notifId, builder.build())
+        } catch (_: Exception) {
+        }
     }
 
     fun openTerminal() {
@@ -10075,6 +10218,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val NOTIFY_CHANNEL = "hermes_events"
+
+        /** DEFAULT-importance channel for MessagingStyle reply notifications (Android Auto). */
+        private const val REPLY_CHANNEL = "hermes_messages"
 
         /** The live VM for this process, so a notification broadcast can send without an Activity. */
         @Volatile
