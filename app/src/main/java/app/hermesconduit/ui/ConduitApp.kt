@@ -79,6 +79,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.hermesconduit.ConduitUiState
+import app.hermesconduit.CronJob
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
@@ -97,6 +98,7 @@ fun ConduitApp(vm: ConduitViewModel) {
         Surface(modifier = Modifier.fillMaxSize()) {
             when {
                 !state.connected -> ConnectionScreen(state, vm)
+                state.showCron -> CronScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -197,6 +199,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 onClick = { menu = false; vm.setTheme(key) },
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("Scheduled jobs") },
+                            onClick = { menu = false; vm.openCron() },
+                        )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
                             onClick = { menu = false; vm.disconnect() },
@@ -691,4 +697,88 @@ private fun StatsDialog(state: ConduitUiState, vm: ConduitViewModel) {
         },
         dismissButton = { TextButton(onClick = { vm.closeStats() }) { Text("Close") } },
     )
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CronScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Scheduled jobs") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeCron() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadCron() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingCron && state.cronJobs.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            if (!state.loadingCron && state.cronJobs.isEmpty()) {
+                Text(
+                    "No scheduled jobs on this profile.",
+                    modifier = Modifier.padding(16.dp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(state.cronJobs, key = { it.id }) { job ->
+                    CronJobItem(job) { action -> vm.cronAction(job, action) }
+                    Divider()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CronJobItem(job: CronJob, onAction: (String) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+        Text(
+            job.name.ifBlank { job.id },
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Medium,
+        )
+        if (job.schedule.isNotBlank()) {
+            Text("⏱ " + job.schedule, style = MaterialTheme.typography.bodySmall)
+        }
+        val meta = buildList {
+            job.nextRun?.let { add("next " + it) }
+            job.lastStatus?.let { add("last " + it) }
+            if (!job.enabled) add("paused")
+            job.deliver?.let { add("→ " + it) }
+        }
+        if (meta.isNotEmpty()) {
+            Text(meta.joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (job.promptPreview.isNotBlank()) {
+            Text(
+                job.promptPreview,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 2,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Row {
+            if (job.enabled) {
+                TextButton(onClick = { onAction("pause") }) { Text("Pause") }
+            } else {
+                TextButton(onClick = { onAction("resume") }) { Text("Resume") }
+            }
+            TextButton(onClick = { onAction("remove") }) { Text("Remove") }
+        }
+    }
 }

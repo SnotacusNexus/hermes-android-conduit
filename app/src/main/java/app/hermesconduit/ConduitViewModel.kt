@@ -58,6 +58,18 @@ data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
 
+data class CronJob(
+    val id: String,
+    val name: String,
+    val schedule: String,
+    val nextRun: String?,
+    val lastRun: String?,
+    val lastStatus: String?,
+    val enabled: Boolean,
+    val promptPreview: String,
+    val deliver: String?,
+)
+
 data class SessionStats(
     val contextTokens: Int,
     val contextLength: Int?,
@@ -96,6 +108,9 @@ data class ConduitUiState(
     val showStats: Boolean = false,
     val theme: String = "system",
     val queued: List<QueuedPrompt> = emptyList(),
+    val showCron: Boolean = false,
+    val cronJobs: List<CronJob> = emptyList(),
+    val loadingCron: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -443,6 +458,62 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         client.call("session.interrupt", params())
                     } else throw e
                 }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- cron
+
+    fun openCron() {
+        _state.update { it.copy(showCron = true) }
+        loadCron()
+    }
+
+    fun closeCron() = _state.update { it.copy(showCron = false) }
+
+    fun loadCron() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingCron = true) }
+            try {
+                val res = client.call("cron.manage", buildJsonObject {
+                    put("action", "list")
+                    put("include_disabled", true)
+                }, timeoutMs = 60_000).jsonObject
+                val arr = res.arr("jobs")
+                val jobs = arr?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val id = o.str("job_id") ?: return@mapNotNull null
+                    CronJob(
+                        id = id,
+                        name = o.str("name") ?: "",
+                        schedule = o.str("schedule") ?: "",
+                        nextRun = o.str("next_run_at"),
+                        lastRun = o.str("last_run_at"),
+                        lastStatus = o.str("last_status"),
+                        enabled = o.bool("enabled") ?: (o.str("state") != "paused"),
+                        promptPreview = o.str("prompt_preview") ?: "",
+                        deliver = o.str("deliver"),
+                    )
+                } ?: emptyList()
+                _state.update { it.copy(cronJobs = jobs, loadingCron = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingCron = false, error = e.message) }
+            }
+        }
+    }
+
+    fun cronAction(job: CronJob, action: String) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                client.call("cron.manage", buildJsonObject {
+                    put("action", action)
+                    put("name", job.id)
+                }, timeoutMs = 60_000)
+                loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
