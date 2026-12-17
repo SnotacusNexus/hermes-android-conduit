@@ -36,6 +36,7 @@ import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -360,6 +361,8 @@ private fun SessionItem(
 @Composable
 private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var draft by remember { mutableStateOf("") }
+    var searching by remember { mutableStateOf(false) }
+    var chatQuery by remember { mutableStateOf("") }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -415,8 +418,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         }
     }
     val listState = rememberLazyListState()
-    LaunchedEffect(state.messages.size) {
-        if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.size - 1)
+    val shownMessages = if (chatQuery.isBlank()) state.messages else {
+        val q = chatQuery.trim()
+        state.messages.filter { it.text.contains(q, ignoreCase = true) || (it.reasoning ?: "").contains(q, ignoreCase = true) }
+    }
+    LaunchedEffect(state.messages.size, chatQuery) {
+        if (chatQuery.isBlank() && shownMessages.isNotEmpty()) listState.animateScrollToItem(shownMessages.size - 1)
     }
     state.approval?.let { a ->
         ApprovalDialog(a) { choice -> vm.respondApproval(choice) }
@@ -439,6 +446,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    IconButton(onClick = {
+                        searching = !searching
+                        if (!searching) chatQuery = ""
+                    }) {
+                        Icon(Icons.Filled.Search, contentDescription = "Search chat")
+                    }
                     state.stats?.takeIf { it.contextTokens > 0 }?.let { st ->
                         val label = if (st.contextLength != null && st.contextLength > 0)
                             "${fmtTokens(st.contextTokens)}/${fmtTokens(st.contextLength)}"
@@ -565,11 +578,33 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
             }
+            if (searching) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = chatQuery,
+                        onValueChange = { chatQuery = it },
+                        modifier = Modifier.weight(1f),
+                        placeholder = { Text("Search messages") },
+                        singleLine = true,
+                    )
+                    if (chatQuery.isNotBlank()) {
+                        Text(
+                            "${shownMessages.size} match" + if (shownMessages.size == 1) "" else "es",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                }
+            }
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                 state = listState,
             ) {
-                items(state.messages, key = { it.key }) { m ->
+                items(shownMessages, key = { it.key }) { m ->
                     MessageBubble(m, onBranch = { vm.branchFrom(m) }, onPreview = { vm.openPreview(it) })
                 }
             }

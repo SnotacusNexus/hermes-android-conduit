@@ -13,6 +13,7 @@ Checked boxes are in the code today.
 - [x] Tool-call rows + reasoning fold (▸ Thinking toggle expands reasoning; tool rows show ⚙ tool name)
 - [x] Theme picker (System / Light / Dark, persisted)
 - [x] Chats search filter
+- [x] In-chat message search (magnifier in top bar → filter by text/reasoning, match count)
 - [ ] Settings screen (server, token, notifications)
 - [x] Auto-connect on launch (saved creds) + reopen last chat (`last_session` pref)
 
