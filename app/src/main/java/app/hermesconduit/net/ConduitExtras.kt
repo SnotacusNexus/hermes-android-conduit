@@ -418,6 +418,34 @@ class ConduitExtras(private val api: HermesApi) {
         res.str("deleted")?.takeIf { it.isNotBlank() } ?: feedId
     }
 
+    /** `POST /feeds/{id}/rotate` — a new token; `keepOld` keeps the old one for 24 h. */
+    suspend fun rotateFeed(feedId: String, keepOld: Boolean = false): FeedOp<Feed> = feedMutate {
+        if (!isValidFeedId(feedId)) return@feedMutate null
+        val body = buildJsonObject { put("keep_old", keepOld) }
+        val res = api.post(path("feeds/$feedId/rotate"), body, timeoutMs = 20_000) ?: return@feedMutate null
+        res.obj("feed")?.let(::parseFeed)
+    }
+
+    /** `GET /feeds/listener` — the host's listener status (flat object, not nested). */
+    suspend fun feedListener(): FeedListener? = call {
+        if (!has("feeds")) return@call null
+        parseFeedListener(api.get(path("feeds/listener"), timeoutMs = 15_000))
+    }
+
+    /**
+     * `PUT /feeds/listener` — owner-only; any subset of enabled/port/bind.
+     * Answer nests the status under `listener`. 403 detail is returned verbatim.
+     */
+    suspend fun saveFeedListener(enabled: Boolean? = null, port: Int? = null, bind: String? = null): FeedOp<FeedListener> = feedMutate {
+        val body = buildJsonObject {
+            if (enabled != null) put("enabled", enabled)
+            if (port != null) put("port", port)
+            if (bind != null) put("bind", bind)
+        }
+        val res = api.put(path("feeds/listener"), body, timeoutMs = 20_000) ?: return@feedMutate null
+        res.obj("listener")?.let(::parseFeedListener)
+    }
+
     /** `GET /feeds/reports` — newest first; pass the previous page's `next` as [before]. */
     suspend fun feedReports(
         feedId: String? = null,
@@ -426,18 +454,20 @@ class ConduitExtras(private val api: HermesApi) {
         severity: String? = null,
         before: String? = null,
         limit: Int = 50,
+        q: String? = null,
     ): FeedReportsPage? = call {
         if (!has("feeds")) return@call null
         if (feedId != null && !isValidFeedId(feedId)) return@call null
-        val q = feedQuery(
+        val query = feedQuery(
             "feed" to feedId,
             "unread" to if (unread) "true" else null,
             "unmuted" to if (unmuted) "true" else null,
-            "severity" to severity,
+            "severity" to severity?.takeIf { it in setOf("info", "warning", "critical") },
+            "q" to q?.trim()?.takeIf { it.isNotEmpty() },
             "before" to before,
             "limit" to limit.coerceIn(1, 200).toString(),
         )
-        parseFeedReportsPage(api.get(path("feeds/reports") + q, timeoutMs = 15_000))
+        parseFeedReportsPage(api.get(path("feeds/reports") + query, timeoutMs = 15_000))
     }
 
     /** `GET /feeds/reports/{id}` — one report. */

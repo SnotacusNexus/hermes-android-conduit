@@ -988,3 +988,53 @@ clarify / 1003 reply):
   `adb mdns services` / nmap on 30000-45000); wireless debugging dies on reboot.
 - `waydroid app install` returns before the package replace settles: force-stop, install, wait ~12 s
   before launching or `installPackageLI` kills the process you just started.
+
+## Feeds admin (Extra #10, Android)
+
+- **Transport (`net/ConduitExtras.kt`)**: added `rotateFeed(feedId, keepOld)` (`POST /feeds/{id}/rotate`,
+  body `{"keep_old": bool}` → parses `feed`), `feedListener()` (`GET /feeds/listener`, flat object),
+  `saveFeedListener(enabled?, port?, bind?)` (`PUT /feeds/listener`, body has only the provided
+  fields, answer nests `listener`), and added `q` to `feedReports(...)` (only info/warning/critical
+  severity and non-blank trimmed `q` are sent). All gated on `has("feeds")`; refusals go through
+  `feedMutate` so 400/403/404/410/503 `detail` strings surface verbatim. `HermesApi.get/put/post`
+  already existed; no transport changes.
+- **ViewModel (`ConduitViewModel.kt`)**: `saveFeedListener(enabled, port, bind, onDone(String?))`
+  updates `feedListener` from the PUT answer and refreshes; `rotateFeed(feedId, keepOld,
+  onDone(Feed?, String?))` replaces the feed row and hands the rotated feed (new token) to the
+  caller once without storing/logging the token; `updateFeedResult(feedId, patch, onDone(String?))`
+  (existing `updateFeed` delegates to it) surfaces PATCH refusals inside the settings dialog.
+  Report filters (`severity`, `q`) are **not** in `ConduitUiState` (ctor slots capped): Compose
+  `remember` holds the field/chip values, `vm.setFeedReportsFilters(severity, q)` mirrors them in
+  private fields for paging/refresh/toggle, and `openInbox`/`openFeedReports`/`closeFeedReports`
+  reset them. Stale page responses are dropped if feed/unread/severity/q changed mid-flight.
+  `ConduitUiState` still has the same JVM ctor slots (measured 227 declared args / 236 with the
+  default-mask synthetic ctor = unchanged 237/255 slot count).
+- **UI (`ui/Inbox.kt`)**: Feeds page always renders a **Feed listener card** (status line +
+  `enabled/port/bind/host/state`) with **Configure** → `ListenerDialog` (Switch enable, port field,
+  bind auto/local/network, Save; shows PUT error detail verbatim; a 403/"owner only" error locks
+  the controls for the Inbox session while status stays viewable). Empty feed list also keeps the
+  All unread row so the reports page/filters are reachable. Per-feed menu gained **Settings…**
+  (`FeedSettingsDialog`: PATCH name, folder/group, pinned, muted, push, keep_days, keep_reports —
+  only changed fields sent; local validation uses the server's wording) and **Rotate token…**
+  (`RotateConfirmDialog` with keep-old-24h switch → `RotatedTokenDialog` showing the new token
+  once in monospace with a Copy button via `LocalClipboardManager`, cleared on dismiss, never
+  logged/stored in UI state). Reports page has severity chips (Any/Info/Warning/Critical), a `q`
+  search field + Search button, and the unread-only toggle; all three are passed as query params
+  and respected by Load more. Report rows/detail unchanged.
+- **Verified on `adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp`**: build green, install -r, launch,
+  no FATAL in logcat. Inbox opened against the live host (0 feeds, read-only): listener card showed
+  `off · state: off`, `enabled: false · port: 8650 · bind: auto · host: 0.0.0.0`; Configure dialog
+  showed the live status + enabled/port/bind controls (not saved — host state untouched); reports
+  page rendered Any/Info/Warning/Critical chips, `Search reports (q)`, Search, `☑ Unread only`,
+  `No unread reports.`; tapping Critical selected `● Critical` and showed `No matching reports.`.
+  Screenshots: `~/.hermes/cache/scratch/inbox_admin.png` (Inbox listener card),
+  `~/.hermes/cache/scratch/inbox_filters.png` (reports filters).
+- Deferrals (not in this slice): listener Save/rotate/token-copy and feed settings PATCH were not
+  exercised against the live host (read-only verification; host has 0 feeds and rotates would
+  change tokens); no dedicated "owner" probe — non-owner handling relies on the PUT 403 detail
+  locking the dialog; feed sender address / curl test command and token reveal in settings are not
+  shown (settings sheet has the seven editable contract fields only); no confirm for Mark all read
+  or unreported `keep_reports`/`keep_days` sliders (plain numeric fields); report search is applied
+  on the Search button only (no live debounce per keystroke); severity filter is single-select, no
+  multi-select; no pull-to-refresh gesture (Refresh icon + 60 s poll remain); `inbox.list` stays
+  unported (`-32601` on this host); no offline caching beyond the existing inbox widget.

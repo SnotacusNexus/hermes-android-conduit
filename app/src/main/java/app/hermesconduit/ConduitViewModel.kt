@@ -5425,6 +5425,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     // ======================================================================
 
     fun openInbox() {
+        resetFeedReportFilters()
         _state.update {
             it.copy(
                 showInbox = true,
@@ -5496,7 +5497,18 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // Report filters live outside ConduitUiState (ctor slots are capped): the UI keeps its
+    // field/chip values in Compose remember, mirrors them here for paging, and resets on open.
+    private var feedReportsSeverity: String? = null
+    private var feedReportsQuery: String = ""
+
+    private fun resetFeedReportFilters() {
+        feedReportsSeverity = null
+        feedReportsQuery = ""
+    }
+
     fun openFeedReports(feedId: String?, unreadOnly: Boolean = false) {
+        resetFeedReportFilters()
         _state.update {
             it.copy(
                 feedView = "reports",
@@ -5511,6 +5523,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeFeedReports() {
+        resetFeedReportFilters()
         _state.update {
             it.copy(
                 feedView = "feeds",
@@ -5535,6 +5548,23 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         loadFeedReports(reset = true)
     }
 
+    /** Severity (`info`/`warning`/`critical`, null = any) and `q` search for the reports page. */
+    fun setFeedReportsFilters(severity: String?, q: String) {
+        val sev = severity?.takeIf { it in setOf("info", "warning", "critical") }
+        val query = q.trim()
+        if (sev == feedReportsSeverity && query == feedReportsQuery) return
+        feedReportsSeverity = sev
+        feedReportsQuery = query
+        _state.update {
+            it.copy(
+                feedReports = emptyList(),
+                feedReportsNext = null,
+                feedError = null,
+            )
+        }
+        loadFeedReports(reset = true)
+    }
+
     fun loadFeedReports(reset: Boolean = false) {
         val e = extras ?: return
         if (!e.has("feeds")) return
@@ -5543,6 +5573,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val feedId = st.feedReportsFeedId
         val unread = st.feedReportsUnreadOnly
         val unmuted = feedId == null
+        val severity = feedReportsSeverity
+        val query = feedReportsQuery
         val before = if (reset) null else st.feedReportsNext
         viewModelScope.launch {
             if (reset) {
@@ -5550,13 +5582,17 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             } else {
                 _state.update { it.copy(feedReportsMore = true) }
             }
-            val page = e.feedReports(feedId = feedId, unread = unread, unmuted = unmuted, before = before)
+            val page = e.feedReports(
+                feedId = feedId, unread = unread, unmuted = unmuted,
+                severity = severity, before = before, q = query.takeIf { it.isNotBlank() },
+            )
             if (page == null) {
                 _state.update { it.copy(feedReportsLoading = false, feedReportsMore = false) }
                 return@launch
             }
             _state.update { cur ->
-                if (cur.feedReportsFeedId != feedId || cur.feedReportsUnreadOnly != unread) cur
+                if (cur.feedReportsFeedId != feedId || cur.feedReportsUnreadOnly != unread ||
+                    feedReportsSeverity != severity || feedReportsQuery != query) cur
                 else cur.copy(
                     feedReports = if (reset) page.reports
                     else cur.feedReports + page.reports.filter { r -> cur.feedReports.none { it.id == r.id } },
@@ -5744,15 +5780,20 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     /** PATCH a feed's settings (pin / mute / name / push / …); the host echoes the updated row. */
     fun updateFeed(feedId: String, patch: JsonObject, onDone: (Boolean) -> Unit = {}) {
-        val e = extras ?: return onDone(false)
-        if (!e.has("feeds")) return onDone(false)
-        if (patch.isEmpty()) return onDone(true)
+        updateFeedResult(feedId, patch) { err -> onDone(err == null) }
+    }
+
+    /** PATCH a feed's settings and hand the refusal detail (verbatim) or null on success. */
+    fun updateFeedResult(feedId: String, patch: JsonObject, onDone: (String?) -> Unit = {}) {
+        val e = extras ?: return onDone("Inbox isn't available on this host.")
+        if (!e.has("feeds")) return onDone("Inbox isn't available on this host.")
+        if (patch.isEmpty()) return onDone(null)
         viewModelScope.launch {
             _state.update { it.copy(feedBusy = true, feedError = null) }
             val op = e.updateFeed(feedId, patch)
             if (op.error != null) {
                 _state.update { it.copy(feedBusy = false, feedError = op.error) }
-                onDone(false)
+                onDone(op.error)
                 return@launch
             }
             val updated = op.value
@@ -5763,7 +5804,60 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 )
             }
             loadFeeds(silent = true)
-            onDone(true)
+            onDone(null)
+        }
+    }
+
+    /** `PUT /feeds/listener` (owner-only). Error detail verbatim (e.g. 403 "…answers the dashboard's owner only"). */
+    fun saveFeedListener(
+        enabled: Boolean,
+        port: Int,
+        bind: String,
+        onDone: (String?) -> Unit = {},
+    ) {
+        val e = extras ?: return onDone("Inbox isn't available on this host.")
+        if (!e.has("feeds")) return onDone("Inbox isn't available on this host.")
+        viewModelScope.launch {
+            _state.update { it.copy(feedBusy = true, feedError = null) }
+            val op = e.saveFeedListener(enabled = enabled, port = port, bind = bind)
+            if (op.error != null) {
+                _state.update { it.copy(feedBusy = false, feedError = op.error) }
+                onDone(op.error)
+                return@launch
+            }
+            val listener = op.value
+            _state.update { st ->
+                st.copy(feedBusy = false, feedListener = listener ?: st.feedListener)
+            }
+            loadFeeds(silent = true)
+            onDone(null)
+        }
+    }
+
+    /**
+     * `POST /feeds/{id}/rotate` — hands the rotated feed (with its new token) to [onDone] once,
+     * never stored elsewhere or logged; error detail verbatim.
+     */
+    fun rotateFeed(feedId: String, keepOld: Boolean, onDone: (Feed?, String?) -> Unit = { _, _ -> }) {
+        val e = extras ?: return onDone(null, "Inbox isn't available on this host.")
+        if (!e.has("feeds")) return onDone(null, "Inbox isn't available on this host.")
+        viewModelScope.launch {
+            _state.update { it.copy(feedBusy = true, feedError = null) }
+            val op = e.rotateFeed(feedId, keepOld)
+            if (op.error != null) {
+                _state.update { it.copy(feedBusy = false, feedError = op.error) }
+                onDone(null, op.error)
+                return@launch
+            }
+            val updated = op.value
+            _state.update { st ->
+                st.copy(
+                    feedBusy = false,
+                    feeds = if (updated != null) st.feeds.map { if (it.id == feedId) updated else it } else st.feeds,
+                )
+            }
+            loadFeeds(silent = true)
+            onDone(updated, null)
         }
     }
 

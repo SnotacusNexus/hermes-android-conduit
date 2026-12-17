@@ -115,7 +115,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #7 Pulse settings beyond on/off (report times, brief time, timezone, quiet/night, budgets, model picker, profiles, note, toggles, backfill) + Followups tab
 - [x] #8 Image mosaic + swipe viewer + save/share
 - [x] #9 Share-to-Conduit images/PDF/files (ACTION_SEND + MULTIPLE, 16 MB cap, staged chips) + paste clipboard image attachment
-- [ ] #10 Feeds admin (listener, rotate, filters)
+- [x] #10 Feeds admin (listener config dialog, rotate token w/ keep_old, severity/q filters, feed settings PATCH sheet)
 - [ ] #11 Classic speak socket + Local Live deferred bits
 - [ ] #12 Live Pages storage bridge + presentations
 - [ ] #13 Bots advanced (edit/dup, avatar, workstreams, holds/policy)
