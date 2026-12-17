@@ -81,6 +81,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
 import app.hermesconduit.McpServer
+import app.hermesconduit.ProfileInfo
+import app.hermesconduit.SkillCategory
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
@@ -101,6 +103,8 @@ fun ConduitApp(vm: ConduitViewModel) {
                 !state.connected -> ConnectionScreen(state, vm)
                 state.showCron -> CronScreen(state, vm)
                 state.showMcp -> McpScreen(state, vm)
+                state.showProfiles -> ProfilesScreen(state, vm)
+                state.showSkills -> SkillsScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -208,6 +212,14 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         DropdownMenuItem(
                             text = { Text("MCP servers") },
                             onClick = { menu = false; vm.openMcp() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Profiles") },
+                            onClick = { menu = false; vm.openProfiles() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Skills") },
+                            onClick = { menu = false; vm.openSkills() },
                         )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
@@ -841,5 +853,114 @@ private fun McpServerItem(s: McpServer) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ProfilesScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Profiles") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeProfiles() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadProfiles() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingProfiles && state.profiles.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(state.profiles, key = { it.name }) { p ->
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                        Text(
+                            p.name + if (p.isDefault) "  ★" else "",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (p.displayName.isNotBlank()) {
+                            Text(p.displayName, style = MaterialTheme.typography.bodySmall)
+                        }
+                        val meta = buildList {
+                            if (p.provider.isNotBlank() || p.model.isNotBlank()) add(p.provider + "/" + p.model)
+                            add("${p.skillCount} skills")
+                        }
+                        Text(
+                            meta.joinToString(" · "),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (p.description.isNotBlank()) {
+                            Text(p.description, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+                        }
+                    }
+                    Divider()
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SkillsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Skills") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeSkills() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadSkills() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingSkills && state.skillCategories.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                state.skillCategories.forEach { cat ->
+                    item(key = "cat-" + cat.name) {
+                        Text(
+                            cat.name.uppercase(Locale.US) + "  (${cat.skills.size})",
+                            modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    items(cat.skills, key = { cat.name + "/" + it }) { name ->
+                        Text(
+                            name,
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        }
     }
 }

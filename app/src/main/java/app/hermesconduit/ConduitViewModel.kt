@@ -58,6 +58,19 @@ data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
 
+data class ProfileInfo(
+    val name: String,
+    val displayName: String,
+    val model: String,
+    val provider: String,
+    val description: String,
+    val skillCount: Int,
+    val isDefault: Boolean,
+    val path: String,
+)
+
+data class SkillCategory(val name: String, val skills: List<String>)
+
 data class McpServer(
     val name: String,
     val transport: String,
@@ -123,6 +136,12 @@ data class ConduitUiState(
     val showMcp: Boolean = false,
     val mcpServers: List<McpServer> = emptyList(),
     val loadingMcp: Boolean = false,
+    val showProfiles: Boolean = false,
+    val profiles: List<ProfileInfo> = emptyList(),
+    val loadingProfiles: Boolean = false,
+    val showSkills: Boolean = false,
+    val skillCategories: List<SkillCategory> = emptyList(),
+    val loadingSkills: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -528,6 +547,72 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- profiles
+
+    fun openProfiles() {
+        _state.update { it.copy(showProfiles = true) }
+        loadProfiles()
+    }
+
+    fun closeProfiles() = _state.update { it.copy(showProfiles = false) }
+
+    fun loadProfiles() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingProfiles = true) }
+            try {
+                val res = client.call("profiles.list", buildJsonObject { put("include_sessions", false) }, timeoutMs = 60_000).jsonObject
+                val arr = res.arr("profiles")
+                val list = arr?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val name = o.str("name") ?: return@mapNotNull null
+                    ProfileInfo(
+                        name = name,
+                        displayName = o.str("display_name") ?: "",
+                        model = o.str("model") ?: "",
+                        provider = o.str("provider") ?: "",
+                        description = o.str("description") ?: "",
+                        skillCount = o.int("skill_count") ?: 0,
+                        isDefault = o.bool("is_default") ?: false,
+                        path = o.str("path") ?: "",
+                    )
+                } ?: emptyList()
+                _state.update { it.copy(profiles = list, loadingProfiles = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingProfiles = false, error = e.message) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ skills
+
+    fun openSkills() {
+        _state.update { it.copy(showSkills = true) }
+        loadSkills()
+    }
+
+    fun closeSkills() = _state.update { it.copy(showSkills = false) }
+
+    fun loadSkills() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingSkills = true) }
+            try {
+                val res = client.call("skills.manage", buildJsonObject { put("action", "list") }, timeoutMs = 60_000).jsonObject
+                val map = res["skills"] as? JsonObject
+                val cats = map?.entries?.map { (cat, arr) ->
+                    SkillCategory(
+                        name = cat,
+                        skills = (arr as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.content } ?: emptyList(),
+                    )
+                }?.sortedBy { it.name } ?: emptyList()
+                _state.update { it.copy(skillCategories = cats, loadingSkills = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingSkills = false, error = e.message) }
             }
         }
     }

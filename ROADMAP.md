@@ -52,11 +52,13 @@ Checked boxes are in the code today.
 
 ## Host surfaces
 
-- [ ] Profiles (multi-dashboard, combined dashboards)
+- [x] Profiles list (`profiles.list`: default ★, model/provider, skill count)
+- [ ] Multi-dashboard / profile switching
 - [x] Model picker (`model.options` → `session.mutate` operation=model on the authority, `config.set` otherwise)
 - [x] Cron jobs list (schedule, next/last run, last status, prompt preview) with Pause/Resume/Remove (`cron.manage`, `name`=job_id)
 - [x] MCP servers status list (`mcp.servers.status`: transport, tool count, connected/disabled)
-- [ ] Cron job create/edit; Kanban, terminals (Code tab), skills
+- [x] Skills browser (`skills.manage list`: categories → names)
+- [ ] Cron job create/edit; Kanban, terminals (Code tab)
 - [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
 
 ## Device features
