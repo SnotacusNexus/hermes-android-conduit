@@ -44,6 +44,9 @@ import app.hermesconduit.model.ChatKanbanTask
 import app.hermesconduit.model.ChatLiveWork
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.ContextBaseline
+import app.hermesconduit.model.KanbanEstimate
+import app.hermesconduit.model.KanbanLiveEvent
+import app.hermesconduit.model.KanbanWorkerLog
 import app.hermesconduit.model.Feed
 import app.hermesconduit.model.FeedListener
 import app.hermesconduit.model.FeedReport
@@ -129,10 +132,13 @@ import app.hermesconduit.net.HermesRpc
 import app.hermesconduit.net.PulseClient
 import app.hermesconduit.net.LocalLiveApi
 import app.hermesconduit.net.LocalLiveSocket
+import app.hermesconduit.net.KanbanEventSocket
+import app.hermesconduit.net.KanbanWsSignal
 import app.hermesconduit.net.PluginTerminalSocket
 import app.hermesconduit.net.ServerRequest
 import android.net.Uri
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -292,6 +298,22 @@ data class LocalLiveUi(
     val partial: String = "",
     val transcript: List<LocalLiveLine> = emptyList(),
     val cards: List<LocalLiveCard> = emptyList(),
+)
+
+/** Kanban advanced actions + live-events state (nested so ConduitUiState stays under the JVM ctor slot cap). */
+data class KanbanExtraUi(
+    /** Assignee picker options from `GET /assignees` merged with the board snapshot's names. */
+    val assignees: List<String> = emptyList(),
+    /** True while the `/api/plugins/kanban/events` WS is connected and healthy. */
+    val live: Boolean = false,
+    val log: KanbanWorkerLog? = null,
+    val logTaskId: String? = null,
+    val logLoading: Boolean = false,
+    val estimate: KanbanEstimate? = null,
+    val estimateTaskId: String? = null,
+    val estimating: Boolean = false,
+    /** Non-error action feedback (reclaim/reassign/specify/dispatch/upload/board admin). */
+    val notice: String? = null,
 )
 
 /** Classic Voice screen state, including the `?mode=speak` speech-server read-aloud path. */
@@ -574,6 +596,8 @@ data class ConduitUiState(
     val kanbanError: String? = null,
     val kanbanChatTasks: List<ChatKanbanTask> = emptyList(),
     val kanbanChatTasksSupported: Boolean = true,
+    /** Advanced actions + live events (nested for the JVM ctor slot cap). */
+    val kanbanExtra: KanbanExtraUi = KanbanExtraUi(),
     // ---- Inbox / Feeds (docs/CONTRACT_TASKS_FEEDS.md §7; feeds-only on this host) ----
     val showInbox: Boolean = false,
     /** "feeds" (feed list) or "reports" (reports list for a feed / All unread). */
@@ -911,6 +935,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var surfaces: ConduitSurfaces? = null
     private var kanban: ConduitKanban? = null
     private var kanbanPollJob: Job? = null
+    private var kanbanWsJob: Job? = null
+    private var kanbanWsClient: KanbanEventSocket? = null
+    private var kanbanWsBoard: String? = null
+    private var kanbanWsCursor: Long? = null
+    private var kanbanWsFatalBoard: String? = null
+    private var kanbanEventRefreshJob: Job? = null
+    private var kanbanPendingRefresh: Boolean = false
     private var rooms: ConduitRooms? = null
     private var roomPollJob: Job? = null
     private var roomsListPollJob: Job? = null
@@ -1052,9 +1083,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     if (kb != null) {
                         val res = kb.boards()
                         _state.update {
+                            val selected = it.kanbanBoardSlug
+                                ?: res?.current?.takeIf { c -> res.boards.any { b -> b.slug == c } }
+                                ?: res?.boards?.firstOrNull()?.slug
                             it.copy(
                                 kanbanAvailable = kb.available,
                                 kanbanBoards = res?.boards ?: it.kanbanBoards,
+                                kanbanBoardSlug = selected,
                             )
                         }
                     }
@@ -1076,6 +1111,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         stopLivePolling()
         stopPulsePolling()
         stopTasksPolling()
+        stopKanbanWs(clearBoard = true)
+        kanbanWsFatalBoard = null
         stopFeedsPolling()
         stopRoomsPolling()
         rooms = null
@@ -1114,6 +1151,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 kanbanTaskDetail = null, kanbanTaskDetailId = null, kanbanDetailLoading = false,
                 kanbanBusy = false, kanbanError = null, kanbanChatTasks = emptyList(),
                 kanbanChatTasksSupported = true,
+                kanbanExtra = KanbanExtraUi(),
                 showInbox = false, feedView = "feeds", feeds = emptyList(), feedsLoading = false,
                 feedListener = null, feedReports = emptyList(), feedReportsNext = null,
                 feedReportsLoading = false, feedReportsMore = false, feedReportsFeedId = null,
@@ -2714,6 +2752,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 NotificationManagerCompat.from(getApplication()).cancelAll()
             } catch (_: Exception) {
             }
+            if (_state.value.showTasks) startKanbanWs()
+        } else {
+            if (_state.value.showTasks) stopKanbanWs()
         }
     }
 
@@ -5419,24 +5460,29 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     // ======================================================================
     // Tasks / Kanban (docs/CONTRACT_TASKS_FEEDS.md): /api/plugins/kanban/* belongs to Hermes'
     // own dashboard plugin — no conduit_push capability gate. Reachability is probed with
-    // GET /boards; 404/405/501 flips kanbanAvailable=false and the Tasks entry hides. Polling
-    // fallback mirrors iOS: board every 8 s, open task detail every 4 s (no WS stream yet).
+    // GET /boards; 404/405/501 flips kanbanAvailable=false and the Tasks entry hides. Live
+    // updates ride the `/api/plugins/kanban/events` WS (coalesced 300 ms → GET /board + open
+    // task detail, reconnect backoff, 1008 fatal per board); polling is the fallback: board
+    // every 8 s / open detail every 4 s, stretched to 60 s while the stream is healthy.
     // ======================================================================
 
     fun openTasks() {
         _state.update { it.copy(showTasks = true, kanbanError = null) }
         val st = _state.value
-        if (st.kanbanBoards.isEmpty()) {
+        if (st.kanbanBoards.isEmpty() || st.kanbanBoardSlug == null) {
             loadKanbanBoards()
         } else if (st.kanbanBoard == null) {
             loadKanbanBoard()
         }
         loadChatKanbanTasks()
         startTasksPolling()
+        startKanbanWs()
+        loadKanbanAssignees()
     }
 
     fun closeTasks() {
         stopTasksPolling()
+        stopKanbanWs(clearBoard = true)
         _state.update {
             it.copy(
                 showTasks = false,
@@ -5445,16 +5491,22 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 kanbanDetailLoading = false,
                 kanbanBusy = false,
                 kanbanError = null,
+                kanbanExtra = KanbanExtraUi(),
             )
         }
     }
 
     fun clearKanbanError() = _state.update { it.copy(kanbanError = null) }
 
+    fun clearKanbanNotice() = _state.update { it.copy(kanbanExtra = it.kanbanExtra.copy(notice = null)) }
+
     fun refreshTasks() {
+        kanbanWsFatalBoard = null
         loadKanbanBoards()
+        loadKanbanAssignees()
         _state.value.kanbanTaskDetailId?.let { loadKanbanTask(it) }
         loadChatKanbanTasks()
+        startKanbanWs(force = true)
     }
 
     private fun startTasksPolling() {
@@ -5468,8 +5520,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 if (!inForeground || st.kanbanBusy) continue
                 tick++
                 val detailId = st.kanbanTaskDetailId
-                if (detailId != null) loadKanbanTask(detailId, silent = true)
-                if (tick % 2 == 0) loadKanbanBoard()
+                if (st.kanbanExtra.live) {
+                    // Events stream healthy: stretch the fallback reads to 60 s.
+                    if (tick % 15 != 0) continue
+                    loadKanbanBoard()
+                    if (detailId != null) loadKanbanTask(detailId, silent = true)
+                } else {
+                    if (detailId != null) loadKanbanTask(detailId, silent = true)
+                    if (tick % 2 == 0) loadKanbanBoard()
+                }
             }
         }
     }
@@ -5478,6 +5537,155 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         kanbanPollJob?.cancel()
         kanbanPollJob = null
     }
+
+    // ------------------------------------------------------ Kanban live events WS
+
+    /**
+     * One `/api/plugins/kanban/events` socket for the selected board. Fresh ticket each connect;
+     * `since` only when a cursor is known (>0), otherwise the server starts at the current tail.
+     * Backoff 1/2/4/8/15/30/60 s with 75–100% jitter, reset after 15 s healthy; 1008 policy
+     * violation (unknown/archived board, refused auth) ends the stream for that board; 3
+     * consecutive failures without a healthy open also stop until refresh/board change. Polling
+     * keeps running as the fallback.
+     */
+    private fun startKanbanWs(force: Boolean = false) {
+        val st = _state.value
+        val slug = st.kanbanBoardSlug
+        if (!st.showTasks || !st.connected || slug.isNullOrBlank()) return
+        if (!force && kanbanWsBoard == slug && kanbanWsJob?.isActive == true) return
+        val boardChanged = kanbanWsBoard != slug
+        stopKanbanWs(keepBoard = true)
+        kanbanWsBoard = slug
+        if (boardChanged) kanbanWsCursor = null
+        if (!force && !boardChanged && kanbanWsFatalBoard == slug) {
+            return
+        }
+        if (force && kanbanWsFatalBoard == slug) kanbanWsFatalBoard = null
+        val k = kanban ?: return
+        kanbanWsJob = viewModelScope.launch {
+            val channel = Channel<KanbanWsSignal>(Channel.UNLIMITED)
+            var attempt = 0
+            val backoff = longArrayOf(1_000L, 2_000L, 4_000L, 8_000L, 15_000L, 30_000L, 60_000L)
+            fun delayFor(n: Int): Long {
+                val base = backoff[(n - 1).coerceIn(0, backoff.lastIndex)]
+                return (base * (0.75 + Math.random() * 0.25)).toLong()
+            }
+            try {
+                while (isActive) {
+                    val cur = _state.value
+                    if (!cur.showTasks || !cur.connected || !inForeground) break
+                    if (cur.kanbanBoardSlug != slug) break
+                    while (channel.tryReceive().isSuccess) { /* drain stale signals */ }
+                    val socket = k.openEventSocket(slug, kanbanWsCursor) { sig -> channel.trySend(sig) }
+                    kanbanWsClient = socket
+                    val minted = try {
+                        socket.connect()
+                        true
+                    } catch (e: kotlinx.coroutines.CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (!minted) {
+                        socket.close()
+                        kanbanWsClient = null
+                        attempt++
+                        if (attempt >= 3) {
+                            kanbanWsFatalBoard = slug
+                            break
+                        }
+                        delay(delayFor(attempt))
+                        continue
+                    }
+                    var sawOpen = false
+                    var healthySince = 0L
+                    var terminal: KanbanWsSignal.Closed? = null
+                    for (sig in channel) {
+                        when (sig) {
+                            is KanbanWsSignal.Open -> {
+                                sawOpen = true
+                                healthySince = System.currentTimeMillis()
+                                attempt = 0
+                                _state.update { it.copy(kanbanExtra = it.kanbanExtra.copy(live = true)) }
+                            }
+                            is KanbanWsSignal.Events -> {
+                                sig.cursor?.let { kanbanWsCursor = it }
+                                onKanbanLiveEvents(sig.events)
+                            }
+                            is KanbanWsSignal.Closed -> {
+                                terminal = sig
+                                break
+                            }
+                        }
+                    }
+                    _state.update { it.copy(kanbanExtra = it.kanbanExtra.copy(live = false)) }
+                    socket.close()
+                    if (kanbanWsClient === socket) kanbanWsClient = null
+                    val code = terminal?.code ?: 0
+                    val httpCode = terminal?.httpCode
+                    // 1008 policy violation (stale/archived board or refused auth) or auth HTTP:
+                    // this board's stream is dead; polling carries on.
+                    if (code == 1008 || httpCode == 401 || httpCode == 403 || httpCode == 404) {
+                        kanbanWsFatalBoard = slug
+                        break
+                    }
+                    val healthyMs = if (sawOpen) System.currentTimeMillis() - healthySince else 0L
+                    if (healthyMs >= 15_000L) attempt = 0
+                    attempt++
+                    if (!sawOpen && attempt >= 3) {
+                        kanbanWsFatalBoard = slug
+                        break
+                    }
+                    delay(delayFor(attempt))
+                }
+            } finally {
+                kanbanWsClient?.close()
+                kanbanWsClient = null
+                _state.update { it.copy(kanbanExtra = it.kanbanExtra.copy(live = false)) }
+            }
+        }
+    }
+
+    private fun stopKanbanWs(clearBoard: Boolean = false, keepBoard: Boolean = false) {
+        kanbanWsJob?.cancel()
+        kanbanWsJob = null
+        kanbanWsClient?.close()
+        kanbanWsClient = null
+        kanbanEventRefreshJob?.cancel()
+        kanbanEventRefreshJob = null
+        kanbanPendingRefresh = false
+        if (clearBoard || !keepBoard) {
+            kanbanWsBoard = null
+            kanbanWsCursor = null
+        }
+        _state.update { it.copy(kanbanExtra = it.kanbanExtra.copy(live = false)) }
+    }
+
+    /** Coalesce WS event batches with a trailing 300 ms window, then re-read REST authority. */
+    private fun onKanbanLiveEvents(events: List<KanbanLiveEvent>) {
+        if (events.isEmpty()) return
+        kanbanPendingRefresh = true
+        if (kanbanEventRefreshJob?.isActive == true) return
+        kanbanEventRefreshJob = viewModelScope.launch {
+            while (isActive) {
+                delay(300)
+                if (!kanbanPendingRefresh) break
+                kanbanPendingRefresh = false
+                var st = _state.value
+                if (!st.showTasks || !st.connected) break
+                if (st.kanbanBusy) {
+                    delay(750)
+                    st = _state.value
+                    if (!st.showTasks || !st.connected || st.kanbanBusy) break
+                }
+                loadKanbanBoard()
+                st.kanbanTaskDetailId?.let { loadKanbanTask(it, silent = true) }
+                if (!kanbanPendingRefresh) break
+            }
+        }
+    }
+
+    // ---------------------------------------------------- Kanban reads / actions
 
     fun loadKanbanBoards() {
         val k = kanban ?: return
@@ -5510,6 +5718,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun selectKanbanBoard(slug: String) {
         val st = _state.value
         if (st.kanbanBoardSlug == slug && st.kanbanBoard != null) return
+        if (kanbanWsBoard != slug) kanbanWsFatalBoard = null
         _state.update {
             it.copy(
                 kanbanBoardSlug = slug,
@@ -5518,9 +5727,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 kanbanTaskDetail = null,
                 kanbanTaskDetailId = null,
                 kanbanError = null,
+                kanbanExtra = it.kanbanExtra.copy(notice = null, estimate = null, estimateTaskId = null),
             )
         }
         loadKanbanBoard(slug)
+        loadKanbanAssignees()
+        startKanbanWs()
     }
 
     fun loadKanbanBoard(slugOverride: String? = null) {
@@ -5534,6 +5746,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(kanbanBoard = b, kanbanBoardLoading = false, kanbanAvailable = k.available)
                 }
+                if (_state.value.showTasks && _state.value.kanbanBoardSlug == slug) {
+                    // Seed the WS cursor from the snapshot watermark so a later reconnect can
+                    // send a valid `since` (never 0 / never guessed from nothing).
+                    if (kanbanWsCursor == null && b.latestEventId > 0) kanbanWsCursor = b.latestEventId
+                    startKanbanWs()
+                }
             } else {
                 _state.update {
                     if (it.kanbanBoardSlug == slug) it.copy(kanbanBoardLoading = false, kanbanAvailable = k.available)
@@ -5543,14 +5761,54 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** `GET /assignees?board=` merged with the board snapshot names for the reassign picker. */
+    fun loadKanbanAssignees() {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            val res = k.assignees(slug) ?: return@launch
+            val names = LinkedHashSet<String>()
+            _state.value.kanbanBoard?.assignees?.forEach { if (it.isNotBlank()) names.add(it) }
+            res.forEach { if (it.name.isNotBlank()) names.add(it.name) }
+            _state.update {
+                it.copy(
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(assignees = names.toList()),
+                )
+            }
+        }
+    }
+
     fun openKanbanTask(taskId: String) {
-        _state.update { it.copy(kanbanTaskDetailId = taskId, kanbanTaskDetail = null, kanbanError = null) }
+        _state.update {
+            it.copy(
+                kanbanTaskDetailId = taskId,
+                kanbanTaskDetail = null,
+                kanbanError = null,
+                kanbanExtra = it.kanbanExtra.copy(
+                    notice = null,
+                    estimate = null,
+                    estimateTaskId = null,
+                    estimating = false,
+                    log = null,
+                    logTaskId = null,
+                    logLoading = false,
+                ),
+            )
+        }
         loadKanbanTask(taskId)
+        if (_state.value.kanbanExtra.assignees.isEmpty()) loadKanbanAssignees()
     }
 
     fun closeKanbanTask() {
         _state.update {
-            it.copy(kanbanTaskDetail = null, kanbanTaskDetailId = null, kanbanDetailLoading = false, kanbanError = null)
+            it.copy(
+                kanbanTaskDetail = null,
+                kanbanTaskDetailId = null,
+                kanbanDetailLoading = false,
+                kanbanError = null,
+                kanbanExtra = it.kanbanExtra.copy(notice = null, estimate = null, estimateTaskId = null, estimating = false),
+            )
         }
     }
 
@@ -5689,6 +5947,362 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ------------------------------------------------- Kanban advanced actions
+
+    /** `POST /tasks/{id}/reclaim` — releases a live worker claim; 409 detail shown verbatim. */
+    fun kanbanReclaim(taskId: String) {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update {
+                it.copy(kanbanBusy = true, kanbanError = null, kanbanExtra = it.kanbanExtra.copy(notice = null))
+            }
+            val res = k.reclaim(slug, taskId)
+            if (res.error != null || res.value != true) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't reclaim the task",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(notice = "Claim released"),
+                )
+            }
+            loadKanbanBoard(slug)
+            if (_state.value.kanbanTaskDetailId == taskId) loadKanbanTask(taskId)
+        }
+    }
+
+    /** `POST /tasks/{id}/reassign` — always sends `reclaim_first: true` like iOS; null/blank unassigns. */
+    fun kanbanReassign(taskId: String, profile: String?) {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        val target = profile?.trim()?.takeIf { it.isNotEmpty() }
+        viewModelScope.launch {
+            _state.update {
+                it.copy(kanbanBusy = true, kanbanError = null, kanbanExtra = it.kanbanExtra.copy(notice = null))
+            }
+            val res = k.reassign(slug, taskId, target, reclaimFirst = true)
+            if (res.error != null || res.value != true) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't reassign the task",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(
+                        notice = if (target == null) "Task unassigned" else "Reassigned to $target",
+                    ),
+                )
+            }
+            loadKanbanBoard(slug)
+            if (_state.value.kanbanTaskDetailId == taskId) loadKanbanTask(taskId)
+        }
+    }
+
+    /** `POST /tasks/{id}/specify` — triage-only auxiliary-LLM specifier; `ok:false` reason verbatim. */
+    fun kanbanSpecify(taskId: String) {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update {
+                it.copy(kanbanBusy = true, kanbanError = null, kanbanExtra = it.kanbanExtra.copy(notice = null))
+            }
+            val res = k.specify(slug, taskId)
+            val result = res.value
+            if (res.error != null || result == null) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't specify the task",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                return@launch
+            }
+            if (!result.ok) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = result.reason ?: "The specifier declined this task",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(
+                        notice = result.newTitle?.let { "Task specified: $it" } ?: "Task specified",
+                    ),
+                )
+            }
+            loadKanbanBoard(slug)
+            if (_state.value.kanbanTaskDetailId == taskId) loadKanbanTask(taskId)
+        }
+    }
+
+    /** `POST /tasks/{id}/estimate` — rough token/complexity guess (auxiliary LLM, up to 120 s). */
+    fun kanbanEstimate(taskId: String) {
+        val k = kanban ?: return
+        if (_state.value.kanbanExtra.estimating) return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update {
+                it.copy(
+                    kanbanError = null,
+                    kanbanExtra = it.kanbanExtra.copy(estimating = true, estimateTaskId = taskId, estimate = null),
+                )
+            }
+            val res = k.estimate(slug, taskId)
+            val est = res.value
+            if (res.error != null || est == null) {
+                _state.update {
+                    it.copy(
+                        kanbanAvailable = k.available,
+                        kanbanError = res.error ?: "Couldn't estimate the task",
+                        kanbanExtra = it.kanbanExtra.copy(estimating = false, estimate = null),
+                    )
+                }
+                return@launch
+            }
+            if (!est.ok) {
+                _state.update {
+                    it.copy(
+                        kanbanAvailable = k.available,
+                        kanbanError = est.reason ?: "Couldn't estimate the task",
+                        kanbanExtra = it.kanbanExtra.copy(estimating = false, estimate = null),
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(estimating = false, estimate = est, estimateTaskId = taskId),
+                )
+            }
+        }
+    }
+
+    /** `POST /dispatch?board=` — dispatcher nudge; result counts land in the notice banner. */
+    fun kanbanDispatch() {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update {
+                it.copy(kanbanBusy = true, kanbanError = null, kanbanExtra = it.kanbanExtra.copy(notice = null))
+            }
+            val res = k.dispatch(slug)
+            if (res.error != null || res.value == null) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "The dispatcher didn't answer",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(notice = res.value),
+                )
+            }
+            loadKanbanBoard(slug)
+            _state.value.kanbanTaskDetailId?.let { loadKanbanTask(it, silent = true) }
+        }
+    }
+
+    /** `GET /tasks/{id}/log?board=&tail=` — worker stdout/stderr log for the log dialog. */
+    fun kanbanLoadLog(taskId: String, tail: Int = 200_000) {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        viewModelScope.launch {
+            _state.update {
+                it.copy(kanbanExtra = it.kanbanExtra.copy(logLoading = true, logTaskId = taskId, log = null))
+            }
+            val log = k.log(slug, taskId, tail)
+            _state.update { st ->
+                st.copy(
+                    kanbanAvailable = k.available,
+                    kanbanExtra = st.kanbanExtra.copy(
+                        logLoading = false,
+                        log = if (st.kanbanExtra.logTaskId == taskId) log else st.kanbanExtra.log,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun clearKanbanLog() = _state.update {
+        it.copy(kanbanExtra = it.kanbanExtra.copy(log = null, logTaskId = null, logLoading = false))
+    }
+
+    /** `POST /tasks/{id}/attachments` multipart upload; reloads the open task detail. */
+    fun kanbanUploadAttachment(taskId: String, fileName: String, contentType: String?, bytes: ByteArray) {
+        val k = kanban ?: return
+        val slug = _state.value.kanbanBoardSlug
+        if (bytes.isEmpty()) {
+            _state.update { it.copy(kanbanError = "The picked file is empty") }
+            return
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.uploadAttachment(slug, taskId, fileName, contentType, bytes)
+            if (res.error != null || res.value == null) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't upload the attachment",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(notice = "Attached ${res.value.filename}"),
+                )
+            }
+            if (_state.value.kanbanTaskDetailId == taskId) loadKanbanTask(taskId)
+        }
+    }
+
+    // --------------------------------------------------------- Kanban board admin
+
+    /** `POST /boards` (`switch` stays false); selects the new board client-side after reload. */
+    fun createKanbanBoard(
+        slug: String,
+        name: String?,
+        description: String?,
+        icon: String?,
+        color: String?,
+        onDone: (Boolean) -> Unit = {},
+    ) {
+        val k = kanban ?: return onDone(false)
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.createBoard(slug, name, description, icon, color)
+            if (res.error != null) {
+                _state.update {
+                    it.copy(kanbanBusy = false, kanbanError = res.error, kanbanAvailable = k.available)
+                }
+                onDone(false)
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(notice = "Board created"),
+                )
+            }
+            val created = res.value
+            if (created != null) {
+                kanbanWsFatalBoard = null
+                selectKanbanBoard(created.slug)
+            }
+            loadKanbanBoards()
+            onDone(true)
+        }
+    }
+
+    /** `PATCH /boards/{slug}` — only changed keys go in [patch]; reloads chips + board. */
+    fun updateKanbanBoard(slug: String, patch: JsonObject, onDone: (Boolean) -> Unit = {}) {
+        val k = kanban ?: return onDone(false)
+        if (patch.isEmpty()) return onDone(true)
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.updateBoard(slug, patch)
+            if (res.error != null) {
+                _state.update {
+                    it.copy(kanbanBusy = false, kanbanError = res.error, kanbanAvailable = k.available)
+                }
+                onDone(false)
+                return@launch
+            }
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(notice = "Board updated"),
+                )
+            }
+            _state.update { st ->
+                val updated = res.value
+                if (updated != null) {
+                    st.copy(kanbanBoards = st.kanbanBoards.map { if (it.slug == slug) updated else it })
+                } else st
+            }
+            loadKanbanBoards()
+            if (_state.value.kanbanBoardSlug == slug) loadKanbanBoard(slug)
+            onDone(true)
+        }
+    }
+
+    /** `DELETE /boards/{slug}` — archives (recoverable; never `delete=true`). */
+    fun archiveKanbanBoard(slug: String, onDone: (Boolean) -> Unit = {}) {
+        val k = kanban ?: return onDone(false)
+        viewModelScope.launch {
+            _state.update { it.copy(kanbanBusy = true, kanbanError = null) }
+            val res = k.archiveBoard(slug)
+            if (res.error != null || res.value != true) {
+                _state.update {
+                    it.copy(
+                        kanbanBusy = false,
+                        kanbanError = res.error ?: "Couldn't archive the board",
+                        kanbanAvailable = k.available,
+                    )
+                }
+                onDone(false)
+                return@launch
+            }
+            if (_state.value.kanbanBoardSlug == slug) {
+                stopKanbanWs(clearBoard = true)
+                _state.update {
+                    it.copy(
+                        kanbanBoardSlug = null,
+                        kanbanBoard = null,
+                        kanbanTaskDetail = null,
+                        kanbanTaskDetailId = null,
+                        kanbanDetailLoading = false,
+                    )
+                }
+            }
+            if (kanbanWsFatalBoard == slug) kanbanWsFatalBoard = null
+            _state.update {
+                it.copy(
+                    kanbanBusy = false,
+                    kanbanAvailable = k.available,
+                    kanbanExtra = it.kanbanExtra.copy(notice = "Board archived"),
+                )
+            }
+            loadKanbanBoards()
+            onDone(true)
+        }
+    }
+
     /** Chat's Kanban tasks line (`GET /sessions/kanban-tasks?session_id=`, cap `chat-kanban-tasks`). */
     fun loadChatKanbanTasks() {
         val e = extras ?: return
@@ -5706,6 +6320,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Tap on a chat's task (Tasks screen "This chat" section or chat menu): open it on its board. */
     fun openChatKanbanTask(task: ChatKanbanTask) {
+        if (kanbanWsBoard != task.board) kanbanWsFatalBoard = null
+        stopKanbanWs(clearBoard = true)
         _state.update {
             it.copy(
                 showTasks = true,
@@ -5714,11 +6330,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 kanbanBoard = if (it.kanbanBoardSlug == task.board) it.kanbanBoard else null,
                 kanbanTaskDetailId = task.id,
                 kanbanTaskDetail = null,
+                kanbanExtra = it.kanbanExtra.copy(
+                    notice = null,
+                    estimate = null,
+                    estimateTaskId = null,
+                    estimating = false,
+                ),
             )
         }
         startTasksPolling()
         loadKanbanBoard(task.board)
+        loadKanbanAssignees()
         loadKanbanTask(task.id)
+        startKanbanWs()
     }
 
     // ======================================================================

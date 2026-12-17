@@ -377,6 +377,126 @@ fun parseChatKanbanTasks(o: JsonObject?): ChatKanbanTasks? {
     )
 }
 
+// --------------------------------------- advanced actions (§3.3, §3.5, §4.6, §5)
+
+/** `GET /assignees` row (objects, unlike the board snapshot's plain string list). */
+data class KanbanAssignee(
+    val name: String,
+    val onDisk: Boolean,
+    val counts: Map<String, Int>,
+)
+
+fun parseKanbanAssignees(o: JsonObject?): List<KanbanAssignee> {
+    o ?: return emptyList()
+    return o.arr("assignees")?.mapNotNull { el ->
+        val a = el as? JsonObject ?: return@mapNotNull null
+        val name = a.str("name")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val counts = LinkedHashMap<String, Int>()
+        a.obj("counts")?.let { c ->
+            for ((k, v) in c) {
+                val n = (v as? JsonPrimitive)?.content?.toIntOrNull()
+                if (n != null) counts[k] = n
+            }
+        }
+        KanbanAssignee(name = name, onDisk = a.bool("on_disk") ?: false, counts = counts)
+    } ?: emptyList()
+}
+
+/** `GET /tasks/{id}/log` — worker stdout/stderr log (host path + tail content). */
+data class KanbanWorkerLog(
+    val taskId: String,
+    val path: String?,
+    val exists: Boolean,
+    val sizeBytes: Long,
+    val content: String,
+    val truncated: Boolean,
+)
+
+fun parseKanbanWorkerLog(o: JsonObject?): KanbanWorkerLog? {
+    o ?: return null
+    return KanbanWorkerLog(
+        taskId = o.str("task_id") ?: "",
+        path = o.str("path")?.takeIf { it.isNotBlank() },
+        exists = o.bool("exists") ?: false,
+        sizeBytes = o.num("size_bytes")?.toLong() ?: 0L,
+        content = o.str("content") ?: "",
+        truncated = o.bool("truncated") ?: false,
+    )
+}
+
+/** `POST /tasks/{id}/estimate` (or `/estimate`) — rough token/complexity read, HTTP 200 even on `ok:false`. */
+data class KanbanEstimate(
+    val ok: Boolean,
+    val estTokens: Int?,
+    val complexity: String?,
+    val rationale: String?,
+    val model: String?,
+    val reason: String?,
+)
+
+fun parseKanbanEstimate(o: JsonObject?): KanbanEstimate? {
+    o ?: return null
+    return KanbanEstimate(
+        ok = o.bool("ok") ?: false,
+        estTokens = o.int("est_tokens"),
+        complexity = o.str("complexity")?.takeIf { it.isNotBlank() && it != "null" },
+        rationale = o.str("rationale")?.takeIf { it.isNotBlank() },
+        model = o.str("model")?.takeIf { it.isNotBlank() },
+        reason = o.str("reason")?.takeIf { it.isNotBlank() },
+    )
+}
+
+/** `POST /tasks/{id}/specify` — HTTP 200 even when the specifier declines (`ok:false` + `reason`). */
+data class KanbanActionResult(
+    val ok: Boolean,
+    val reason: String?,
+    val newTitle: String?,
+    val fanout: Boolean = false,
+    val childIds: List<String> = emptyList(),
+)
+
+fun parseKanbanActionResult(o: JsonObject?): KanbanActionResult? {
+    o ?: return null
+    return KanbanActionResult(
+        ok = o.bool("ok") ?: false,
+        reason = o.str("reason")?.takeIf { it.isNotBlank() },
+        newTitle = o.str("new_title")?.takeIf { it.isNotBlank() },
+        fanout = o.bool("fanout") ?: false,
+        childIds = o.arr("child_ids")?.mapNotNull { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content } ?: emptyList(),
+    )
+}
+
+/** One row of a `/api/plugins/kanban/events` WS frame (docs/CONTRACT_TASKS_FEEDS.md §5). */
+data class KanbanLiveEvent(
+    val id: Long,
+    val taskId: String?,
+    val runId: Int?,
+    val kind: String?,
+    val createdAt: Long?,
+)
+
+/** `{"events":[...],"cursor":int}` — any event is an invalidation; REST stays authoritative. */
+data class KanbanEventFrame(
+    val events: List<KanbanLiveEvent>,
+    val cursor: Long?,
+)
+
+fun parseKanbanEventFrame(o: JsonObject?): KanbanEventFrame? {
+    o ?: return null
+    val events = o.arr("events")?.mapNotNull { el ->
+        val e = el as? JsonObject ?: return@mapNotNull null
+        val id = e.num("id")?.toLong() ?: return@mapNotNull null
+        KanbanLiveEvent(
+            id = id,
+            taskId = e.str("task_id")?.takeIf { it.isNotBlank() },
+            runId = e.int("run_id"),
+            kind = e.str("kind")?.takeIf { it.isNotBlank() },
+            createdAt = e.num("created_at")?.toLong(),
+        )
+    } ?: emptyList()
+    return KanbanEventFrame(events = events, cursor = o.num("cursor")?.toLong())
+}
+
 /** Lane labels/icons from iOS `KanbanStatusPresentation` (used before/without `/workflow`). */
 val KANBAN_STATUS_ORDER = listOf("triage", "todo", "scheduled", "ready", "running", "blocked", "review", "done")
 

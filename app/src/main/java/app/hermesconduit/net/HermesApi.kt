@@ -12,6 +12,8 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -183,6 +185,27 @@ class HermesApi(baseUrl: String, private val token: String) {
 
     suspend fun delete(path: String, timeoutMs: Long = 0): JsonObject? = withContext(Dispatchers.IO) {
         val req = Request.Builder().url(httpUrl(path)).delete().auth().build()
+        executeJson(req, timeoutMs)
+    }
+
+    /**
+     * Multipart upload (Kanban attachment: `POST /tasks/{id}/attachments` field `file` + form
+     * fields). Same auth/cookie handling as the JSON helpers; errors throw [ApiException].
+     */
+    suspend fun postMultipart(
+        path: String,
+        fieldName: String,
+        fileName: String,
+        contentType: String?,
+        bytes: ByteArray,
+        formFields: Map<String, String> = emptyMap(),
+        timeoutMs: Long = 0,
+    ): JsonObject? = withContext(Dispatchers.IO) {
+        val media = contentType?.takeIf { it.isNotBlank() }?.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+        val builder = MultipartBody.Builder().setType(MultipartBody.FORM)
+        builder.addFormDataPart(fieldName, fileName, bytes.toRequestBody(media))
+        for ((k, v) in formFields) builder.addFormDataPart(k, v)
+        val req = Request.Builder().url(httpUrl(path)).post(builder.build()).auth().build()
         executeJson(req, timeoutMs)
     }
 
