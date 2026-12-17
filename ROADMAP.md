@@ -24,7 +24,7 @@ Checked boxes are in the code today.
 - [x] Long-press a message to copy its text
 - [x] Empty assistant tool-call rows and empty bubbles are dropped from the transcript
 - [ ] Rich cards (maps, places, media, diff, review)
-- [ ] HTML `::preview` pages inline (WebView)
+- [x] HTML `::preview{file="…"}` directives → ▶ Preview button → `GET /api/fs/read-data-url?path=` → full-screen WebView dialog
 - [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)
 - [x] File attachments (paperclip → Photo / File → `file.attach` data_url → `@file:` reference prepended to the prompt text)
 - [x] Camera capture (FileProvider cache Uri → `TakePicture` → `image.attach_bytes`)

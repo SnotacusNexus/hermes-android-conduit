@@ -77,6 +77,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import android.webkit.WebView
+import app.hermesconduit.PreviewPayload
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
@@ -408,6 +413,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
         ClarifyDialog(c) { answers -> vm.respondClarify(answers) }
     }
     if (state.showModelPicker) ModelPickerDialog(state, vm)
+    state.preview?.let { p ->
+        PreviewDialog(p, state.previewLoading) { vm.closePreview() }
+    }
     if (state.showStats) StatsDialog(state, vm)
     Scaffold(
         topBar = {
@@ -546,7 +554,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                 state = listState,
             ) {
-                items(state.messages, key = { it.key }) { m -> MessageBubble(m) { vm.branchFrom(m) } }
+                items(state.messages, key = { it.key }) { m ->
+                    MessageBubble(m, onBranch = { vm.branchFrom(m) }, onPreview = { vm.openPreview(it) })
+                }
             }
         }
     }
@@ -554,7 +564,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null) {
+private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null, onPreview: ((String) -> Unit)? = null) {
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
     var menu by remember { mutableStateOf(false) }
@@ -598,6 +608,9 @@ private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
+            val previewPath = remember(m.key) {
+                Regex("::preview\\{file=\"([^\"]+)\"\\}").find(m.text)?.groupValues?.get(1)
+            }
             if (m.text.isNotBlank() || m.streaming) Surface(
                 color = bg,
                 shape = MaterialTheme.shapes.medium,
@@ -606,8 +619,11 @@ private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null) {
                     onLongClick = { menu = true },
                 ),
             ) {
+                val displayText = if (previewPath != null)
+                    m.text.replace(Regex("::preview\\{file=\"[^\"]+\"\\}"), "").trim()
+                else m.text
                 val shown = renderMarkdown(
-                    m.text.ifBlank { if (m.streaming) "…" else "" },
+                    displayText.ifBlank { if (m.streaming) "…" else "" },
                     codeBg = MaterialTheme.colorScheme.surface,
                     linkColor = MaterialTheme.colorScheme.primary,
                 )
@@ -616,6 +632,11 @@ private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null) {
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     style = if (m.role == "tool" || m.role == "system") MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                 )
+            }
+            if (previewPath != null && onPreview != null) {
+                TextButton(onClick = { onPreview(previewPath) }) {
+                    Text("▶ Preview " + previewPath.substringAfterLast('/'))
+                }
             }
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 DropdownMenuItem(
@@ -1207,6 +1228,43 @@ private fun TerminalScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     enabled = !state.terminalBusy,
                 ) {
                     Icon(Icons.Filled.Send, contentDescription = "Run")
+                }
+            }
+        }
+    }
+}
+
+
+@Composable
+private fun PreviewDialog(p: PreviewPayload, loading: Boolean, onClose: () -> Unit) {
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(p.title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f), maxLines = 1)
+                    IconButton(onClick = onClose) { Text("✕") }
+                }
+                if (loading) {
+                    CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+                } else {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                loadDataWithBaseURL(null, p.html, "text/html", "utf-8", null)
+                            }
+                        },
+                    )
                 }
             }
         }

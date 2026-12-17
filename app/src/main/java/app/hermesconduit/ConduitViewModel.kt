@@ -58,6 +58,8 @@ data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
 
+data class PreviewPayload(val title: String, val html: String)
+
 data class Toolset(
     val name: String,
     val description: String,
@@ -158,6 +160,8 @@ data class ConduitUiState(
     val showTerminal: Boolean = false,
     val terminalLog: List<String> = emptyList(),
     val terminalBusy: Boolean = false,
+    val preview: PreviewPayload? = null,
+    val previewLoading: Boolean = false,
     val toolsets: List<Toolset> = emptyList(),
     val loadingTools: Boolean = false,
 )
@@ -211,6 +215,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private var rpc: HermesRpc? = null
+    private var api: HermesApi? = null
     private var revision = 0
     private var generation = 0
     private var eventJob: Job? = null
@@ -249,6 +254,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 if (s.username.isNotBlank() && s.password.isNotEmpty()) {
                     api.loginPassword(s.username, s.password)
                 }
+                this@ConduitViewModel.api = api
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client
@@ -639,6 +645,38 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
+        }
+    }
+
+    // --------------------------------------------------------------- preview
+
+    fun openPreview(path: String) {
+        val api = api ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(previewLoading = true, preview = PreviewPayload(path.substringAfterLast('/'), "")) }
+            try {
+                val enc = android.net.Uri.encode(path)
+                val res = api.get("/api/fs/read-data-url?path=" + enc)
+                val dataUrl = res?.str("dataUrl") ?: throw IllegalStateException("no dataUrl in response")
+                val html = decodeDataUrl(dataUrl)
+                _state.update { it.copy(previewLoading = false, preview = PreviewPayload(path.substringAfterLast('/'), html)) }
+            } catch (e: Exception) {
+                _state.update { it.copy(previewLoading = false, preview = null, error = e.message ?: "preview failed") }
+            }
+        }
+    }
+
+    fun closePreview() = _state.update { it.copy(preview = null) }
+
+    private fun decodeDataUrl(dataUrl: String): String {
+        val comma = dataUrl.indexOf(',')
+        if (!dataUrl.startsWith("data:") || comma < 0) return dataUrl
+        val meta = dataUrl.substring(5, comma)
+        val payload = dataUrl.substring(comma + 1)
+        return if (meta.contains("base64")) {
+            String(android.util.Base64.decode(payload, android.util.Base64.DEFAULT), Charsets.UTF_8)
+        } else {
+            java.net.URLDecoder.decode(payload, "UTF-8")
         }
     }
 
