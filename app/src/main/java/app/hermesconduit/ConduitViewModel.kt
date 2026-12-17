@@ -49,6 +49,20 @@ import app.hermesconduit.model.GitBranches
 import app.hermesconduit.model.GitDiff
 import app.hermesconduit.model.GitLog
 import app.hermesconduit.model.GitStatus
+import app.hermesconduit.model.GroupCapabilities
+import app.hermesconduit.model.GroupDriverStatus
+import app.hermesconduit.model.GroupEvent
+import app.hermesconduit.model.GroupPendingApproval
+import app.hermesconduit.model.GroupRoom
+import app.hermesconduit.model.GroupRoomContext
+import app.hermesconduit.model.GroupRoomState
+import app.hermesconduit.model.RoomApproval
+import app.hermesconduit.model.RoomChoicesInfo
+import app.hermesconduit.model.RoomCopy
+import app.hermesconduit.model.RoomDraft
+import app.hermesconduit.model.RoomInvite
+import app.hermesconduit.model.RoomPeople
+import app.hermesconduit.model.roomSpeakerLabel
 import app.hermesconduit.model.KanbanBoard
 import app.hermesconduit.model.KanbanBoardMeta
 import app.hermesconduit.model.KanbanTaskDetail
@@ -99,6 +113,7 @@ import app.hermesconduit.net.ConduitExtras
 import app.hermesconduit.net.AppUpdater
 import app.hermesconduit.net.UpdateRelease
 import app.hermesconduit.net.ConduitKanban
+import app.hermesconduit.net.ConduitRooms
 import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
@@ -232,6 +247,15 @@ data class PulseUndo(
     val mark: String? = null,
 )
 
+/** In-flight or failed room message; the same [eventId] is reused on retry. */
+data class PendingRoomSend(
+    val roomId: String,
+    val eventId: String,
+    val text: String,
+    val error: String? = null,
+    val sending: Boolean = false,
+)
+
 data class SessionStats(
     val contextTokens: Int,
     val contextLength: Int?,
@@ -242,6 +266,50 @@ data class SessionStats(
     val compressions: Int,
     val model: String,
     val provider: String,
+)
+
+data class RoomsUiState(
+    val roomsSupported: Boolean = false,
+    val groupCapabilities: GroupCapabilities? = null,
+    val showRooms: Boolean = false,
+    val roomsLoading: Boolean = false,
+    val roomsError: String? = null,
+    val roomNotice: String? = null,
+    val groupRooms: List<GroupRoom> = emptyList(),
+    val roomCopies: List<RoomCopy> = emptyList(),
+    val roomInvites: List<RoomInvite> = emptyList(),
+    val roomDrafts: List<RoomDraft> = emptyList(),
+    val roomDraftStartsAvailable: Boolean = true,
+    val roomApprovals: List<RoomApproval> = emptyList(),
+    val roomPreviews: Map<String, String> = emptyMap(),
+    val openRoomId: String? = null,
+    val openRoom: GroupRoom? = null,
+    val openRoomCopy: RoomCopy? = null,
+    val openRoomKind: String = "hosted",
+    val openRoomEvents: List<GroupEvent> = emptyList(),
+    val openRoomCursor: Int = 0,
+    val openRoomDriver: GroupDriverStatus? = null,
+    val openRoomContext: GroupRoomContext? = null,
+    val openRoomPeople: RoomPeople? = null,
+    val openRoomChoices: RoomChoicesInfo? = null,
+    val openRoomLoading: Boolean = false,
+    val openRoomError: String? = null,
+    val openRoomNotice: String? = null,
+    val openRoomBusy: Boolean = false,
+    val roomSendBusy: Boolean = false,
+    val roomPendingSend: PendingRoomSend? = null,
+)
+
+data class UpdateUiState(
+    val updateChecking: Boolean = false,
+    val updateDownloading: Boolean = false,
+    val updateAvailable: Boolean = false,
+    val updateStatus: String = "",
+    val updateProgress: Float? = null,
+    val updateProgressText: String = "",
+    val updateInstallPath: String? = null,
+    val updateReleaseName: String = "",
+    val updateReleaseSize: String = "",
 )
 
 data class ConduitUiState(
@@ -484,16 +552,11 @@ data class ConduitUiState(
     /** Set while the open chat is a bot's canonical Bot Chat (drives profile-scoped RPCs). */
     val currentBotProfile: String? = null,
     val currentBotLabel: String? = null,
+    // ---- Group Rooms / Group Chats (docs/CONTRACT_ROOMS.md) ----
+    /** Grouped so the data-class constructor stays under the JVM 255-slot limit. */
+    val rooms: RoomsUiState = RoomsUiState(),
     // ---- in-app update (download portal) ----
-    val updateChecking: Boolean = false,
-    val updateDownloading: Boolean = false,
-    val updateAvailable: Boolean = false,
-    val updateStatus: String = "",
-    val updateProgress: Float? = null,
-    val updateProgressText: String = "",
-    val updateInstallPath: String? = null,
-    val updateReleaseName: String = "",
-    val updateReleaseSize: String = "",
+    val update: UpdateUiState = UpdateUiState(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -543,29 +606,29 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun maybeAutoCheckUpdates() {
         val since = System.currentTimeMillis() - store.updateLastCheck
         if (store.updateLastCheck > 0L && since < 24L * 60 * 60 * 1000) return
-        if (_state.value.updateChecking || _state.value.updateDownloading) return
+        if (_state.value.update.updateChecking || _state.value.update.updateDownloading) return
         checkForUpdates(silent = true)
     }
 
     fun checkForUpdates(silent: Boolean = false) {
-        if (_state.value.updateChecking || _state.value.updateDownloading) return
+        if (_state.value.update.updateChecking || _state.value.update.updateDownloading) return
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
             _state.update {
-                it.copy(
+                it.copy(update = it.update.copy(
                     updateChecking = true,
-                    updateStatus = if (silent && it.updateStatus.isNotBlank()) it.updateStatus else "Checking for updates…",
-                )
+                    updateStatus = if (silent && it.update.updateStatus.isNotBlank()) it.update.updateStatus else "Checking for updates…",
+                ))
             }
             try {
                 val rel = AppUpdater.fetchLatest()
                 if (rel == null) {
                     _state.update {
-                        it.copy(
+                        it.copy(update = it.update.copy(
                             updateChecking = false,
                             updateAvailable = false,
                             updateStatus = "No builds found on the download portal.",
-                        )
+                        ))
                     }
                     return@launch
                 }
@@ -574,46 +637,46 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val newer = rel.modifiedMillis > installedUpdateMillis()
                 if (newer) {
                     _state.update {
-                        it.copy(
+                        it.copy(update = it.update.copy(
                             updateChecking = false,
                             updateAvailable = true,
                             updateReleaseName = rel.name,
                             updateReleaseSize = rel.sizeLabel,
                             updateStatus = "Update available (" + rel.sizeLabel + ")",
-                        )
+                        ))
                     }
                 } else {
                     _state.update {
-                        it.copy(
+                        it.copy(update = it.update.copy(
                             updateChecking = false,
                             updateAvailable = false,
                             updateReleaseName = rel.name,
                             updateReleaseSize = rel.sizeLabel,
                             updateStatus = "Up to date",
-                        )
+                        ))
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _state.update {
-                    it.copy(
+                    it.copy(update = it.update.copy(
                         updateChecking = false,
-                        updateStatus = if (silent) it.updateStatus else "Couldn't check for updates: " + (e.message ?: "no network"),
-                    )
+                        updateStatus = if (silent) it.update.updateStatus else "Couldn't check for updates: " + (e.message ?: "no network"),
+                    ))
                 }
             }
         }
     }
 
-    fun setUpdateNotice(msg: String) = _state.update { it.copy(updateStatus = msg) }
+    fun setUpdateNotice(msg: String) = _state.update { it.copy(update = it.update.copy(updateStatus = msg)) }
 
     fun downloadUpdate() {
         val rel = updateRelease ?: run {
-            _state.update { it.copy(updateStatus = "Check for updates first.") }
+            _state.update { it.copy(update = it.update.copy(updateStatus = "Check for updates first.")) }
             return
         }
-        if (_state.value.updateDownloading) return
+        if (_state.value.update.updateDownloading) return
         updateJob?.cancel()
         updateJob = viewModelScope.launch {
             val app = getApplication<Application>()
@@ -621,49 +684,49 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             val dest = java.io.File(dir, "hermes-conduit-update.apk")
             runCatching { dest.delete() }
             _state.update {
-                it.copy(
+                it.copy(update = it.update.copy(
                     updateDownloading = true,
                     updateProgress = 0f,
                     updateProgressText = "Starting download…",
                     updateInstallPath = null,
                     updateStatus = "Downloading update…",
-                )
+                ))
             }
             try {
                 AppUpdater.download(rel, dest) { done, total ->
                     _state.update {
-                        it.copy(
+                        it.copy(update = it.update.copy(
                             updateProgress = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else null,
                             updateProgressText = "Downloading… " + AppUpdater.formatBytes(done) +
                                 (if (total > 0) " / " + AppUpdater.formatBytes(total) else ""),
-                        )
+                        ))
                     }
                 }
                 _state.update {
-                    it.copy(
+                    it.copy(update = it.update.copy(
                         updateDownloading = false,
                         updateProgress = 1f,
                         updateProgressText = "Downloaded " + rel.sizeLabel,
                         updateStatus = "Update ready to install",
                         updateInstallPath = dest.absolutePath,
-                    )
+                    ))
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _state.update {
-                    it.copy(
+                    it.copy(update = it.update.copy(
                         updateDownloading = false,
                         updateProgress = null,
                         updateProgressText = "",
                         updateStatus = "Download failed: " + (e.message ?: "error"),
-                    )
+                    ))
                 }
             }
         }
     }
 
-    fun consumeUpdateInstall() = _state.update { it.copy(updateInstallPath = null) }
+    fun consumeUpdateInstall() = _state.update { it.copy(update = it.update.copy(updateInstallPath = null)) }
 
     /** App shortcut (NEW_CHAT / ASK): create a chat now, or as soon as we connect. */
     fun requestNewChat() {
@@ -714,6 +777,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var surfaces: ConduitSurfaces? = null
     private var kanban: ConduitKanban? = null
     private var kanbanPollJob: Job? = null
+    private var rooms: ConduitRooms? = null
+    private var roomPollJob: Job? = null
+    private var roomsListPollJob: Job? = null
     private var feedsPollJob: Job? = null
     private var terminalSocket: PluginTerminalSocket? = null
     private var terminalEnd: Int = 0
@@ -805,6 +871,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val client = HermesRpc(api)
                 client.connect()
                 rpc = client
+                rooms = ConduitRooms(client, api, extrasClient)
 
                 eventJob?.cancel()
                 eventJob = launch {
@@ -855,6 +922,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 loadSessions()
                 launch { loadBotRoster(silent = true) }
+                launch { probeGroupCapabilities() }
             } catch (e: Exception) {
                 _state.update { it.copy(connecting = false, error = e.message ?: "Connection failed") }
             }
@@ -869,6 +937,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         stopPulsePolling()
         stopTasksPolling()
         stopFeedsPolling()
+        stopRoomsPolling()
+        rooms = null
         botsPollJob?.cancel()
         botsPollJob = null
         botOpenFlight = null
@@ -916,6 +986,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 botHolds = null, botHoldsLoading = false, botPolicy = null, botPolicyLoading = false,
                 botPlugin = null, botPluginBusy = false, botBusy = false, botDeleteTarget = null,
                 currentBotProfile = null, currentBotLabel = null,
+                rooms = RoomsUiState(),
             )
         }
     }
@@ -5755,6 +5826,712 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     it.copy(botBusy = false, botOpError = "Could not delete " + bot.displayLabel + ": " + (e.message ?: "error"))
                 }
             }
+        }
+    }
+
+    // ======================================================================
+    // Group Rooms / Group Chats (docs/CONTRACT_ROOMS.md)
+    // Two planes: gateway JSON-RPC `groups.*` (hosted rooms: list/state/log/send/stop/
+    // continue/disband/approve/context) and conduit_push REST `/rooms/…` (copies, invites,
+    // drafts, approvals, people, choices, leave). Gated on `groups.capabilities` foundation
+    // methods + plugin capability strings. No push stream for room logs: poll every 3 s
+    // while the room screen is visible and the app is foregrounded; gap → state+tail resync.
+    // ======================================================================
+
+    private suspend fun probeGroupCapabilities() {
+        val rm = rooms ?: return
+        val caps = rm.capabilities()
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                groupCapabilities = caps,
+                roomsSupported = caps?.foundationSupported == true,
+            ))
+        }
+    }
+
+    /** Can the Rooms entry show at all? Gateway foundation OR any Linked Rooms plugin cap. */
+    fun roomsEntryAvailable(state: ConduitUiState = _state.value): Boolean {
+        if (state.rooms.roomsSupported) return true
+        val caps = state.capabilities
+        return listOf("room-invites", "room-copies", "room-approvals", "room-links", "room-leave")
+            .any { it in caps }
+    }
+
+    fun openRooms() {
+        _state.update { it.copy(rooms = it.rooms.copy(showRooms = true, roomsError = null, roomNotice = null)) }
+        refreshRooms()
+        startRoomsListPolling()
+    }
+
+    fun closeRooms() {
+        stopRoomsPolling()
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                showRooms = false, roomsLoading = false, roomsError = null, roomNotice = null,
+                openRoomId = null, openRoom = null, openRoomCopy = null, openRoomKind = "hosted",
+                openRoomEvents = emptyList(), openRoomCursor = 0, openRoomDriver = null,
+                openRoomContext = null, openRoomPeople = null, openRoomChoices = null,
+                openRoomLoading = false, openRoomError = null, openRoomNotice = null,
+                openRoomBusy = false, roomSendBusy = false, roomPendingSend = null,
+            ))
+        }
+    }
+
+    fun clearRoomNotice() = _state.update { it.copy(rooms = it.rooms.copy(roomNotice = null, roomsError = null)) }
+
+    fun clearOpenRoomError() = _state.update { it.copy(rooms = it.rooms.copy(openRoomError = null, openRoomNotice = null)) }
+
+    fun refreshRooms() {
+        val rm = rooms ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(rooms = it.rooms.copy(roomsLoading = true, roomsError = null)) }
+            var caps = _state.value.rooms.groupCapabilities
+            if (caps == null) {
+                caps = rm.capabilities()
+                _state.update { it.copy(rooms = it.rooms.copy(groupCapabilities = caps, roomsSupported = caps?.foundationSupported == true)) }
+            }
+            val copies = rm.roomCopies()
+            val invites = rm.roomInvites()
+            val drafts = rm.roomDrafts()
+            val approvals = rm.roomApprovals()
+            var roomsList: List<GroupRoom>? = null
+            if (caps?.foundationSupported == true) {
+                val acc = mutableListOf<GroupRoom>()
+                var offset: Int? = null
+                var pages = 0
+                var gotAny = false
+                while (pages < 10) {
+                    val page = rm.list(includeDisbanded = false, limit = 100, offset = offset)
+                    if (page == null) break
+                    gotAny = true
+                    acc.addAll(page.rooms)
+                    val next = page.nextOffset
+                    if (next == null || next <= (offset ?: 0)) break
+                    offset = next
+                    pages++
+                }
+                if (gotAny) roomsList = acc.distinctBy { it.roomId }.filter { !it.isDisbanded }
+            }
+            val pluginAny = copies != null || invites != null || drafts != null || approvals != null
+            _state.update { st ->
+                st.copy(rooms = st.rooms.copy(
+                    roomsLoading = false,
+                    groupRooms = roomsList ?: st.rooms.groupRooms,
+                    roomCopies = copies ?: st.rooms.roomCopies,
+                    roomInvites = invites ?: st.rooms.roomInvites,
+                    roomDrafts = drafts?.drafts ?: st.rooms.roomDrafts,
+                    roomDraftStartsAvailable = drafts?.startsAvailable ?: st.rooms.roomDraftStartsAvailable,
+                    roomApprovals = approvals ?: st.rooms.roomApprovals,
+                    roomsError = if (caps?.foundationSupported != true && !pluginAny)
+                        "Group Chats aren't available on this host." else null,
+                ))
+            }
+            val cur = _state.value
+            if (cur.rooms.openRoomId == null) loadRoomPreviews(cur.rooms.groupRooms)
+        }
+    }
+
+    /** Latest message snippet per hosted room (cheap `groups.log` tail peek, up to 12 rooms). */
+    private suspend fun loadRoomPreviews(roomList: List<GroupRoom>) {
+        val rm = rooms ?: return
+        val known = _state.value.rooms.roomPreviews
+        val targets = roomList.filter { !it.isDisbanded && (it.latestSeq ?: 0) > 0 && it.roomId !in known }.take(12)
+        if (targets.isEmpty()) return
+        val updates = LinkedHashMap<String, String>()
+        for (r in targets) {
+            if (_state.value.rooms.openRoomId != null) break
+            val latest = r.latestSeq ?: continue
+            val page = rm.log(r.roomId, sinceSeq = maxOf(0, latest - 1), limit = 2, includeDisbanded = true)
+            if (page.error != null) continue
+            val ev = page.value?.events?.lastOrNull { it.isMessage && it.text.isNotBlank() } ?: continue
+            val sender = roomSpeakerLabel(ev, r.members)
+            val snippet = ev.text.replace('\n', ' ').trim().take(120)
+            if (snippet.isNotEmpty()) updates[r.roomId] = "$sender: $snippet"
+        }
+        if (updates.isNotEmpty()) _state.update { it.copy(rooms = it.rooms.copy(roomPreviews = it.rooms.roomPreviews + updates)) }
+    }
+
+    private fun startRoomsListPolling() {
+        roomsListPollJob?.cancel()
+        roomsListPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(15_000)
+                val st = _state.value
+                if (!st.rooms.showRooms || !st.connected) break
+                if (!inForeground || st.rooms.roomsLoading || st.rooms.openRoomId != null) continue
+                refreshRooms()
+            }
+        }
+    }
+
+    private fun stopRoomPolling() {
+        roomPollJob?.cancel()
+        roomPollJob = null
+    }
+
+    private fun stopRoomsPolling() {
+        stopRoomPolling()
+        roomsListPollJob?.cancel()
+        roomsListPollJob = null
+    }
+
+    // ---- open room ----
+
+    private fun isRoomGone(text: String): Boolean {
+        val low = text.lowercase()
+        return low.contains("4112") || low.contains("4114") ||
+            low.contains("room not found") || low.contains("hosted room not found")
+    }
+
+    private fun closeRoomSurfaceWithNotice(notice: String) {
+        stopRoomPolling()
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                openRoomId = null, openRoom = null, openRoomCopy = null, openRoomKind = "hosted",
+                openRoomEvents = emptyList(), openRoomCursor = 0, openRoomDriver = null,
+                openRoomContext = null, openRoomPeople = null, openRoomChoices = null,
+                openRoomLoading = false, openRoomError = null, openRoomNotice = null,
+                openRoomBusy = false, roomSendBusy = false, roomPendingSend = null,
+                showRooms = true, roomNotice = notice,
+            ))
+        }
+        refreshRooms()
+        if (roomsListPollJob?.isActive != true) startRoomsListPolling()
+    }
+
+    fun openRoom(room: GroupRoom) {
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                openRoomId = room.roomId, openRoom = room, openRoomCopy = null, openRoomKind = "hosted",
+                openRoomEvents = emptyList(), openRoomCursor = 0, openRoomDriver = null,
+                openRoomContext = null, openRoomPeople = null, openRoomChoices = null,
+                openRoomLoading = true, openRoomError = null, openRoomNotice = null,
+                openRoomBusy = false, roomSendBusy = false, roomPendingSend = null,
+            ))
+        }
+        loadHostedRoomOpen(room.roomId, silent = false)
+        startRoomPolling()
+    }
+
+    fun openCopyRoom(copy: RoomCopy) {
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                openRoomId = copy.roomId, openRoom = null, openRoomCopy = copy, openRoomKind = "copy",
+                openRoomEvents = emptyList(), openRoomCursor = 0, openRoomDriver = null,
+                openRoomContext = null, openRoomPeople = null, openRoomChoices = null,
+                openRoomLoading = true, openRoomError = null, openRoomNotice = null,
+                openRoomBusy = false, roomSendBusy = false, roomPendingSend = null,
+            ))
+        }
+        loadCopyRoomOpen(copy)
+        startRoomPolling()
+    }
+
+    fun closeRoom() {
+        stopRoomPolling()
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                openRoomId = null, openRoom = null, openRoomCopy = null, openRoomKind = "hosted",
+                openRoomEvents = emptyList(), openRoomCursor = 0, openRoomDriver = null,
+                openRoomContext = null, openRoomPeople = null, openRoomChoices = null,
+                openRoomLoading = false, openRoomError = null, openRoomNotice = null,
+                openRoomBusy = false, roomSendBusy = false, roomPendingSend = null,
+            ))
+        }
+        if (_state.value.rooms.showRooms) refreshRooms()
+    }
+
+    private fun loadHostedRoomOpen(roomId: String, silent: Boolean) {
+        val rm = rooms ?: return
+        viewModelScope.launch {
+            if (!silent) _state.update { if (it.rooms.openRoomId == roomId) it.copy(rooms = it.rooms.copy(openRoomLoading = true)) else it }
+            val st = rm.state(roomId)
+            if (st.error != null) {
+                if (isRoomGone(st.error!!)) {
+                    closeRoomSurfaceWithNotice("That room is gone.")
+                } else {
+                    _state.update {
+                        if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(openRoomLoading = false, openRoomError = st.error))
+                    }
+                }
+                return@launch
+            }
+            val stateVal = st.value ?: return@launch
+            val room = stateVal.room
+            if (room.isDisbanded) {
+                closeRoomSurfaceWithNotice("“${room.displayName}” was disbanded.")
+                return@launch
+            }
+            val window = minOf(200, _state.value.rooms.groupCapabilities?.maxLogLimit ?: 500)
+            val latest = room.latestSeq ?: 0
+            val start = maxOf(0, latest - window)
+            val page = rm.log(roomId, sinceSeq = start, limit = window, includeDisbanded = true)
+            if (page.error != null) {
+                _state.update {
+                    if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                        openRoom = room,
+                        openRoomDriver = stateVal.driverStatus,
+                        openRoomContext = stateVal.context,
+                        openRoomLoading = false,
+                        openRoomError = page.error,
+                    ))
+                }
+                return@launch
+            }
+            val events = page.value?.events?.filter { it.roomId == roomId }?.sortedBy { it.seq } ?: emptyList()
+            val cursor = events.lastOrNull()?.seq ?: page.value?.latestSeq ?: latest
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoom = room,
+                    openRoomDriver = stateVal.driverStatus,
+                    openRoomContext = stateVal.context,
+                    openRoomEvents = events,
+                    openRoomCursor = cursor,
+                    openRoomLoading = false,
+                    openRoomError = null,
+                ))
+            }
+            if (!silent) loadRoomExtras(roomId)
+        }
+    }
+
+    private fun loadCopyRoomOpen(copy: RoomCopy) {
+        val rm = rooms ?: return
+        val roomId = copy.roomId
+        viewModelScope.launch {
+            val latest = copy.latestSeq
+            val start = maxOf(0, latest - 200)
+            val page = rm.copyLog(roomId, sinceSeq = start, limit = 200)
+            if (page == null) {
+                _state.update {
+                    if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                        openRoomLoading = false,
+                        openRoomError = "Couldn't load this room's log.",
+                    ))
+                }
+                return@launch
+            }
+            val events = page.events.filter { it.roomId == roomId }.sortedBy { it.seq }
+            val cursor = events.lastOrNull()?.seq ?: page.latestSeq
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoomEvents = events,
+                    openRoomCursor = cursor,
+                    openRoomLoading = false,
+                    openRoomError = null,
+                ))
+            }
+            loadRoomExtras(roomId)
+        }
+    }
+
+    private fun loadRoomExtras(roomId: String) {
+        val rm = rooms ?: return
+        viewModelScope.launch {
+            val people = rm.roomPeople(roomId)
+            val choices = rm.roomChoices(roomId)
+            val approvals = rm.roomApprovals()
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoomPeople = people ?: it.rooms.openRoomPeople,
+                    openRoomChoices = choices ?: it.rooms.openRoomChoices,
+                    roomApprovals = approvals ?: it.rooms.roomApprovals,
+                ))
+            }
+        }
+    }
+
+    private fun startRoomPolling() {
+        roomPollJob?.cancel()
+        roomPollJob = viewModelScope.launch {
+            var tick = 0
+            while (isActive) {
+                delay(3_000)
+                val st = _state.value
+                if (!st.connected || st.rooms.openRoomId == null) break
+                if (!inForeground || st.rooms.openRoomLoading || st.rooms.openRoomBusy) continue
+                tick++
+                val id = st.rooms.openRoomId
+                if (st.rooms.openRoomKind == "copy") pollCopyRoom(id) else pollHostedRoom(id, tick)
+            }
+        }
+    }
+
+    /** Whether a page of events leaves a hole after [cursor] (mirrors iOS pageSkipsAhead). */
+    private fun pageSkipsAhead(events: List<GroupEvent>, cursor: Int, roomId: String): Boolean {
+        val seqs = events.filter { it.roomId == roomId && it.seq > cursor }.map { it.seq }.toSortedSet()
+        var expected = cursor + 1
+        for (seq in seqs) {
+            if (seq != expected) return true
+            expected++
+        }
+        return false
+    }
+
+    private fun pollHostedRoom(roomId: String, tick: Int) {
+        val rm = rooms ?: return
+        viewModelScope.launch {
+            val st = _state.value
+            if (st.rooms.openRoomId != roomId) return@launch
+            val limit = minOf(200, st.rooms.groupCapabilities?.maxLogLimit ?: 500)
+            val res = rm.log(roomId, sinceSeq = st.rooms.openRoomCursor, limit = limit, includeDisbanded = true)
+            if (res.error != null) {
+                if (isRoomGone(res.error!!)) closeRoomSurfaceWithNotice("That room is gone.")
+                else _state.update { if (it.rooms.openRoomId == roomId) it.copy(rooms = it.rooms.copy(openRoomError = res.error)) else it }
+                return@launch
+            }
+            val page = res.value ?: return@launch
+            val cur = _state.value.rooms.openRoomCursor
+            if (pageSkipsAhead(page.events, cur, roomId)) {
+                // Gap: resync from authoritative state + bounded tail.
+                loadHostedRoomOpen(roomId, silent = true)
+                return@launch
+            }
+            val incoming = page.events.filter { it.roomId == roomId && it.seq > cur }
+                .sortedBy { it.seq }.distinctBy { it.seq }
+            if (incoming.isNotEmpty()) {
+                _state.update { s ->
+                    if (s.rooms.openRoomId != roomId) s else {
+                        val merged = (s.rooms.openRoomEvents + incoming)
+                            .distinctBy { it.seq }.sortedBy { it.seq }
+                            .takeLast(400)
+                        s.copy(rooms = s.rooms.copy(
+                            openRoomEvents = merged,
+                            openRoomCursor = incoming.last().seq,
+                            openRoomError = null,
+                        ))
+                    }
+                }
+                // Fetch more pages right away when the server says there are more.
+                var hasMore = page.hasMore
+                var guard = 0
+                while (hasMore && guard < 5) {
+                    guard++
+                    val s2 = _state.value
+                    if (s2.rooms.openRoomId != roomId) return@launch
+                    val more = rm.log(roomId, sinceSeq = s2.rooms.openRoomCursor, limit = limit, includeDisbanded = true)
+                    val p2 = more.value ?: break
+                    if (pageSkipsAhead(p2.events, s2.rooms.openRoomCursor, roomId)) {
+                        loadHostedRoomOpen(roomId, silent = true)
+                        return@launch
+                    }
+                    val inc2 = p2.events.filter { it.roomId == roomId && it.seq > s2.rooms.openRoomCursor }
+                        .sortedBy { it.seq }.distinctBy { it.seq }
+                    if (inc2.isEmpty()) { hasMore = p2.hasMore && false; break }
+                    _state.update { s ->
+                        if (s.rooms.openRoomId != roomId) s else s.copy(rooms = s.rooms.copy(
+                            openRoomEvents = (s.rooms.openRoomEvents + inc2).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(400),
+                            openRoomCursor = inc2.last().seq,
+                        ))
+                    }
+                    hasMore = p2.hasMore
+                }
+            }
+            // Driver status / revision: every tick when no fresh events, else every 4th.
+            if (incoming.isEmpty() || tick % 4 == 0) {
+                val stRes = rm.state(roomId)
+                if (stRes.error != null) {
+                    if (isRoomGone(stRes.error!!)) closeRoomSurfaceWithNotice("That room is gone.")
+                    return@launch
+                }
+                val sv = stRes.value ?: return@launch
+                if (sv.room.isDisbanded) {
+                    closeRoomSurfaceWithNotice("“${sv.room.displayName}” was disbanded.")
+                    return@launch
+                }
+                _state.update {
+                    if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                        openRoom = sv.room,
+                        openRoomDriver = sv.driverStatus,
+                        openRoomContext = sv.context ?: it.rooms.openRoomContext,
+                        openRoomError = null,
+                    ))
+                }
+                if (pollCopyTick(tick)) loadRoomExtras(roomId)
+            }
+        }
+    }
+
+    private fun pollCopyTick(tick: Int): Boolean = tick % 5 == 0
+
+    private fun pollCopyRoom(roomId: String) {
+        val rm = rooms ?: return
+        viewModelScope.launch {
+            val st = _state.value
+            if (st.rooms.openRoomId != roomId) return@launch
+            val page = rm.copyLog(roomId, sinceSeq = st.rooms.openRoomCursor, limit = 200) ?: return@launch
+            val cur = st.rooms.openRoomCursor
+            if (pageSkipsAhead(page.events, cur, roomId)) {
+                val s2 = _state.value
+                val tailStart = maxOf(0, page.latestSeq - 200)
+                val tail = rm.copyLog(roomId, sinceSeq = tailStart, limit = 200) ?: return@launch
+                val events = tail.events.filter { it.roomId == roomId }.sortedBy { it.seq }
+                _state.update {
+                    if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                        openRoomEvents = events,
+                        openRoomCursor = events.lastOrNull()?.seq ?: tail.latestSeq,
+                    ))
+                }
+                return@launch
+            }
+            val incoming = page.events.filter { it.roomId == roomId && it.seq > cur }
+                .sortedBy { it.seq }.distinctBy { it.seq }
+            if (incoming.isNotEmpty()) {
+                _state.update { s ->
+                    if (s.rooms.openRoomId != roomId) s else s.copy(rooms = s.rooms.copy(
+                        openRoomEvents = (s.rooms.openRoomEvents + incoming).distinctBy { it.seq }.sortedBy { it.seq }.takeLast(400),
+                        openRoomCursor = incoming.last().seq,
+                    ))
+                }
+            }
+        }
+    }
+
+    // ---- send / retry (same event_id on retry) ----
+
+    fun sendRoomMessage(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty()) return
+        val st = _state.value
+        val roomId = st.rooms.openRoomId ?: return
+        if (st.rooms.openRoomKind != "hosted" || st.rooms.roomSendBusy) return
+        val eventId = "conduit-" + UUID.randomUUID().toString()
+        dispatchRoomSend(roomId, eventId, text)
+    }
+
+    private fun dispatchRoomSend(roomId: String, eventId: String, text: String) {
+        val rm = rooms ?: return
+        _state.update {
+            it.copy(rooms = it.rooms.copy(
+                roomSendBusy = true,
+                roomPendingSend = PendingRoomSend(roomId, eventId, text, null, true),
+                openRoomError = null,
+            ))
+        }
+        viewModelScope.launch {
+            val res = rm.send(roomId, eventId, text)
+            if (res.error != null) {
+                _state.update {
+                    if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                        roomSendBusy = false,
+                        roomPendingSend = PendingRoomSend(roomId, eventId, text, res.error, false),
+                    ))
+                }
+                return@launch
+            }
+            val receipt = res.value
+            _state.update { s ->
+                if (s.rooms.openRoomId != roomId) s else {
+                    val ev = receipt?.event
+                    var events = s.rooms.openRoomEvents
+                    var cursor = s.rooms.openRoomCursor
+                    if (ev != null && ev.roomId == roomId && events.none { it.seq == ev.seq }) {
+                        events = (events + ev).distinctBy { it.seq }.sortedBy { it.seq }
+                        if (ev.seq > cursor) cursor = ev.seq
+                    }
+                    s.copy(rooms = s.rooms.copy(
+                        roomSendBusy = false,
+                        roomPendingSend = null,
+                        openRoomEvents = events,
+                        openRoomCursor = cursor,
+                        openRoomNotice = if (receipt?.accepted == false) "The host didn't accept that message." else s.rooms.openRoomNotice,
+                    ))
+                }
+            }
+        }
+    }
+
+    fun retryRoomSend() {
+        val p = _state.value.rooms.roomPendingSend ?: return
+        if (p.sending) return
+        dispatchRoomSend(p.roomId, p.eventId, p.text)
+    }
+
+    fun discardRoomSend() = _state.update { it.copy(rooms = it.rooms.copy(roomPendingSend = null)) }
+
+    // ---- stop / continue / approve / disband / leave ----
+
+    fun stopRoom() {
+        val rm = rooms ?: return
+        val roomId = _state.value.rooms.openRoomId ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null)) }
+        viewModelScope.launch {
+            val res = rm.stop(roomId)
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoomBusy = false,
+                    openRoomNotice = if (res.error == null) "Stop requested" else null,
+                    openRoomError = res.error,
+                ))
+            }
+        }
+    }
+
+    fun continueRoomDiscussion(discussionEventId: String) {
+        val rm = rooms ?: return
+        val roomId = _state.value.rooms.openRoomId ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null)) }
+        viewModelScope.launch {
+            val res = rm.continueRoom(roomId, discussionEventId)
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoomBusy = false,
+                    openRoomNotice = if (res.error == null) "Continued the discussion" else null,
+                    openRoomError = res.error,
+                ))
+            }
+            if (res.error == null) pollHostedRoom(roomId, 1)
+        }
+    }
+
+    fun approveRoomPending(pending: GroupPendingApproval, choice: String) {
+        val rm = rooms ?: return
+        val roomId = _state.value.rooms.openRoomId ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null)) }
+        viewModelScope.launch {
+            val res = rm.approve(roomId, pending, choice)
+            val label = if (choice == "once") "Approved (once)" else "Denied"
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoomBusy = false,
+                    openRoomNotice = when {
+                        res.error != null -> null
+                        res.value == false -> "That request had already been settled."
+                        else -> label
+                    },
+                    openRoomError = res.error,
+                ))
+            }
+            if (res.error == null) pollHostedRoom(roomId, 1)
+        }
+    }
+
+    fun disbandRoom() {
+        val rm = rooms ?: return
+        val roomId = _state.value.rooms.openRoomId ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null)) }
+        viewModelScope.launch {
+            val res = rm.disband(roomId)
+            if (res.error != null) {
+                _state.update {
+                    if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(openRoomBusy = false, openRoomError = res.error))
+                }
+                return@launch
+            }
+            closeRoomSurfaceWithNotice("Group chat deleted.")
+        }
+    }
+
+    fun saveRoomContext(purpose: String, notes: String, routing: String?, leadMemberId: String?) {
+        val rm = rooms ?: return
+        val roomId = _state.value.rooms.openRoomId ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        val cleanPurpose = purpose.trim().replace(Regex("\\s+"), " ").take(500)
+        val cleanNotes = notes.take(4096)
+        val cleanRouting = routing?.takeIf { it == "everyone" || it == "lead" || it == "auto" }
+        val cleanLead = if (cleanRouting == "lead") leadMemberId?.takeIf { it.isNotBlank() } else ""
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null)) }
+        viewModelScope.launch {
+            val res = rm.context(
+                roomId = roomId,
+                eventId = "conduit-" + UUID.randomUUID().toString(),
+                purpose = cleanPurpose,
+                notes = cleanNotes,
+                routing = cleanRouting,
+                leadMemberId = cleanLead,
+            )
+            _state.update {
+                if (it.rooms.openRoomId != roomId) it else it.copy(rooms = it.rooms.copy(
+                    openRoomBusy = false,
+                    openRoomContext = if (res.error == null) (res.value ?: it.rooms.openRoomContext) else it.rooms.openRoomContext,
+                    openRoomNotice = if (res.error == null) "Room settings saved" else null,
+                    openRoomError = res.error,
+                ))
+            }
+            if (res.error == null) pollHostedRoom(roomId, 1)
+        }
+    }
+
+    fun approveRoomElsewhere(approval: RoomApproval, choice: String) {
+        val rm = rooms ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null)) }
+        viewModelScope.launch {
+            val res = rm.answerRoomApproval(approval.runId, approval.requestId, choice)
+            _state.update { st ->
+                st.copy(rooms = st.rooms.copy(
+                    openRoomBusy = false,
+                    roomApprovals = if (res.error == null)
+                        st.rooms.roomApprovals.filterNot { it.runId == approval.runId && it.requestId == approval.requestId }
+                    else st.rooms.roomApprovals,
+                    openRoomNotice = if (res.error == null) (if (choice == "once") "Approved (once)" else "Denied") else st.rooms.openRoomNotice,
+                    openRoomError = res.error,
+                    roomsError = if (st.rooms.openRoomId == null) res.error else st.rooms.roomsError,
+                ))
+            }
+        }
+    }
+
+    fun leaveRoomCopy(copy: RoomCopy) {
+        val rm = rooms ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, openRoomError = null, roomsError = null)) }
+        viewModelScope.launch {
+            val res = rm.leaveRoom(copy.link, copy.roomId, agents = null)
+            _state.update { st ->
+                st.copy(rooms = st.rooms.copy(
+                    openRoomBusy = false,
+                    roomNotice = if (res.error == null) "Left “${copy.displayName}”." else null,
+                    openRoomNotice = if (res.error == null) "Left the room" else null,
+                    openRoomError = res.error,
+                    roomsError = if (st.rooms.openRoomId == null) res.error else st.rooms.roomsError,
+                ))
+            }
+            if (res.error == null) {
+                refreshRooms()
+                if (_state.value.rooms.openRoomId == copy.roomId) {
+                    val updated = _state.value.rooms.roomCopies.firstOrNull { it.roomId == copy.roomId }
+                    if (updated != null) _state.update { it.copy(rooms = it.rooms.copy(openRoomCopy = updated, openRoom = null)) }
+                }
+            }
+        }
+    }
+
+    fun declineInvite(invite: RoomInvite) {
+        val rm = rooms ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, roomsError = null, roomNotice = null)) }
+        viewModelScope.launch {
+            val res = rm.declineInvite(invite.link, invite.roomId)
+            _state.update {
+                it.copy(rooms = it.rooms.copy(
+                    openRoomBusy = false,
+                    roomNotice = if (res.error == null) "Declined the invite." else null,
+                    roomsError = res.error,
+                ))
+            }
+            if (res.error == null) refreshRooms()
+        }
+    }
+
+    fun removeInvite(invite: RoomInvite) {
+        val rm = rooms ?: return
+        if (_state.value.rooms.openRoomBusy) return
+        _state.update { it.copy(rooms = it.rooms.copy(openRoomBusy = true, roomsError = null, roomNotice = null)) }
+        viewModelScope.launch {
+            val res = rm.removeInvite(invite.link, invite.roomId)
+            _state.update {
+                it.copy(rooms = it.rooms.copy(
+                    openRoomBusy = false,
+                    roomNotice = if (res.error == null) "Invite removed." else null,
+                    roomsError = res.error,
+                ))
+            }
+            if (res.error == null) refreshRooms()
         }
     }
 

@@ -160,6 +160,8 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showPulse -> PulseScreen(state, vm)
                 state.showTasks -> TasksScreen(state, vm)
                 state.showInbox -> InboxScreen(state, vm)
+                state.rooms.openRoomId != null -> RoomChatScreen(state, vm)
+                state.rooms.showRooms -> RoomsScreen(state, vm)
                 state.botOverviewName != null -> BotOverviewScreen(state, vm)
                 state.showBots -> BotsScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
@@ -366,6 +368,12 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 onClick = { menu = false; vm.openBots() },
                             )
                         }
+                        if (vm.roomsEntryAvailable(state)) {
+                            DropdownMenuItem(
+                                text = { Text("Rooms") },
+                                onClick = { menu = false; vm.openRooms() },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Settings") },
                             onClick = { menu = false; vm.openSettings() },
@@ -389,7 +397,7 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
             }
             var query by remember { mutableStateOf("") }
-            if (state.updateAvailable) {
+            if (state.update.updateAvailable) {
                 Surface(
                     color = MaterialTheme.colorScheme.secondaryContainer,
                     modifier = Modifier.fillMaxWidth().clickable { vm.openSettings() },
@@ -399,7 +407,7 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "Update available" + if (state.updateReleaseSize.isNotBlank()) " (" + state.updateReleaseSize + ")" else "",
+                            "Update available" + if (state.update.updateReleaseSize.isNotBlank()) " (" + state.update.updateReleaseSize + ")" else "",
                             style = MaterialTheme.typography.bodyMedium,
                             modifier = Modifier.weight(1f),
                         )
@@ -758,6 +766,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 DropdownMenuItem(
                                     text = { Text("Inbox") },
                                     onClick = { chatMenu = false; vm.openInbox() },
+                                )
+                            }
+                            if (vm.roomsEntryAvailable(state)) {
+                                DropdownMenuItem(
+                                    text = { Text("Rooms") },
+                                    onClick = { chatMenu = false; vm.openRooms() },
                                 )
                             }
                             val botName = state.currentBotProfile
@@ -2143,8 +2157,8 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
 private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
     val ctx = LocalContext.current
     // Launch the Android package installer once a downloaded APK is ready.
-    LaunchedEffect(state.updateInstallPath) {
-        val path = state.updateInstallPath ?: return@LaunchedEffect
+    LaunchedEffect(state.update.updateInstallPath) {
+        val path = state.update.updateInstallPath ?: return@LaunchedEffect
         val apk = java.io.File(path)
         if (!apk.exists()) {
             vm.setUpdateNotice("Downloaded file is missing; tap Check for updates again.")
@@ -2260,31 +2274,31 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             Spacer(Modifier.height(20.dp))
             Text("Updates", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
-            if (state.updateStatus.isNotBlank()) {
+            if (state.update.updateStatus.isNotBlank()) {
                 Text(
-                    state.updateStatus,
+                    state.update.updateStatus,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (state.updateAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (state.update.updateAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(4.dp))
             }
-            if (state.updateDownloading) {
-                val p = state.updateProgress
+            if (state.update.updateDownloading) {
+                val p = state.update.updateProgress
                 if (p != null) {
                     LinearProgressIndicator(progress = { p }, modifier = Modifier.fillMaxWidth())
                 } else {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
                 Spacer(Modifier.height(4.dp))
-                Text(state.updateProgressText, style = MaterialTheme.typography.bodySmall)
+                Text(state.update.updateProgressText, style = MaterialTheme.typography.bodySmall)
                 Spacer(Modifier.height(8.dp))
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Button(
                     onClick = { vm.checkForUpdates() },
-                    enabled = !state.updateChecking && !state.updateDownloading,
-                ) { Text(if (state.updateChecking) "Checking…" else "Check for updates") }
-                if (state.updateAvailable && !state.updateDownloading) {
+                    enabled = !state.update.updateChecking && !state.update.updateDownloading,
+                ) { Text(if (state.update.updateChecking) "Checking…" else "Check for updates") }
+                if (state.update.updateAvailable && !state.update.updateDownloading) {
                     Spacer(Modifier.width(12.dp))
                     Button(onClick = {
                         if (!ctx.packageManager.canRequestPackageInstalls()) {
@@ -2298,7 +2312,7 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             vm.downloadUpdate()
                         }
                     }) {
-                        Text(if (state.updateReleaseSize.isNotBlank()) "Download (" + state.updateReleaseSize + ")" else "Download")
+                        Text(if (state.update.updateReleaseSize.isNotBlank()) "Download (" + state.update.updateReleaseSize + ")" else "Download")
                     }
                 }
             }

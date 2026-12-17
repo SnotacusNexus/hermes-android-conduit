@@ -567,6 +567,80 @@ on `botsSupported` = a successful `profiles.list`, never a plugin capability) an
   open-flight join for a second tap on the same bot while the first is in flight (second tap is
   ignored, not joined).
 
+## Group Rooms / Group Chats (Android)
+
+Contract: `docs/CONTRACT_ROOMS.md` (dual transport: gateway JSON-RPC `groups.*` on `/api/ws` +
+conduit_push REST `/rooms/…`). Reachable from the Chats overflow (and Chat overflow) as
+**"Rooms"**, gated on `roomsSupported` (`groups.capabilities` foundation methods:
+`list/create/state/send/log/disband`) OR Linked Rooms plugin caps (`room-invites`,
+`room-copies`, `room-approvals`, `room-links`, `room-leave`).
+
+- `model/Rooms.kt`: defensive parsers/types — `GroupCapabilities` (`foundationSupported`,
+  `maxLogLimit`), `GroupMember` (identityKey member_id→profile→handle, `isPeer`), `GroupRoom`,
+  `GroupRoomState` (`GroupDriverStatus`, pending approvals, peer routes, member activity,
+  `maxContinues`, `routingModes`), `GroupEvent`/`GroupLogPage` (raw `kind`, lenient actor/payload),
+  `GroupRoomContext`, `SendReceipt`, `RoomCopy`, `RoomInvite`, `RoomDraft`, `RoomApproval`,
+  `RoomPeople`, `RoomChoices`/`RoomChoicesInfo`, plus `roomSpeakerLabel` and
+  simplified `continuableRoomPauses` (bounded `room.activity` + `room.continued` grants within
+  `max_continues`, ended by stop/new user message).
+- `net/ConduitRooms.kt`: `ConduitRooms(rpc, api, extras)` — RPC helpers `capabilities`, `list`,
+  `state` (include_disbanded=true), `log`, `send` (client `event_id` retry key, `payload.text/
+  thread_id`), `stop`, `continueRoom`, `disband`, `approve` (`choice` once/deny, `resolved==0`
+  → already settled), `context`; errors via `RoomOp(value, error)` with `rpcErrorMessage`
+  (JSON-RPC message + data.reason). REST helpers capability-gated on `ConduitExtras.has`:
+  `roomCopies`, `copyLog`, `roomApprovals` + `answerRoomApproval` (35 s), `roomInvites` +
+  `declineInvite`/`removeInvite` (60 s mailbox wait), `roomDrafts`, `roomPeople`, `leaveRoom`
+  (agents:null, 60 s), `roomChoices`. Reads swallow errors; writes show the plugin `detail`.
+- `ConduitViewModel.kt`: `ConduitUiState` was split to stay under the JVM 255-slot constructor
+  limit — `RoomsUiState` (nested as `rooms`) and `UpdateUiState` (nested as `update`), plus all
+  references migrated (`state.rooms.…`, `state.update.…`); remaining ctor slots ~236 synthetic.
+  ⚠️ Headroom is only ~19 slots: any new field group on `ConduitUiState` MUST be a nested
+  data class (like `RoomsUiState`), never loose top-level params. Verify after changes:
+  `javap -p app/build/tmp/kotlin-classes/debug/app/hermesconduit/ConduitUiState.class` — every
+  constructor (incl. the default-args synthetic with int masks + DefaultConstructorMarker) must
+  stay ≤ 255 slots (long/double = 2 slots) or ART dies at startup with a NPE on `<init>`.
+  Room state/actions: probe `groups.capabilities` on connect; `openRooms/closeRooms/
+  refreshRooms` (groups.list page-walk up to 10 pages + copies/invites/drafts/approvals +
+  log-tail previews per room); `openRoom/openCopyRoom/closeRoom`; open hosted room =
+  `groups.state` + bounded tail `groups.log` (window `min(200, max_log_limit)`,
+  `since_seq = max(0, latest-window)`); poll every 3 s while the room screen is visible and the
+  app is foregrounded (log delta, gap detection / state+tail resync, `takeLast(400)`, state
+  refresh every tick when idle else every 4th, disband/not-found closes the surface with a
+  list notice); copies poll `GET /rooms/copies/log` read-only; `sendRoomMessage` with
+  optimistic append and `roomPendingSend` keeping the `event_id` for `retryRoomSend`;
+  `stopRoom`, `continueRoomDiscussion`, `approveRoomPending`, `approveRoomElsewhere`,
+  `disbandRoom`, `saveRoomContext`, `leaveRoomCopy`, `declineInvite`, `removeInvite`; all state
+  resets and jobs cancelled on `disconnect()`.
+- `ui/Rooms.kt`: `RoomsScreen` — approvals first, then invitations (Decline/Remove), drafts,
+  copies ("Hosted by X"), hosted rooms (name, member labels, Linked/Own-bots chip, last-message
+  preview, time), clean centered "No rooms yet" empty state. `RoomChatScreen` — title/subtitle
+  (members/working/needs you/hosted by), markdown message bubbles with sender + time +
+  attachments names, compact captions for non-message events (Continue button on continuable
+  bounded discussions), hosted approvals (`groups.approve`) + plugin approvals
+  (`/rooms/approvals/answer`), composer + Stop + failed-send Retry/Discard, Group info dialog
+  (members + `/rooms/people` owners/status + peer routes), Group settings dialog (purpose/notes/
+  routing/lead via `groups.context` when advertised and context present; read-only otherwise;
+  room choices read-only), delete/disband and leave confirm dialogs.
+- `ui/ConduitApp.kt`: router branches `openRoomId != null -> RoomChatScreen`,
+  `showRooms -> RoomsScreen`; "Rooms" in Chats and Chat overflow menus gated on
+  `vm.roomsEntryAvailable(state)`.
+- Verified on the phone (`hermes-web.gophernuttz.us`): build installs and launches (crash from
+  oversized ConduitUiState constructor fixed via nested state classes, javap-checked); Rooms
+  menu entry shows; host has no rooms/copies/invites/approvals (contract live samples) so the
+  screen shows the clean empty state (`rooms.png`).
+- Deferred (not in this slice): New Group Chat create flows (`groups.create`, `POST /rooms/drafts`,
+  invite accept/join with agent choices, draft start/withdraw, `groups.members.update` roster
+  edits, `groups.rename/retry/discard/peer.*`); posting in copies (`POST /rooms/copies/messages`;
+  copies are read-only) and deleting/forgetting copies (`room-forget`); room attachments
+  (`groups.attachment.upload/download`, `/room-files` staging, `@file:` refs); room pictures
+  (`/room-images`), looks (`/rooms/looks`), Links/identity/own-bots management, room chats
+  ("Ask your agent about this room"), setup (`/rooms/setup`), boards in rooms (`/boards/rooms`),
+  room choices editing (`PUT /rooms/choices`, defaults); unread watermarks per room (list shows
+  last-message preview instead); WS push stream for room logs (polling is the supported
+  mechanism — no server push exists); profile-scoped room routes (default profile only);
+  invite "just me" / agent selection; accepting/continuing from a room's host when
+  `groups.continue` budget data is absent.
+
 ## Server→client requests (approval / clarify)
 
 Frames arrive with a string id `srq-…` and a method (not "event"). Reply with a JSON-RPC response
