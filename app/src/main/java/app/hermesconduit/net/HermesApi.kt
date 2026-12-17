@@ -114,6 +114,15 @@ class HermesApi(baseUrl: String, private val token: String) {
         }
     }
 
+    suspend fun post(path: String, body: JsonObject): JsonObject? = withContext(Dispatchers.IO) {
+        val req = Request.Builder().url(httpUrl(path)).post(body.toString().toRequestBody(JSON_MEDIA)).auth().build()
+        client.newCall(req).execute().use { resp ->
+            val text = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) throw ApiException(resp.code, text.take(300))
+            runCatching { json.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        }
+    }
+
     companion object {
         val JSON_MEDIA = "application/json".toMediaType()
     }

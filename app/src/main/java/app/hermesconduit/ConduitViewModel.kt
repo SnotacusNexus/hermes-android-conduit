@@ -71,6 +71,10 @@ data class QueuedPrompt(val admissionId: String, val text: String)
 
 data class PreviewPayload(val title: String, val html: String)
 
+data class FsEntry(val name: String, val path: String, val isDir: Boolean)
+
+data class FsFile(val path: String, val text: String, val truncated: Boolean)
+
 data class Toolset(
     val name: String,
     val description: String,
@@ -173,6 +177,13 @@ data class ConduitUiState(
     val terminalBusy: Boolean = false,
     val preview: PreviewPayload? = null,
     val previewLoading: Boolean = false,
+    val showFiles: Boolean = false,
+    val fsPath: String = "",
+    val fsEntries: List<FsEntry> = emptyList(),
+    val fsLoading: Boolean = false,
+    val fsFile: FsFile? = null,
+    val fsFileLoading: Boolean = false,
+    val fsSaving: Boolean = false,
     val toolsets: List<Toolset> = emptyList(),
     val loadingTools: Boolean = false,
 )
@@ -659,6 +670,89 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------------- files
+
+    fun openFiles() {
+        _state.update { it.copy(showFiles = true) }
+        if (_state.value.fsPath.isBlank()) loadDefaultCwd() else loadDir(_state.value.fsPath)
+    }
+
+    fun closeFiles() = _state.update { it.copy(showFiles = false, fsFile = null) }
+
+    private fun loadDefaultCwd() {
+        val api = api ?: return
+        viewModelScope.launch {
+            try {
+                val res = api.get("/api/fs/default-cwd")
+                val cwd = res?.str("cwd")?.ifBlank { "/" } ?: "/"
+                loadDir(cwd)
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "default folder failed") }
+            }
+        }
+    }
+
+    fun loadDir(path: String) {
+        val api = api ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(fsLoading = true, fsPath = path) }
+            try {
+                val res = api.get("/api/fs/list?path=" + android.net.Uri.encode(path))
+                val arr = res?.arr("entries")
+                val list = arr?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val name = o.str("name") ?: return@mapNotNull null
+                    FsEntry(name, o.str("path") ?: (path.trimEnd('/') + "/" + name), o.bool("isDirectory") ?: false)
+                } ?: emptyList()
+                _state.update { it.copy(fsEntries = list, fsLoading = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(fsLoading = false, fsEntries = emptyList(), error = e.message) }
+            }
+        }
+    }
+
+    fun fsOpen(entry: FsEntry) {
+        if (entry.isDir) {
+            loadDir(entry.path)
+            return
+        }
+        val api = api ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(fsFileLoading = true, fsFile = FsFile(entry.path, "", false)) }
+            try {
+                val res = api.get("/api/fs/read-text?path=" + android.net.Uri.encode(entry.path))
+                val bin = res?.bool("binary") ?: false
+                val text = res?.str("text") ?: ""
+                _state.update {
+                    it.copy(
+                        fsFileLoading = false,
+                        fsFile = FsFile(entry.path, if (bin) "[binary file — no text preview]" else text, res?.bool("truncated") ?: false),
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(fsFileLoading = false, fsFile = null, error = e.message) }
+            }
+        }
+    }
+
+    fun fsCloseFile() = _state.update { it.copy(fsFile = null) }
+
+    fun fsSave(path: String, content: String) {
+        val api = api ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(fsSaving = true) }
+            try {
+                api.post("/api/fs/write-text", buildJsonObject {
+                    put("path", path)
+                    put("content", content)
+                })
+                _state.update { it.copy(fsSaving = false, fsFile = FsFile(path, content, false)) }
+            } catch (e: Exception) {
+                _state.update { it.copy(fsSaving = false, error = e.message ?: "save failed") }
             }
         }
     }

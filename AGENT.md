@@ -138,8 +138,10 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   not pin flags.
 - App shortcuts + the home-screen widget fire `app.hermesconduit.NEW_CHAT` / `.ASK` intent actions into
   MainActivity (singleTop); share-sheet text arrives as `ACTION_SEND text/plain` → `state.sharedText`.
-- Gateway files read as data URLs over plain HTTP: `GET /api/fs/read-data-url?path=<urlencoded>` (cookie/bearer
-  auth) → `{"dataUrl":"data:text/html;base64,…"}`. Used for `::preview{file="…"}` (WebView dialog).
+- Gateway files over plain HTTP (cookie/bearer): `GET /api/fs/read-data-url?path=` → `{"dataUrl":"data:…;base64,…"}`
+  (used by `::preview{file="…"}` WebView); `GET /api/fs/default-cwd` → `{cwd, branch}`; `GET /api/fs/list?path=`
+  → `{entries:[{name,path,isDirectory}]}`; `GET /api/fs/read-text?path=` → `{text,binary,truncated,…}`;
+  `POST /api/fs/write-text {path, content}` → `{ok:true,byteSize}`. Files browser/editor screens use these.
 - Local notifications (no push relay needed while the socket lives): MainActivity onStart/onStop → vm.setInForeground;
   approval/clarify server requests and message.complete while backgrounded post to channel `hermes_events`
   (ids 1001/1002/1003); returning to foreground cancels them. POST_NOTIFICATIONS requested on API 33+.

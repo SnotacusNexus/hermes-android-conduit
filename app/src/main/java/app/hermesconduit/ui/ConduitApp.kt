@@ -82,6 +82,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import android.webkit.WebView
 import app.hermesconduit.PreviewPayload
+import app.hermesconduit.FsFile
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
@@ -113,6 +116,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showSkills -> SkillsScreen(state, vm)
                 state.showTools -> ToolsScreen(state, vm)
                 state.showTerminal -> TerminalScreen(state, vm)
+                state.showFiles -> FilesScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -247,6 +251,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         DropdownMenuItem(
                             text = { Text("Terminal") },
                             onClick = { menu = false; vm.openTerminal() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Files") },
+                            onClick = { menu = false; vm.openFiles() },
                         )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
@@ -1266,6 +1274,124 @@ private fun PreviewDialog(p: PreviewPayload, loading: Boolean, onClose: () -> Un
                         },
                     )
                 }
+            }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun FilesScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Files", maxLines = 1) },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeFiles() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadDir(state.fsPath) }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            val f = state.fsFile
+            if (f != null) {
+                FileViewer(
+                    f = f,
+                    loading = state.fsFileLoading,
+                    saving = state.fsSaving,
+                    onClose = { vm.fsCloseFile() },
+                    onSave = { vm.fsSave(f.path, it) },
+                )
+            } else {
+                Text(
+                    state.fsPath,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+                if (state.fsLoading && state.fsEntries.isEmpty()) {
+                    CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+                }
+                LazyColumn(Modifier.fillMaxSize()) {
+                    if (state.fsPath.isNotBlank() && state.fsPath != "/") {
+                        item(key = "..") {
+                            val parent = state.fsPath.trimEnd('/').substringBeforeLast('/', "").ifBlank { "/" }
+                            Text(
+                                "📁 ..",
+                                modifier = Modifier.fillMaxWidth().clickable { vm.loadDir(parent) }.padding(horizontal = 16.dp, vertical = 8.dp),
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                    items(state.fsEntries, key = { it.path }) { e ->
+                        Text(
+                            (if (e.isDir) "📁 " else "📄 ") + e.name,
+                            modifier = Modifier.fillMaxWidth().clickable { vm.fsOpen(e) }.padding(horizontal = 16.dp, vertical = 8.dp),
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FileViewer(f: FsFile, loading: Boolean, saving: Boolean, onClose: () -> Unit, onSave: (String) -> Unit) {
+    var editing by remember(f.path) { mutableStateOf(false) }
+    var text by remember(f.path) { mutableStateOf(f.text) }
+    Column(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onClose) {
+                Icon(Icons.Filled.ArrowBack, contentDescription = "Back to files")
+            }
+            Text(
+                f.path.substringAfterLast('/'),
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleSmall,
+                maxLines = 1,
+            )
+            if (editing) {
+                TextButton(onClick = { onSave(text) }, enabled = !saving) {
+                    Text(if (saving) "Saving…" else "Save")
+                }
+            } else {
+                TextButton(onClick = { text = f.text; editing = true }) { Text("Edit") }
+            }
+        }
+        when {
+            loading -> CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            editing -> OutlinedTextField(
+                value = text,
+                onValueChange = { text = it },
+                modifier = Modifier.fillMaxSize().padding(8.dp),
+                textStyle = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 13.sp),
+            )
+            else -> Column(
+                Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(8.dp)
+            ) {
+                Text(
+                    if (f.truncated) f.text + "\n…" else f.text,
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
+                )
             }
         }
     }

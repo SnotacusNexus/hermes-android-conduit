@@ -39,7 +39,8 @@ Checked boxes are in the code today.
 - [x] Chat error banner (shows refused calls like session_busy, dismissible)
 - [ ] Pin, Done marks, categories
 - [ ] Projects + project chats
-- [ ] Artifacts browser, file browser/editor
+- [x] Files browser + text viewer/editor (`/api/fs/list`, `/api/fs/read-text`, POST `/api/fs/write-text`; folder navigation, monospace view, Edit/Save)
+- [ ] Artifacts (pages, media), git diff
 - [ ] Live Pages
 
 ## Interaction
