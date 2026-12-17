@@ -178,6 +178,17 @@ data class FsEntry(val name: String, val path: String, val isDir: Boolean)
 
 data class FsFile(val path: String, val text: String, val truncated: Boolean)
 
+/**
+ * Git write-action state for the Workspace Git tab (busy spinner, last notice, server detail
+ * verbatim on failure). A single nested field so ConduitUiState stays under the JVM ctor cap.
+ */
+data class WorkspaceGitOps(
+    val busy: Boolean = false,
+    val action: String? = null,
+    val notice: String? = null,
+    val error: String? = null,
+)
+
 /** File open in the workspace editor; [mtime] is sent back as `expected_mtime` on save. */
 data class WorkspaceFile(
     val path: String,
@@ -448,6 +459,7 @@ data class ConduitUiState(
     val wsGitDiff: GitDiff? = null,
     val wsGitDiffPath: String? = null,
     val wsGitLoading: Boolean = false,
+    val wsGitOps: WorkspaceGitOps = WorkspaceGitOps(),
     val wsReviews: List<ReviewChangeSet> = emptyList(),
     val wsReviewsLoading: Boolean = false,
     val wsResolveResult: ResolveResult? = null,
@@ -1016,6 +1028,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 feedReportsLoading = false, feedReportsMore = false, feedReportsFeedId = null,
                 feedReportsUnreadOnly = false, feedReport = null, feedBusy = false, feedError = null,
                 pagePreview = null, mediaDataUrl = null, wsFile = null, wsGitDiff = null,
+                wsGitOps = WorkspaceGitOps(),
                 botsSupported = false, showBots = false, bots = emptyList(), botsLoading = false,
                 botsError = null, botNotice = null, botOpError = null, botAvatars = emptyMap(),
                 botStatuses = emptyMap(), botOverviewName = null, botDetails = null,
@@ -4618,6 +4631,117 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeGitDiff() = _state.update { it.copy(wsGitDiff = null, wsGitDiffPath = null) }
+
+    // ---- workspace git write actions (POST /workspace/git/{action}) ----
+
+    fun clearWorkspaceGitOps() = _state.update {
+        it.copy(wsGitOps = it.wsGitOps.copy(notice = null, error = null))
+    }
+
+    /**
+     * POST one git write action (init/stage/unstage/discard/commit/switch/pull/push/fetch) with
+     * `root` plus [build]'s fields. Disabled while another action runs. On success the returned
+     * status replaces the view's, then log/branches are re-read and — for actions that touch the
+     * working tree — the workspace file listing too. On failure the server's `detail` lands in
+     * [WorkspaceGitOps.error] verbatim.
+     */
+    private fun gitMutate(
+        action: String,
+        notice: String,
+        refreshFiles: Boolean = false,
+        build: () -> JsonObject = { buildJsonObject { } },
+    ) {
+        val s = surfaces ?: return
+        val root = _state.value.wsRoot
+        if (root.isBlank()) return
+        if (_state.value.wsGitOps.busy) return
+        val extra = try {
+            build()
+        } catch (_: Exception) {
+            return
+        }
+        _state.update {
+            it.copy(wsGitOps = it.wsGitOps.copy(busy = true, action = action, notice = null, error = null))
+        }
+        viewModelScope.launch {
+            val body = buildJsonObject {
+                put("root", root)
+                for ((k, v) in extra) put(k, v)
+            }
+            val res = s.gitAction(action, body)
+            if (res.error != null) {
+                _state.update {
+                    it.copy(wsGitOps = it.wsGitOps.copy(busy = false, action = null, error = res.error))
+                }
+                return@launch
+            }
+            var msg = notice
+            if (action == "commit") {
+                res.body?.str("commit")?.takeIf { it.isNotBlank() }?.let { msg = "Committed $it" }
+            }
+            _state.update {
+                it.copy(wsGitOps = it.wsGitOps.copy(busy = false, action = null, notice = msg, error = null))
+            }
+            val status = res.status
+            if (status != null) _state.update { it.copy(wsGitStatus = status) }
+            val repo = status?.repo ?: (_state.value.wsGitStatus?.repo == true)
+            val log = if (repo) s.gitLog(root, limit = 50) else null
+            val branches = if (repo) s.gitBranches(root) else null
+            _state.update { it.copy(wsGitLog = log, wsGitBranches = branches) }
+            if (refreshFiles) loadWorkspaceDir(_state.value.wsPath.ifBlank { root })
+        }
+    }
+
+    fun gitInit() = gitMutate("init", "Repository initialized")
+
+    fun gitStage(path: String) {
+        if (path.isBlank()) return
+        gitMutate("stage", "Staged $path") {
+            buildJsonObject { put("paths", buildJsonArray { add(JsonPrimitive(path)) }) }
+        }
+    }
+
+    fun gitStageAll() = gitMutate("stage", "Staged all changes") {
+        buildJsonObject { put("all", true) }
+    }
+
+    fun gitUnstage(path: String) {
+        if (path.isBlank()) return
+        gitMutate("unstage", "Unstaged $path") {
+            buildJsonObject { put("paths", buildJsonArray { add(JsonPrimitive(path)) }) }
+        }
+    }
+
+    fun gitUnstageAll() = gitMutate("unstage", "Unstaged all changes") {
+        buildJsonObject { put("all", true) }
+    }
+
+    fun gitDiscard(path: String) {
+        if (path.isBlank()) return
+        gitMutate("discard", "Discarded changes to $path", refreshFiles = true) {
+            buildJsonObject { put("paths", buildJsonArray { add(JsonPrimitive(path)) }) }
+        }
+    }
+
+    fun gitCommit(message: String) {
+        val msg = message.trim()
+        if (msg.isBlank()) return
+        gitMutate("commit", "Committed") {
+            buildJsonObject { put("message", msg) }
+        }
+    }
+
+    fun gitSwitch(branch: String) {
+        val name = branch.trim()
+        if (name.isBlank()) return
+        gitMutate("switch", "Switched to $name", refreshFiles = true) {
+            buildJsonObject { put("branch", name) }
+        }
+    }
+
+    fun gitPull() = gitMutate("pull", "Pulled", refreshFiles = true)
+    fun gitPush() = gitMutate("push", "Pushed")
+    fun gitFetch() = gitMutate("fetch", "Fetched")
 
     // -------------------------------------------------- review changes (§5.9)
 

@@ -259,8 +259,10 @@ the screen renders an "unavailable" line instead of crashing).
 - `net/ConduitSurfaces.kt`: capability-gated REST client over the signed-in `HermesApi`
   (artifacts + pins GET/POST/DELETE, pages list/meta/html/delete/data, workspace list/search/
   recent/resolve + actions `mkdir|new-file|save|move|duplicate|delete`, git status/diff/log/
-  branches, `review-changes`, terminals list/create/rename/delete/settings). Errors swallowed →
-  null/false like `ConduitExtras`.
+  branches, git write action (`POST /workspace/git/{action}`: `init|stage|unstage|discard|commit|
+  switch|pull|push|fetch`, returns the post-action status + the server's `detail` verbatim on
+  failure), `review-changes`, terminals list/create/rename/delete/settings). Reads swallow errors
+  → null/false like `ConduitExtras`; mutations return the detail.
 - `net/HermesApi.kt`: added `getText(path, timeoutMs)` returning raw body + headers (`/pages/{id}/html`
   is text/html, not JSON) and `TextResponse`.
 - `net/TerminalSocket.kt`: `PluginTerminalSocket` — OkHttp WebSocket to
@@ -271,20 +273,26 @@ the screen renders an "unavailable" line instead of crashing).
   `/api/fs/read-text` (text in a `<pre>` preview); `openPages`, `openLivePage(id, v?)`,
   `togglePageMeta`, `deletePage`; workspace root/mode, dir listing, file open in editor + save
   with `expected_mtime`, resolve (navigates to the file/folder), search/recent, create/move/
-  duplicate/delete actions, git status/diff/log/branches read views, review-changes; host
+  duplicate/delete actions, git status/diff/log/branches read views + `gitMutate` write actions
+  (`gitInit`/`gitStage`/`gitStageAll`/`gitUnstage`/`gitUnstageAll`/`gitDiscard`/`gitCommit`/
+  `gitSwitch`/`gitPull`/`gitPush`/`gitFetch`; one `wsGitOps: WorkspaceGitOps` state field holds
+  busy/notice/error so the `ConduitUiState` ctor stays under the JVM slot cap; re-reads log/branches
+  and the file list after tree-changing actions), review-changes; host
   terminal list/create/delete/rename, one active terminal with ANSI-stripped output buffer capped
   at 64k chars, input + Ctrl-C; `ws*`/host-terminal state reset on disconnect).
 - `ui/Surfaces.kt`: `ArtifactsScreen` (kind chips, search, paging, pin/unpin, pinned view, link
   copy, image viewer via root `ImageViewerDialog`), `PagesScreen` (list, versions expand,
   open/delete), `WorkspaceScreen` (root field, Files/Search/Recent/Git/Reviews tabs, resolve
-  field, entry menu, editor, git diff dialog), `PluginTerminalsScreen` (+ `PluginTerminalView`).
+  field, entry menu, editor, git diff dialog, Git tab write actions: init when not a repo, toolbar
+  Stage all/Unstage all/Commit/Pull/Push/Fetch, per-file Stage/Unstage/Discard, tap a local branch
+  to switch; confirm dialogs for discard/switch, commit-message dialog, spinner/disabled while a
+  mutation runs, server detail shown verbatim), `PluginTerminalsScreen` (+ `PluginTerminalView`).
 - `ui/ConduitApp.kt`: chats overflow entries Artifacts / Live Pages / Workspace / Host terminals
   (capability-gated, next to Files/Projects); root-level preview dialogs (`pagePreview` sandboxed
   WebView: no file/content access, no DOM storage; `mediaDataUrl` image viewer); `::page` button
   in `MessageBubble` opens the page via `openLivePage`; `PreviewDialog` gained `sandboxed`.
 - Not implemented (deferred): host dev-server preview (`workspace-preview`, `/workspace/preview/…`
   — iOS has no client either; needs a WebView request interceptor + `X-Conduit-Page-Headers`);
-  git write actions (init/stage/unstage/discard/commit/switch/pull/push/fetch — read views only);
   artifact audio/video playback and `/api/fs/download` streaming >16 MB; Live Page
   `window.hermes.storage` JS bridge + page-data editing UI (client methods exist); `/api/media`
   fallback for gateway-local media; terminal is plain ANSI-stripped text (no VT emulator, no

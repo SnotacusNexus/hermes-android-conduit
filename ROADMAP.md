@@ -111,7 +111,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] #3 Math (LaTeX) + Mermaid in chat markdown (offline KaTeX 0.16.11 + Mermaid 11.4.1 assets, self-sizing WebViews, fallbacks)
 - [x] #4 Multi-decision review sheet with notes (per-decision mark+note, one-pass /boards/taps submit, read-only sent state)
 - [x] #5 Tablet/foldable two-pane (>=600dp: chats list | chat) + hardware keyboard shortcuts (Ctrl+N/K/F/W/B/R, Esc; dialog in Settings → About)
-- [ ] #6 Workspace git write actions
+- [x] #6 Workspace git write actions (init/stage/unstage/discard/commit/branch switch/pull/push/fetch, confirms + verbatim errors)
 - [ ] #7 Pulse settings beyond on/off + followups
 - [ ] #8 Image mosaic + swipe viewer + save/share
 - [ ] #9 Share-to-Conduit images/files + paste clipboard image

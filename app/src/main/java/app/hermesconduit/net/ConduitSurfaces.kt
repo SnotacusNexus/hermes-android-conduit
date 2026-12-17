@@ -34,11 +34,17 @@ import app.hermesconduit.model.parseTerminalSettings
 import app.hermesconduit.model.parseWorkspaceListing
 import app.hermesconduit.model.parseWorkspaceRecent
 import app.hermesconduit.model.bool
+import app.hermesconduit.model.obj
+import app.hermesconduit.model.str
 import app.hermesconduit.model.parseWorkspaceSearch
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+
+/** Result of a git write action: the repository status after it (success), or the server's `detail`. */
+data class GitOp(val status: GitStatus?, val body: JsonObject?, val error: String?)
 
 /**
  * REST client for the conduit_push rich-surface routes (`docs/CONTRACT_CARDS.md` §3-§5):
@@ -204,6 +210,32 @@ class ConduitSurfaces(private val api: HermesApi, private val extras: ConduitExt
     suspend fun gitBranches(root: String): GitBranches? = call {
         if (!has("workspace-git") || root.isBlank()) return@call null
         parseGitBranches(api.get(path("workspace/git/branches") + "?root=" + Uri.encode(root), timeoutMs = 100_000))
+    }
+
+    /**
+     * `POST /workspace/git/{action}` (`init|stage|unstage|discard|commit|switch|pull|push|fetch`).
+     * [body] must include `root` plus the action's parameters (`paths`/`all`, `message`, `branch`,
+     * optional `create`). [GitOp.error] is the server's `detail` verbatim (no-repo, no remote,
+     * conflicts, auth, "Nothing is staged to commit", …); on success [GitOp.status] is the
+     * repository status returned by the action so the view redraws from one answer.
+     */
+    suspend fun gitAction(action: String, body: JsonObject): GitOp = try {
+        if (!has("workspace-git")) {
+            GitOp(null, null, "Git isn't available on this host (workspace-git capability missing)")
+        } else {
+            val res = api.post(path("workspace/git/$action"), body, timeoutMs = 110_000)
+            when {
+                res == null -> GitOp(null, null, "The host sent an empty answer")
+                res.bool("ok") == false -> GitOp(null, res, res.str("detail") ?: "Git action failed")
+                else -> GitOp(parseGitStatus(res.obj("status")), res, null)
+            }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: ApiException) {
+        GitOp(null, null, apiErrorDetail(e))
+    } catch (e: Exception) {
+        GitOp(null, null, e.message ?: "Git action failed")
     }
 
     // -------------------------------------------------------- review changes (§5.9)

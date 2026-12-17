@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Divider
 import androidx.compose.material3.DropdownMenu
@@ -62,6 +64,9 @@ import androidx.compose.ui.unit.sp
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.WorkspaceFile
+import app.hermesconduit.WorkspaceGitOps
+import app.hermesconduit.model.GitBranch
+import app.hermesconduit.model.GitFile
 import app.hermesconduit.model.PageSummary
 import app.hermesconduit.model.TerminalRow
 import app.hermesconduit.model.WorkspaceEntry
@@ -1000,8 +1005,100 @@ private fun WorkspaceRecentPane(state: ConduitUiState, vm: ConduitViewModel) {
 }
 
 @Composable
+private fun GitOpsBanner(ops: WorkspaceGitOps, vm: ConduitViewModel) {
+    ops.error?.let { err ->
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                err,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 6,
+            )
+            TextButton(onClick = { vm.clearWorkspaceGitOps() }) { Text("✕") }
+        }
+    }
+    ops.notice?.let { n ->
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                n,
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+                maxLines = 4,
+            )
+            TextButton(onClick = { vm.clearWorkspaceGitOps() }) { Text("✕") }
+        }
+    }
+}
+
+@Composable
 private fun WorkspaceGitPane(state: ConduitUiState, vm: ConduitViewModel) {
     val st = state.wsGitStatus
+    val ops = state.wsGitOps
+    var commitOpen by remember { mutableStateOf(false) }
+    var discardTarget by remember { mutableStateOf<GitFile?>(null) }
+    var switchTarget by remember { mutableStateOf<GitBranch?>(null) }
+    if (commitOpen) {
+        var message by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { commitOpen = false },
+            title = { Text("Commit changes") },
+            text = {
+                OutlinedTextField(
+                    value = message,
+                    onValueChange = { message = it },
+                    label = { Text("Commit message") },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !ops.busy,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { commitOpen = false; vm.gitCommit(message) },
+                    enabled = !ops.busy && message.isNotBlank(),
+                ) { Text("Commit") }
+            },
+            dismissButton = { TextButton(onClick = { commitOpen = false }) { Text("Cancel") } },
+        )
+    }
+    discardTarget?.let { f ->
+        AlertDialog(
+            onDismissRequest = { discardTarget = null },
+            title = { Text("Discard changes?") },
+            text = {
+                Text("Changes to “${f.path}” will be lost. New files are removed; tracked files go back to the last commit.")
+            },
+            confirmButton = {
+                TextButton(onClick = { discardTarget = null; vm.gitDiscard(f.path) }) { Text("Discard") }
+            },
+            dismissButton = { TextButton(onClick = { discardTarget = null }) { Text("Cancel") } },
+        )
+    }
+    switchTarget?.let { b ->
+        val dirty = st?.files?.isNotEmpty() == true
+        AlertDialog(
+            onDismissRequest = { switchTarget = null },
+            title = { Text("Switch branch?") },
+            text = {
+                Text(
+                    "Switch to “${b.name}”?" +
+                        if (dirty) " You have uncommitted changes; Git will refuse if they would be overwritten."
+                        else "",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { switchTarget = null; vm.gitSwitch(b.name) }) { Text("Switch") }
+            },
+            dismissButton = { TextButton(onClick = { switchTarget = null }) { Text("Cancel") } },
+        )
+    }
     state.wsGitDiff?.let { d ->
         AlertDialog(
             onDismissRequest = { vm.closeGitDiff() },
@@ -1036,14 +1133,57 @@ private fun WorkspaceGitPane(state: ConduitUiState, vm: ConduitViewModel) {
             return@Column
         }
         if (!st.repo) {
-            Text(
-                "Not a git repository: " + (st.root ?: state.wsRoot),
-                modifier = Modifier.padding(16.dp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Column(Modifier.padding(16.dp)) {
+                Text(
+                    "Not a git repository: " + (st.root ?: state.wsRoot),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Button(onClick = { vm.gitInit() }, enabled = !ops.busy) { Text("Init repository") }
+                    if (ops.busy) {
+                        Spacer(Modifier.width(10.dp))
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Initializing…", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                GitOpsBanner(ops, vm)
+            }
             return@Column
         }
         LazyColumn(Modifier.fillMaxSize()) {
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = { vm.gitStageAll() }, enabled = !ops.busy && st.files.isNotEmpty()) {
+                        Text("Stage all")
+                    }
+                    TextButton(onClick = { vm.gitUnstageAll() }, enabled = !ops.busy && st.files.isNotEmpty()) {
+                        Text("Unstage all")
+                    }
+                    TextButton(onClick = { commitOpen = true }, enabled = !ops.busy) { Text("Commit") }
+                    TextButton(onClick = { vm.gitPull() }, enabled = !ops.busy) { Text("Pull") }
+                    TextButton(onClick = { vm.gitPush() }, enabled = !ops.busy) { Text("Push") }
+                    TextButton(onClick = { vm.gitFetch() }, enabled = !ops.busy) { Text("Fetch") }
+                    if (ops.busy) {
+                        Spacer(Modifier.width(8.dp))
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    }
+                }
+                if (ops.busy) {
+                    Text(
+                        (ops.action ?: "git") + "…",
+                        modifier = Modifier.padding(horizontal = 16.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                GitOpsBanner(ops, vm)
+            }
             item {
                 val b = st.branch
                 Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -1084,6 +1224,23 @@ private fun WorkspaceGitPane(state: ConduitUiState, vm: ConduitViewModel) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
                         )
+                        Row {
+                            if (f.unstaged != null) {
+                                TextButton(onClick = { vm.gitStage(f.path) }, enabled = !ops.busy) {
+                                    Text("Stage", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (f.staged != null) {
+                                TextButton(onClick = { vm.gitUnstage(f.path) }, enabled = !ops.busy) {
+                                    Text("Unstage", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (f.unstaged != null || f.staged != null) {
+                                TextButton(onClick = { discardTarget = f }, enabled = !ops.busy) {
+                                    Text("Discard", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
                     }
                     Divider()
                 }
@@ -1111,7 +1268,9 @@ private fun WorkspaceGitPane(state: ConduitUiState, vm: ConduitViewModel) {
                 items(br.local, key = { "bl-" + it.name }) { b ->
                     Text(
                         (if (b.current) "● " else "  ") + b.name + (b.upstream?.let { " → $it" } ?: ""),
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable(enabled = !b.current && !ops.busy) { switchTarget = b }
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
