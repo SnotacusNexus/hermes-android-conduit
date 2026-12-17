@@ -212,6 +212,9 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
                 PreviewDialog(p, state.pagePreviewLoading, sandboxed = true, vm = vm) { vm.closePagePreview() }
             }
             state.mediaDataUrl?.let { url -> ImageViewerDialog(url) { vm.closeMedia() } }
+            state.surfacesExtras.artifactMedia?.let { m ->
+                ArtifactMediaDialog(m, vm) { vm.closeArtifactMedia() }
+            }
             when {
                 !state.connected -> ConnectionScreen(state, vm)
                 state.showCron -> CronScreen(state, vm)

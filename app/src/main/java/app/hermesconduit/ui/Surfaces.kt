@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -55,6 +56,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -274,7 +277,7 @@ internal fun ArtifactsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             icon = kindIcon(pin.kind),
                             pinned = true,
                             canPin = canPins,
-                            onOpen = { vm.openArtifactPath(pin.path, pin.kind, pin.name) },
+                            onOpen = { vm.openArtifactPath(pin.path, pin.kind, pin.name, pin.size) },
                             onCopyLink = if (pin.url != null) ({ copyLink(pin.url ?: "") }) else null,
                             onPinToggle = { vm.unpinArtifactByKey(pin.idKey) },
                         )
@@ -712,12 +715,35 @@ internal fun WorkspaceScreen(state: ConduitUiState, vm: ConduitViewModel) {
     val canFiles = "workspace-files" in state.capabilities
     val canGit = "workspace-git" in state.capabilities
     val canReviews = "review-changes" in state.capabilities
+    val canPreview = "workspace-preview" in state.capabilities
 
     var rootText by remember(state.wsRoot) { mutableStateOf(state.wsRoot) }
     var createFile by remember { mutableStateOf(false) }
     var createDir by remember { mutableStateOf(false) }
     var moveTarget by remember { mutableStateOf<WorkspaceEntry?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkspaceEntry?>(null) }
+    var askPreviewPath by remember { mutableStateOf<String?>(null) }
+    var previewTarget by remember { mutableStateOf<Pair<Int, String>?>(null) }
+
+    askPreviewPath?.let { initial ->
+        WorkspacePreviewRequestDialog(
+            initialPath = initial,
+            onCancel = { askPreviewPath = null },
+            onOpen = { port, path ->
+                askPreviewPath = null
+                previewTarget = port to path
+            },
+        )
+    }
+    previewTarget?.let { (port, path) ->
+        WorkspacePreviewDialog(
+            port = port,
+            path = path,
+            title = "Host preview :$port$path",
+            vm = vm,
+            onClose = { previewTarget = null },
+        )
+    }
 
     if (createFile) {
         NameDialog("New file", "File name", "", "Create", onCancel = { createFile = false }) { name ->
@@ -759,6 +785,9 @@ internal fun WorkspaceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    if (canPreview) {
+                        TextButton(onClick = { askPreviewPath = "/" }) { Text("Preview") }
+                    }
                     IconButton(onClick = { vm.refreshWorkspace() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
@@ -777,7 +806,12 @@ internal fun WorkspaceScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
             val wsFile = state.wsFile
             if (wsFile != null) {
-                WorkspaceFileEditor(state, vm, wsFile)
+                WorkspaceFileEditor(
+                    state,
+                    vm,
+                    wsFile,
+                    onPreview = if (canPreview) ({ p -> askPreviewPath = p }) else null,
+                )
                 return@Column
             }
             Row(
@@ -842,6 +876,7 @@ internal fun WorkspaceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     onCreateDir = { createDir = true },
                     onMove = { moveTarget = it },
                     onDelete = { deleteTarget = it },
+                    onPreview = if (canPreview) ({ p -> askPreviewPath = p }) else null,
                 )
             }
         }
@@ -891,6 +926,16 @@ private fun MoveDialog(
     )
 }
 
+private fun workspacePreviewPath(root: String, filePath: String): String {
+    val r = root.trimEnd('/')
+    val rel = if (r.isNotEmpty() && filePath.startsWith(r)) {
+        filePath.removePrefix(r).trimStart('/')
+    } else {
+        filePath.trimStart('/')
+    }
+    return "/" + rel
+}
+
 @Composable
 private fun WorkspaceFilesPane(
     state: ConduitUiState,
@@ -899,6 +944,7 @@ private fun WorkspaceFilesPane(
     onCreateDir: () -> Unit,
     onMove: (WorkspaceEntry) -> Unit,
     onDelete: (WorkspaceEntry) -> Unit,
+    onPreview: ((String) -> Unit)? = null,
 ) {
     var resolveText by remember { mutableStateOf("") }
     Column(Modifier.fillMaxSize()) {
@@ -999,6 +1045,18 @@ private fun WorkspaceFilesPane(
                             Icon(Icons.Filled.MoreVert, contentDescription = "Entry menu")
                         }
                         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                            val lowerName = e.name.lowercase()
+                            if (!e.isDirectory && onPreview != null &&
+                                (lowerName.endsWith(".html") || lowerName.endsWith(".htm"))
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("Open preview") },
+                                    onClick = {
+                                        menu = false
+                                        onPreview(workspacePreviewPath(state.wsRoot, e.path))
+                                    },
+                                )
+                            }
                             DropdownMenuItem(text = { Text("Rename / Move…") }, onClick = { menu = false; onMove(e) })
                             if ("workspace-copy" in state.capabilities) {
                                 DropdownMenuItem(text = { Text("Duplicate") }, onClick = { menu = false; vm.workspaceDuplicate(e) })
@@ -1014,10 +1072,16 @@ private fun WorkspaceFilesPane(
 }
 
 @Composable
-private fun WorkspaceFileEditor(state: ConduitUiState, vm: ConduitViewModel, f: WorkspaceFile) {
+private fun WorkspaceFileEditor(
+    state: ConduitUiState,
+    vm: ConduitViewModel,
+    f: WorkspaceFile,
+    onPreview: ((String) -> Unit)? = null,
+) {
     var editing by remember(f.path) { mutableStateOf(false) }
     var text by remember(f.path) { mutableStateOf(f.text) }
     LaunchedEffect(f.path, f.text) { if (!editing) text = f.text }
+    val htmlFile = f.path.lowercase().let { it.endsWith(".html") || it.endsWith(".htm") }
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 8.dp),
@@ -1032,6 +1096,9 @@ private fun WorkspaceFileEditor(state: ConduitUiState, vm: ConduitViewModel, f: 
                 style = MaterialTheme.typography.titleSmall,
                 maxLines = 1,
             )
+            if (htmlFile && onPreview != null) {
+                TextButton(onClick = { onPreview(workspacePreviewPath(state.wsRoot, f.path)) }) { Text("Preview") }
+            }
             if (editing) {
                 TextButton(onClick = { vm.saveWorkspaceFile(f.path, text) }, enabled = !state.wsSaving) {
                     Text(if (state.wsSaving) "Saving…" else "Save")
@@ -1550,8 +1617,13 @@ private fun WorkspaceReviewsPane(state: ConduitUiState, vm: ConduitViewModel) {
 @Composable
 internal fun PluginTerminalsScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var showNew by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<TerminalRow?>(null) }
     var deleteTarget by remember { mutableStateOf<TerminalRow?>(null) }
+
+    if (showSettings) {
+        TerminalSettingsDialog(vm) { showSettings = false }
+    }
 
     if (showNew) {
         NameDialog(
@@ -1594,6 +1666,11 @@ internal fun PluginTerminalsScreen(state: ConduitUiState, vm: ConduitViewModel) 
                     }
                 },
                 actions = {
+                    if ("terminals" in state.capabilities) {
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(Icons.Filled.Settings, contentDescription = "Terminal settings")
+                        }
+                    }
                     IconButton(onClick = { vm.loadPluginTerminals() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
@@ -1689,7 +1766,24 @@ internal fun PluginTerminalsScreen(state: ConduitUiState, vm: ConduitViewModel) 
 private fun PluginTerminalView(state: ConduitUiState, vm: ConduitViewModel, t: TerminalRow) {
     var input by remember { mutableStateOf("") }
     val scroll = rememberScrollState()
+    val density = LocalDensity.current
+    val cellW = remember(density) { with(density) { 8.dp.toPx() }.coerceAtLeast(1f) }
+    val cellH = remember(density) { with(density) { 16.dp.toPx() }.coerceAtLeast(1f) }
+    var viewCols by remember(t.id) { mutableStateOf(t.cols.coerceIn(2, 500)) }
+    var viewRows by remember(t.id) { mutableStateOf(t.rows.coerceIn(2, 200)) }
+    var sentCols by remember(t.id) { mutableStateOf(0) }
+    var sentRows by remember(t.id) { mutableStateOf(0) }
     LaunchedEffect(state.pluginTerminalOutput.length) { scroll.animateScrollTo(scroll.maxValue) }
+    // The socket documents {type:"resize", cols, rows}: keep the host PTY matched to the view width.
+    LaunchedEffect(viewCols, viewRows, state.pluginTerminalConnected, t.id) {
+        if (state.pluginTerminalConnected && viewCols > 0 && viewRows > 0 &&
+            (viewCols != sentCols || viewRows != sentRows)
+        ) {
+            vm.resizePluginTerminal(viewCols, viewRows)
+            sentCols = viewCols
+            sentRows = viewRows
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
@@ -1721,7 +1815,14 @@ private fun PluginTerminalView(state: ConduitUiState, vm: ConduitViewModel, t: T
             )
         }
         Box(
-            Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).padding(8.dp),
+            Modifier.weight(1f).fillMaxWidth()
+                .onSizeChanged { size ->
+                    val cols = (size.width / cellW).toInt().coerceIn(20, 500)
+                    val rows = (size.height / cellH).toInt().coerceIn(5, 200)
+                    if (cols != viewCols) viewCols = cols
+                    if (rows != viewRows) viewRows = rows
+                }
+                .verticalScroll(scroll).padding(8.dp),
         ) {
             Text(
                 state.pluginTerminalOutput.ifEmpty { "(no output yet)" },

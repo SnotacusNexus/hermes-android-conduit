@@ -1,5 +1,6 @@
 package app.hermesconduit.net
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
@@ -17,6 +18,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -109,6 +111,9 @@ class HermesApi(baseUrl: String, private val token: String) {
         if (token.isNotBlank()) header("Authorization", "Bearer $token")
         header("X-Conduit-Client", "android")
     }
+
+    /** A same-host [Request.Builder] carrying the dashboard's bearer/cookie auth (for interceptors). */
+    fun newAuthedRequest(url: HttpUrl): Request.Builder = Request.Builder().url(url).auth()
 
     /** Dashboard sign-in. Provider "basic" is the built-in username/password provider. */
     suspend fun loginPassword(username: String, password: String, provider: String = "basic", timeoutMs: Long = 0) =
@@ -220,6 +225,73 @@ class HermesApi(baseUrl: String, private val token: String) {
             val headers = LinkedHashMap<String, String>()
             for (name in resp.headers.names()) headers[name.lowercase()] = resp.header(name) ?: ""
             TextResponse(text, resp.header("Content-Type"), headers)
+        }
+    }
+
+    /**
+     * Stream an authenticated host file/resource to [dest] without holding it in memory
+     * (`/api/fs/download` for large artifacts). Writes to a `.part` sibling and renames at the
+     * end. Returns null on success, or a readable error (`HTTP <code>: <detail>`) otherwise.
+     */
+    suspend fun downloadToFile(
+        pathOrUrl: String,
+        dest: File,
+        timeoutMs: Long = 0,
+        onProgress: (Long, Long?) -> Unit = { _, _ -> },
+    ): String? = withContext(Dispatchers.IO) {
+        val url = if (pathOrUrl.startsWith("http://") || pathOrUrl.startsWith("https://")) {
+            pathOrUrl.toHttpUrlOrNull()
+        } else {
+            httpUrl(pathOrUrl)
+        } ?: return@withContext "Invalid URL"
+        val baseHost = httpUrl("/").host
+        val builder = Request.Builder().url(url).get()
+        if (url.host == baseHost) builder.auth() else builder.header("X-Conduit-Client", "android")
+        val call = client.newCall(builder.build())
+        if (timeoutMs > 0) call.timeout().timeout(timeoutMs, TimeUnit.MILLISECONDS)
+        val part = File(dest.parentFile, dest.name + ".part")
+        try {
+            call.execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val text = resp.body?.string().orEmpty().take(600)
+                    val detail = runCatching {
+                        (json.parseToJsonElement(text) as? JsonObject)?.get("detail")?.let { el ->
+                            (el as? JsonPrimitive)?.content
+                        }
+                    }.getOrNull()
+                    val shown = detail?.takeIf { it.isNotBlank() } ?: text
+                    return@withContext "HTTP ${resp.code}: ${shown.ifBlank { resp.message }}"
+                }
+                val body = resp.body ?: return@withContext "Empty response"
+                val total = body.contentLength().takeIf { it >= 0 }
+                dest.parentFile?.mkdirs()
+                part.delete()
+                var done = 0L
+                part.outputStream().use { out ->
+                    val source = body.source()
+                    val buf = ByteArray(64 * 1024)
+                    while (!source.exhausted()) {
+                        val n = source.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                        done += n
+                        onProgress(done, total)
+                    }
+                    out.flush()
+                }
+                if (dest.exists()) dest.delete()
+                if (!part.renameTo(dest)) {
+                    part.copyTo(dest, overwrite = true)
+                    part.delete()
+                }
+            }
+            null
+        } catch (e: CancellationException) {
+            part.delete()
+            throw e
+        } catch (e: Exception) {
+            part.delete()
+            e.message ?: "Download failed"
         }
     }
 

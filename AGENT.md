@@ -282,13 +282,25 @@ the screen renders an "unavailable" line instead of crashing).
   failure), `review-changes`, terminals list/create/rename/delete/settings). Reads swallow errors
   → null/false like `ConduitExtras`; mutations return the detail.
 - `net/HermesApi.kt`: added `getText(path, timeoutMs)` returning raw body + headers (`/pages/{id}/html`
-  is text/html, not JSON) and `TextResponse`.
+  is text/html, not JSON) and `TextResponse`; `downloadToFile` streams an authenticated host file
+  to a `.part` sibling (used for artifact media via `/api/fs/download`); `newAuthedRequest(url)`
+  builds same-host authed OkHttp requests for interceptors.
 - `net/TerminalSocket.kt`: `PluginTerminalSocket` — OkHttp WebSocket to
   `/terminals/socket?id=&since=&ticket=` (mints a ws ticket), JSON `hello`/`output`(base64)/`exit`
   frames in, `input`/`resize` out, close-code reasons mapped.
+- `net/WorkspacePreviewClient.kt`: WebView relay for the host dev-server preview
+  (`workspace-preview`, `ANY /workspace/preview/{port}/{path}`). Loads a pseudo-origin
+  (`http://conduit-workspace-preview.local/`); `shouldInterceptRequest` forwards GET/HEAD for that
+  origin and `localhost/127.0.0.1:<port>` through the plugin proxy with auth and
+  `X-Conduit-Page-Headers`, maps `X-Conduit-Page-Status`/`X-Conduit-Page-Headers` back into the
+  `WebResourceResponse` (real Content-Type, redirects), and renders plugin refusals (502 unreachable,
+  403 terminals off/hosted, 504 timeout, 413/431) as a clear HTML error page. POST bodies are not
+  relayed (WebResourceRequest exposes none).
 - `ConduitViewModel.kt`: state + actions for all of the above (`openArtifacts`, artifacts paging by
   `before`, pins toggle, artifact open via `/api/fs/read-data-url` (images/html) or
-  `/api/fs/read-text` (text in a `<pre>` preview);  `openPages`, `openLivePage(id, v?)`, `togglePageMeta`, `deletePage`,
+  `/api/fs/read-text` (text in a `<pre>` preview); audio/video artifacts stream to the app cache
+  via `/api/fs/download` (no 16 MB cap) with `/api/media` and `/api/fs/read-data-url` fallbacks,
+  progress/error nested in `surfacesExtras: SurfacesExtrasUi`;  `openPages`, `openLivePage(id, v?)`, `togglePageMeta`, `deletePage`,
   `createPresentationDraft` (closes Pages, `newSession()`, sets `pendingDraft` to the slides prompt),
   and suspend `loadPageDataForBridge`/`savePageDataForBridge`/`removePageDataForBridge` used by the
   JS bridge and Data dialog; workspace root/mode, dir listing, file open in editor + save
@@ -299,7 +311,13 @@ the screen renders an "unavailable" line instead of crashing).
   busy/notice/error so the `ConduitUiState` ctor stays under the JVM slot cap; re-reads log/branches
   and the file list after tree-changing actions), review-changes; host
   terminal list/create/delete/rename, one active terminal with ANSI-stripped output buffer capped
-  at 64k chars, input + Ctrl-C; `ws*`/host-terminal state reset on disconnect).
+  at 64k chars, input + Ctrl-C, viewport `resize` frames, suspend terminal settings GET/POST for the
+  dialog (`loadTerminalSettingsForUi`/`setTerminalEnabledForUi`), `workspacePreviewClient()`;
+  `ws*`/host-terminal state reset on disconnect).
+- `ui/SurfacesExtras.kt`: `WorkspacePreviewRequestDialog` (port/path prompt, prefilled for .html),
+  `WorkspacePreviewDialog` (intercepting WebView), `ArtifactMediaDialog` (streaming download
+  progress/error + `VideoView`/`MediaPlayer` inline playback from the cached file),
+  `TerminalSettingsDialog` (GET/POST `/terminals/settings`, enable switch, supported/host note).
 - `ui/Surfaces.kt`: `ArtifactsScreen` (kind chips, search, paging, pin/unpin, pinned view, link
   copy, image viewer via root `ImageViewerDialog`), `PagesScreen` (list, versions expand,
   open/delete, per-page **Data** dialog: list GET `/pages/{id}/data`, edit/add/remove JSON keys and
@@ -307,7 +325,10 @@ the screen renders an "unavailable" line instead of crashing).
   field, entry menu, editor, git diff dialog, Git tab write actions: init when not a repo, toolbar
   Stage all/Unstage all/Commit/Pull/Push/Fetch, per-file Stage/Unstage/Discard, tap a local branch
   to switch; confirm dialogs for discard/switch, commit-message dialog, spinner/disabled while a
-  mutation runs, server detail shown verbatim), `PluginTerminalsScreen` (+ `PluginTerminalView`).
+  mutation runs, server detail shown verbatim; top-bar **Preview** + .html entry/editor **Open
+  preview** when `workspace-preview` exists), `PluginTerminalsScreen` (+ `PluginTerminalView`, settings
+  icon → `TerminalSettingsDialog`, `onSizeChanged` → socket resize) and root
+  `ArtifactMediaDialog` overlay in `ConduitApp.kt`.
 - `ui/ConduitApp.kt`: chats overflow entries Artifacts / Live Pages / Workspace / Host terminals
   (capability-gated, next to Files/Projects); root-level preview dialogs (`pagePreview` sandboxed
   WebView: no file/content access, no DOM storage, external http(s) navigation intercept → browser,
@@ -316,11 +337,8 @@ the screen renders an "unavailable" line instead of crashing).
   `pageId`/`readOnly` storage bridge injection, and **Present slides** for `slides-v1` pages
   (full-screen framed deck, no storage bridge, Done returns to the page; font size follows system
   scale at launch).
-- Not implemented (deferred): host dev-server preview (`workspace-preview`, `/workspace/preview/…`
-  — iOS has no client either; needs a WebView request interceptor + `X-Conduit-Page-Headers`);
-  artifact audio/video playback and `/api/fs/download` streaming >16 MB; `/api/media`
-  fallback for gateway-local media; terminal is plain ANSI-stripped text (no VT emulator, no
-  viewport resize, no enable/disable settings toggle in UI); `::conduit-board` line placement;
+- Not implemented (deferred): host preview relays GET/HEAD only (no POST/PUT bodies, no WebSocket
+  HMR); terminal is plain ANSI-stripped text (no VT emulator); `::conduit-board` line placement;
   Live Page bridge maps failed host writes to `unavailable` rather than separating 404 `gone` /
   413 `too_large` (client pre-checks key/256 KB); older-version read-only is inferred from
   `version < current` (a `::page` directive naming the current version is editable, unlike iOS's

@@ -110,6 +110,7 @@ import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.SessionUsage
 import app.hermesconduit.model.StreamEvent
 import app.hermesconduit.model.TerminalRow
+import app.hermesconduit.model.TerminalSettings
 import app.hermesconduit.model.VoiceChatCallRef
 import app.hermesconduit.model.VoiceHistoryRow
 import app.hermesconduit.model.VoiceSummary
@@ -152,6 +153,7 @@ import app.hermesconduit.net.LocalLiveSocket
 import app.hermesconduit.net.KanbanEventSocket
 import app.hermesconduit.net.KanbanWsSignal
 import app.hermesconduit.net.PluginTerminalSocket
+import app.hermesconduit.net.WorkspacePreviewClient
 import app.hermesconduit.net.ServerRequest
 import app.hermesconduit.ui.Appearance
 import android.net.Uri
@@ -227,6 +229,29 @@ data class WorkspaceGitOps(
     val action: String? = null,
     val notice: String? = null,
     val error: String? = null,
+)
+
+/**
+ * Artifact audio/video playback state: the authenticated streaming download into the app cache
+ * (``/api/fs/download`` first, then `/api/media` and `/api/fs/read-data-url` fallbacks) and the
+ * local file handed to VideoView/MediaPlayer. Nested so ConduitUiState stays under the JVM cap.
+ */
+data class ArtifactMediaUi(
+    val path: String,
+    val name: String,
+    val kind: String,
+    val mime: String,
+    val file: String? = null,
+    val loading: Boolean = true,
+    val progressBytes: Long = 0,
+    val totalBytes: Long? = null,
+    val error: String? = null,
+    val source: String? = null,
+)
+
+/** Surfaces extras nested state (cache-downloaded artifact media; keeps the ctor under 255 slots). */
+data class SurfacesExtrasUi(
+    val artifactMedia: ArtifactMediaUi? = null,
 )
 
 /** File open in the workspace editor; [mtime] is sent back as `expected_mtime` on save. */
@@ -738,6 +763,8 @@ data class ConduitUiState(
     val update: UpdateUiState = UpdateUiState(),
     // ---- Waiting + Settings extras (notifications, speech server, plugin self-update)
     val extrasPanels: ExtrasPanelsUi = ExtrasPanelsUi(),
+    // ---- Surfaces extras (artifact media playback; workspace preview/terminal settings stay UI-local)
+    val surfacesExtras: SurfacesExtrasUi = SurfacesExtrasUi(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -1064,6 +1091,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var selfUpdatePollJob: Job? = null
     private var terminalSocket: PluginTerminalSocket? = null
     private var terminalEnd: Int = 0
+    private var artifactMediaJob: Job? = null
     private var liveJob: Job? = null
     private var liveSid: String? = null
     private var historyRows = 0
@@ -1666,6 +1694,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 botsAdvanced = BotWorkSettingsUi(),
                 currentBotProfile = null, currentBotLabel = null,
                 rooms = RoomsUiState(),
+                surfacesExtras = SurfacesExtrasUi(),
             )
         }
     }
@@ -5338,7 +5367,17 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         loadArtifactPins()
     }
 
-    fun closeArtifacts() = _state.update { it.copy(showArtifacts = false, mediaDataUrl = null) }
+    fun closeArtifacts() {
+        artifactMediaJob?.cancel()
+        artifactMediaJob = null
+        _state.update {
+            it.copy(
+                showArtifacts = false,
+                mediaDataUrl = null,
+                surfacesExtras = it.surfacesExtras.copy(artifactMedia = null),
+            )
+        }
+    }
 
     fun setArtifactQuery(q: String) = _state.update { it.copy(artifactsQuery = q) }
 
@@ -5424,16 +5463,51 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openArtifact(item: ArtifactItem) = openArtifactPath(item.path, item.kind, item.name)
+    fun openArtifact(item: ArtifactItem) = openArtifactPath(item.path, item.kind, item.name, item.size)
 
-    fun openArtifactPath(path: String?, kind: String, name: String) {
+    private fun mediaKindFor(kind: String, name: String): String? {
+        if (kind == "audio") return "audio"
+        if (kind == "video") return "video"
+        val ext = name.lowercase().substringAfterLast('.', "")
+        return when (ext) {
+            "mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr" -> "audio"
+            "mp4", "m4v", "webm", "mkv", "mov", "avi", "ts", "m3u8" -> "video"
+            else -> null
+        }
+    }
+
+    private fun mimeForMedia(name: String, kind: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "wav" -> "audio/wav"
+        "ogg", "oga" -> "audio/ogg"
+        "opus" -> "audio/opus"
+        "flac" -> "audio/flac"
+        "amr" -> "audio/amr"
+        "mp4", "m4v" -> "video/mp4"
+        "webm" -> "video/webm"
+        "mkv" -> "video/x-matroska"
+        "mov" -> "video/quicktime"
+        "3gp" -> "video/3gpp"
+        "avi" -> "video/x-msvideo"
+        "ts" -> "video/mp2t"
+        "m3u8" -> "application/vnd.apple.mpegurl"
+        else -> if (kind == "audio") "audio/*" else "video/*"
+    }
+
+    fun openArtifactPath(path: String?, kind: String, name: String, size: Long? = null) {
         val api = api ?: return
         if (path.isNullOrBlank()) return
+        val mediaKind = mediaKindFor(kind, name)
+        if (mediaKind != null) {
+            openArtifactMedia(path, kind, name, size)
+            return
+        }
         val lower = name.lowercase()
         val imageLike = kind == "image" || lower.endsWith(".png") || lower.endsWith(".jpg") ||
             lower.endsWith(".jpeg") || lower.endsWith(".gif") || lower.endsWith(".webp") || lower.endsWith(".bmp")
         val htmlLike = kind == "page" || lower.endsWith(".html") || lower.endsWith(".htm")
-        val mediaLike = kind == "video" || kind == "audio"
         viewModelScope.launch {
             try {
                 when {
@@ -5442,9 +5516,6 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         val dataUrl = res?.str("dataUrl") ?: res?.str("data_url")
                         if (dataUrl != null) _state.update { it.copy(mediaDataUrl = dataUrl, error = null) }
                         else _state.update { it.copy(error = "Couldn't load image") }
-                    }
-                    mediaLike -> _state.update {
-                        it.copy(error = "Audio/video playback isn't supported here yet — the file is at $path")
                     }
                     htmlLike -> {
                         val res = api.get("/api/fs/read-data-url?path=" + Uri.encode(path), timeoutMs = 30_000)
@@ -5465,6 +5536,189 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message ?: "Couldn't open artifact") }
             }
+        }
+    }
+
+    /**
+     * Artifact audio/video playback: stream the authenticated file into the app cache via
+     * `/api/fs/download` (no 16 MB read-data-url cap, never held in memory), falling back to
+     * `/api/media?path=` (gateway-local media) and then `/api/fs/read-data-url?path=` for older
+     * hosts. The UI plays the cached local file with VideoView/MediaPlayer.
+     */
+    private fun openArtifactMedia(path: String, kind: String, name: String, expectedSize: Long?) {
+        val api = api ?: return
+        val mediaKind = mediaKindFor(kind, name) ?: kind
+        val mime = mimeForMedia(name, mediaKind)
+        val app = getApplication<Application>()
+        val dir = java.io.File(app.cacheDir, "artifact-media").apply { mkdirs() }
+        val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").take(80).ifBlank { "media" }
+        val target = java.io.File(dir, Integer.toHexString(path.hashCode()) + "_" + safeName)
+        artifactMediaJob?.cancel()
+        val cached = target.isFile && target.length() > 0 &&
+            (expectedSize == null || expectedSize <= 0 || target.length() == expectedSize)
+        if (cached) {
+            _state.update { st ->
+                st.copy(
+                    surfacesExtras = st.surfacesExtras.copy(
+                        artifactMedia = ArtifactMediaUi(
+                            path = path,
+                            name = name,
+                            kind = mediaKind,
+                            mime = mime,
+                            file = target.absolutePath,
+                            loading = false,
+                            progressBytes = target.length(),
+                            totalBytes = target.length(),
+                            source = "cache",
+                        ),
+                    ),
+                )
+            }
+            return
+        }
+        _state.update { st ->
+            st.copy(
+                surfacesExtras = st.surfacesExtras.copy(
+                    artifactMedia = ArtifactMediaUi(
+                        path = path,
+                        name = name,
+                        kind = mediaKind,
+                        mime = mime,
+                        loading = true,
+                        totalBytes = expectedSize,
+                    ),
+                ),
+            )
+        }
+        val token = path
+        fun update(fn: (ArtifactMediaUi) -> ArtifactMediaUi) {
+            _state.update { st ->
+                val cur = st.surfacesExtras.artifactMedia
+                if (cur == null || cur.path != token) {
+                    st
+                } else {
+                    st.copy(surfacesExtras = st.surfacesExtras.copy(artifactMedia = fn(cur)))
+                }
+            }
+        }
+        artifactMediaJob = viewModelScope.launch {
+            var lastErr: String? = null
+            var lastProgressAt = 0L
+            val streamErr = api.downloadToFile(
+                "/api/fs/download?path=" + Uri.encode(path),
+                target,
+                timeoutMs = 10 * 60_000,
+            ) { done, total ->
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastProgressAt >= 150 || (total != null && total > 0 && done >= total)) {
+                    lastProgressAt = now
+                    update { it.copy(progressBytes = done, totalBytes = total ?: it.totalBytes) }
+                }
+            }
+            if (streamErr == null && target.isFile && target.length() > 0) {
+                update {
+                    it.copy(
+                        file = target.absolutePath,
+                        loading = false,
+                        error = null,
+                        source = "download",
+                        totalBytes = target.length(),
+                        progressBytes = target.length(),
+                    )
+                }
+                return@launch
+            }
+            lastErr = streamErr
+
+            // Gateway-local media fallback: GET /api/media?path= -> {"data_url": "data:…;base64,…"}.
+            val mediaRes = try {
+                api.get("/api/media?path=" + Uri.encode(path), timeoutMs = 60_000)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            val mediaUrl = mediaRes?.str("data_url") ?: mediaRes?.str("dataUrl")
+            if (mediaUrl != null) {
+                val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    decodeDataUrlToFile(mediaUrl, target)
+                }
+                if (ok) {
+                    update {
+                        it.copy(
+                            file = target.absolutePath,
+                            loading = false,
+                            error = null,
+                            source = "media",
+                            totalBytes = target.length(),
+                            progressBytes = target.length(),
+                        )
+                    }
+                    return@launch
+                }
+            }
+
+            // Older-host fallback: /api/fs/read-data-url (16 MB cap).
+            val readRes = try {
+                api.get("/api/fs/read-data-url?path=" + Uri.encode(path), timeoutMs = 60_000)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+            val dataUrl = readRes?.str("dataUrl") ?: readRes?.str("data_url")
+            if (dataUrl != null) {
+                val ok = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    decodeDataUrlToFile(dataUrl, target)
+                }
+                if (ok) {
+                    update {
+                        it.copy(
+                            file = target.absolutePath,
+                            loading = false,
+                            error = null,
+                            source = "data-url",
+                            totalBytes = target.length(),
+                            progressBytes = target.length(),
+                        )
+                    }
+                    return@launch
+                }
+            }
+            update { it.copy(loading = false, error = lastErr ?: "Couldn't load " + name) }
+        }
+    }
+
+    private fun decodeDataUrlToFile(dataUrl: String, dest: java.io.File): Boolean {
+        val comma = dataUrl.indexOf(',')
+        if (!dataUrl.startsWith("data:") || comma < 0) return false
+        val meta = dataUrl.substring(5, comma)
+        val payload = dataUrl.substring(comma + 1)
+        return try {
+            val bytes = if (meta.contains("base64")) {
+                android.util.Base64.decode(payload, android.util.Base64.DEFAULT)
+            } else {
+                java.net.URLDecoder.decode(payload, "UTF-8").toByteArray(Charsets.UTF_8)
+            }
+            dest.parentFile?.mkdirs()
+            val part = java.io.File(dest.parentFile, dest.name + ".part")
+            part.writeBytes(bytes)
+            if (dest.exists()) dest.delete()
+            if (!part.renameTo(dest)) {
+                part.copyTo(dest, overwrite = true)
+                part.delete()
+            }
+            dest.isFile && dest.length() > 0
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun closeArtifactMedia() {
+        artifactMediaJob?.cancel()
+        artifactMediaJob = null
+        _state.update { st ->
+            st.copy(surfacesExtras = st.surfacesExtras.copy(artifactMedia = null))
         }
     }
 
@@ -6032,6 +6286,30 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // -------------------------------------------------- host terminals (§5.8)
+
+    /** Client for the workspace preview WebView relay; null while disconnected. */
+    fun workspacePreviewClient(): WorkspacePreviewClient? = api?.let { WorkspacePreviewClient(it) }
+
+    /** GET /terminals/settings for the terminal settings dialog (null when unavailable). */
+    suspend fun loadTerminalSettingsForUi(): TerminalSettings? = surfaces?.terminalSettings()
+
+    /**
+     * POST /terminals/settings {enabled}. Turning off closes the open terminal view and ends the
+     * viewer's list because the host closes every shell; both refresh the list afterwards.
+     */
+    suspend fun setTerminalEnabledForUi(enabled: Boolean): Boolean? {
+        val s = surfaces ?: return null
+        val res = s.setTerminalSettings(enabled) ?: return null
+        if (!enabled) closePluginTerminal()
+        _state.update { it.copy(pluginTerminalEnabled = res) }
+        loadPluginTerminals()
+        return res
+    }
+
+    /** WS `{type:"resize", cols, rows}` (documented in terminals.py socket frames). */
+    fun resizePluginTerminal(cols: Int, rows: Int) {
+        terminalSocket?.sendResize(cols.coerceIn(2, 500), rows.coerceIn(2, 200))
+    }
 
     fun openPluginTerminals() {
         _state.update { it.copy(showPluginTerminals = true) }
