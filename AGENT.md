@@ -393,8 +393,9 @@ Contract: `docs/CONTRACT_VOICE.md` §3.5 (Local Live), §6 (relay), §7 (Android
   list_jobs / cancel_job aren't wired on Android yet); the spoken/visual splitter (what's written to
   be seen stays out of what's spoken) and `conduit.tool.result {speak}` late updates;
   `answers_alone` is the host's `voice.speech_server.drive_turns` switch, so Android only surfaces
-  the status flag (no socket parameter exists to toggle it); voice history (`/voice/*`); the host's
-  `answers_alone` fallback copy. The mic/playback path is exercised only by a short on-device
+  the status flag (no socket parameter exists to toggle it); the host's
+  `answers_alone` fallback copy. Voice history lives on its own screen now (`ui/VoiceHistory.kt`,
+  see the Voice history section below). The mic/playback path is exercised only by a short on-device
   start/stop handshake (call reached Listening and the greeting round-tripped) — no long-running
   audio soak.
 
@@ -1326,3 +1327,61 @@ clarify / 1003 reply):
   no `POST /self/gateway-work/restart-now` or `/self/restart` UI; no managed-host "update with
   host" explanatory branch beyond the "managed by the host" version suffix; Waiting screen reply
   feed is display-only (no `after` cursor notification sweep).
+
+## Voice history (Extra #A4, Android)
+
+- **Entry**: `ui/ConduitApp.kt:VoiceScreen` — a "Voice history" card (Open Voice history button) and
+  top-bar **History** action, both gated on the `voice-sessions` capability. Router:
+  `state.voice.history.show -> VoiceHistoryScreen` before `state.voice.show`; `MainActivity`
+  close/back handles history (detail → list → Voice).
+- **Models** (`model/VoiceHistory.kt`): `VoiceSessionTag` (kind `call|classic|job`, engine, archived,
+  parent_id/parent_title), `VoiceChatCallRef` (call_id, chat_id, engine, started_at, ended_at),
+  `parseVoiceTags` (`GET /voice/tags` `tags{}` + `chat_calls[]`), `VoiceSummary`/`parseVoiceSummary`
+  (`GET /voice/summary`), `VoiceSessionMeta`/`parseVoiceSessionMetas` (Hermes
+  `GET /api/sessions?archived=include&order=recent&limit=100`), `mergeVoiceHistory` (joins host tags
+  with session rows → `VoiceHistoryRow`), `VoiceTranscriptLine` + `parseVoiceTranscriptRows` /
+  `parseVoiceTranscript` (history-page / `/messages` rows).
+- **Net** (`net/ConduitExtras.kt`): `voiceTags()` (cap `voice-tags`), `voiceSummary(sessionId)`
+  (cap `voice-summary`), `voiceArchive(sessionId)` (`POST /voice/archive`, cap `voice-sessions`).
+  Session metadata, transcript fallback and delete use Hermes REST directly (`GET /api/sessions`,
+  `GET /api/sessions/{id}/messages`, `DELETE /api/sessions/{id}`).
+- **State** (`ConduitViewModel.kt`): nested `VoiceHistoryUi` under `VoiceUi.history` (tab, kind
+  filter, rows, chatCalls, detailRow/detailLines/summary/detailLoading, busyId, confirmDelete).
+  `ConduitUiState` gained no params; `javap` still measures primary ctor 209 params (218 JVM slots
+  incl. default masks, ≤255). Routers: `openVoiceHistory`, `closeVoiceHistory`,
+  `openVoiceHistoryDetail`, `closeVoiceHistoryDetail`, `setVoiceHistoryTab/Filter`,
+  `loadVoiceHistory(silent)`, `askDeleteVoiceHistory`/`cancelDeleteVoiceHistory`/
+  `deleteVoiceHistoryRow`, `archiveVoiceHistoryRow`, `openVoiceHistorySession`,
+  `openVoiceHistoryChat`.
+- **UI** (`ui/VoiceHistory.kt:VoiceHistoryScreen`):
+  - List: **Sessions** / **Chat calls** chips (Chat calls shown when `voice-chat-calls` cap and the
+    host lists any), kind filter chips All/Calls/Classic/Jobs with counts; rows show kind badge,
+    engine, title, date (`last_active`), message count, preview, Archived flag, parent title
+    ("from …"); clean empty state ("No voice history yet" with copy) and filtered-empty state.
+    Chat-call rows show chat title, engine, started date + duration and open the chat
+    (`openSession`).
+  - Detail: header (kind/engine/archived/date/message count/parent), actions **Open as chat**,
+    **Archive** (only `kind == "classic"` and not archived → `POST /voice/archive`), **Delete**
+    (confirm dialog → `DELETE /api/sessions/{id}`, removes row and reloads); **Summary** card at
+    the top from `GET /voice/summary?session_id=` (loading / text + covers / "No summary saved
+    for this call yet."); **Transcript** from `POST /sessions/history-page` (`order=oldest`,
+    limit 500, cap `history-page`) with `GET /api/sessions/{id}/messages` fallback; You/Hermes
+    bubbles with timestamps; refresh re-reads list or detail.
+- **Verified on `adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp`**: build green, install -r,
+  launch, no FATAL in logcat. Host has no voice history (`conduit.voice.chat_call_index` is `[]`),
+  so the live check showed the clean empty state on the Voice history screen: "No voice history
+  yet / Saved live calls and Classic voice chats from your Hermes host show up here, with their
+  transcripts." Entry via open chat → Voice mic → "Open Voice history"; screenshot
+  `~/.hermes/cache/scratch/voice_history.png`.
+- **Deferrals**: host has no voice history, so populated list/detail, filter chips, chat-calls tab,
+  summary card text, transcript bubbles, archive and delete were not exercised live (read-only
+  host; no test data written). The plugin has no voice-history list route: the list is built from
+  `GET /voice/tags` joined with Hermes' `GET /api/sessions?archived=include&limit=100`, so tagged
+  rows older than that 100-row page don't appear (a tag whose session is gone/deleted is skipped
+  too); chat-call transcripts aren't shown in-app (chat-calls list opens the chat; the per-chat
+  `GET /voice/chat-calls?chat_id=&call_id=` turns route isn't used); no tag editing UI
+  (`POST /voice/tags` only accepts kind classic|job for marking a chat, no free-form labels) and
+  no summary writing (`POST /voice/summary` needs client-side text+covers; no summarizer on
+  Android); no unarchive/restore of archived live calls (only classic archive via
+  `/voice/archive`); no chat-call detail screen or pagination; no polling on the history screen
+  (manual Refresh).

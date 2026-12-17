@@ -267,6 +267,10 @@ class MainActivity : FragmentActivity() {
             s.rooms.showRooms -> { vm.closeRooms(); true }
             s.botOverviewName != null -> { vm.closeBotOverview(); true }
             s.showBots -> { vm.closeBots(); true }
+            s.voice.history.show -> {
+                if (s.voice.history.detailRow != null) vm.closeVoiceHistoryDetail() else vm.closeVoiceHistory()
+                true
+            }
             s.voice.show -> { vm.closeVoice(); true }
             s.showProjects -> { vm.closeProjects(); true }
             s.current != null -> { vm.closeSession(); true }

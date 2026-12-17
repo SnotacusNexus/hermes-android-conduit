@@ -110,6 +110,14 @@ import app.hermesconduit.model.SessionRow
 import app.hermesconduit.model.SessionUsage
 import app.hermesconduit.model.StreamEvent
 import app.hermesconduit.model.TerminalRow
+import app.hermesconduit.model.VoiceChatCallRef
+import app.hermesconduit.model.VoiceHistoryRow
+import app.hermesconduit.model.VoiceSummary
+import app.hermesconduit.model.VoiceTranscriptLine
+import app.hermesconduit.model.mergeVoiceHistory
+import app.hermesconduit.model.parseVoiceSessionMetas
+import app.hermesconduit.model.parseVoiceTranscript
+import app.hermesconduit.model.parseVoiceTranscriptRows
 import app.hermesconduit.model.WorkspaceEntry
 import app.hermesconduit.model.WorkspaceSearchResult
 import app.hermesconduit.model.boardForTool
@@ -326,6 +334,30 @@ data class KanbanExtraUi(
     val notice: String? = null,
 )
 
+/** Voice history screen state (voice_calls.py: /voice/tags, /voice/summary, /voice/archive). */
+data class VoiceHistoryUi(
+    val show: Boolean = false,
+    /** "sessions" (tagged saved calls/voice chats) or "chat_calls" (calls kept with chats). */
+    val tab: String = "sessions",
+    /** Kind filter chip: "all" | "call" | "classic" | "job". */
+    val filter: String = "all",
+    val loading: Boolean = false,
+    val error: String? = null,
+    val notice: String? = null,
+    val rows: List<VoiceHistoryRow> = emptyList(),
+    val chatCalls: List<VoiceChatCallRef> = emptyList(),
+    val loaded: Boolean = false,
+    /** Row open in the detail view (null = list). */
+    val detailRow: VoiceHistoryRow? = null,
+    val detailLines: List<VoiceTranscriptLine>? = null,
+    val detailLoading: Boolean = false,
+    val detailError: String? = null,
+    val summary: VoiceSummary? = null,
+    val summaryLoading: Boolean = false,
+    val busyId: String? = null,
+    val confirmDelete: VoiceHistoryRow? = null,
+)
+
 /** Classic Voice screen state, including the `?mode=speak` speech-server read-aloud path. */
 data class VoiceUi(
     val show: Boolean = false,
@@ -339,6 +371,8 @@ data class VoiceUi(
     val speakActive: Boolean = false,
     val speakSpeaking: Boolean = false,
     val speakError: String? = null,
+    /** Voice history sub-screen (nested so ConduitUiState stays under the JVM ctor slot cap). */
+    val history: VoiceHistoryUi = VoiceHistoryUi(),
 )
 
 /**
@@ -2593,6 +2627,280 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update {
             it.copy(voice = it.voice.copy(speakActive = false, speakSpeaking = false, speakError = message))
         }
+    }
+
+    // ------------------------------------------------------------ voice history
+    // voice_calls.py: GET /voice/tags (labels + chat calls), GET /voice/summary?session_id=,
+    // POST /voice/archive {session_id}. The tagged rows are ordinary Hermes sessions: metadata from
+    // GET /api/sessions?archived=include, transcript from /sessions/history-page (Hermes messages
+    // route as fallback), delete via DELETE /api/sessions/{id} (with confirm).
+
+    private fun voiceHistoryCapable(): Boolean = extras?.has("voice-sessions") == true
+
+    fun openVoiceHistory() {
+        _state.update { st ->
+            val ex = extras
+            val h = if (ex == null || !ex.has("voice-sessions")) {
+                VoiceHistoryUi(
+                    show = true, loaded = true,
+                    error = if (ex?.available != true) "The conduit_push plugin is not available on this dashboard."
+                    else "Update the Conduit plugin on your Hermes host to use voice history.",
+                )
+            } else {
+                st.voice.history.copy(
+                    show = true, error = null, notice = null, detailRow = null, detailLines = null,
+                    detailError = null, detailLoading = false, summary = null, summaryLoading = false,
+                    confirmDelete = null,
+                )
+            }
+            st.copy(voice = st.voice.copy(history = h))
+        }
+        if (voiceHistoryCapable()) loadVoiceHistory()
+    }
+
+    fun closeVoiceHistory() {
+        _state.update { st ->
+            st.copy(voice = st.voice.copy(history = VoiceHistoryUi(tab = st.voice.history.tab, filter = st.voice.history.filter)))
+        }
+    }
+
+    fun closeVoiceHistoryDetail() {
+        _state.update { st ->
+            val h = st.voice.history
+            st.copy(voice = st.voice.copy(history = h.copy(
+                detailRow = null, detailLines = null, detailError = null, detailLoading = false,
+                summary = null, summaryLoading = false, confirmDelete = null,
+            )))
+        }
+    }
+
+    fun setVoiceHistoryTab(tab: String) {
+        _state.update { it.copy(voice = it.voice.copy(history = it.voice.history.copy(tab = tab, notice = null))) }
+    }
+
+    fun setVoiceHistoryFilter(filter: String) {
+        _state.update { it.copy(voice = it.voice.copy(history = it.voice.history.copy(filter = filter, notice = null))) }
+    }
+
+    fun loadVoiceHistory(silent: Boolean = false) {
+        val ex = extras ?: return
+        val api0 = api ?: return
+        if (!ex.has("voice-tags")) {
+            _state.update { st ->
+                val h = st.voice.history
+                st.copy(voice = st.voice.copy(history = h.copy(
+                    loading = false, loaded = true,
+                    error = "This host doesn't list voice history (voice-tags is missing). Update the Conduit plugin.",
+                )))
+            }
+            return
+        }
+        viewModelScope.launch {
+            if (!silent) {
+                _state.update { it.copy(voice = it.voice.copy(history = it.voice.history.copy(loading = true, error = null))) }
+            }
+            val res = ex.voiceTags()
+            val answer = res.value
+            if (answer == null) {
+                _state.update { st ->
+                    val h = st.voice.history
+                    st.copy(voice = st.voice.copy(history = h.copy(
+                        loading = false, loaded = true,
+                        error = res.error ?: "Couldn't read voice history from this host.",
+                    )))
+                }
+                return@launch
+            }
+            // Session rows carry titles/dates/previews; archived rows are hidden from session.list,
+            // so read them through Hermes' own list route with archived=include.
+            var metaError: String? = null
+            val metas = try {
+                parseVoiceSessionMetas(api0.get("/api/sessions?archived=include&order=recent&limit=100", timeoutMs = 20_000))
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: app.hermesconduit.net.ApiException) {
+                metaError = "Couldn't read the host's sessions: " + app.hermesconduit.net.apiErrorDetail(e)
+                emptyList()
+            } catch (e: Exception) {
+                metaError = "Couldn't read the host's sessions: " + (e.message ?: "request failed")
+                emptyList()
+            }
+            val rows = mergeVoiceHistory(answer.tags, metas)
+            val titles = metas.associate { it.id to it.title.ifBlank { "Untitled chat" } }
+            val calls = answer.chatCalls.map { c ->
+                c.copy(chatTitle = titles[c.chatId] ?: c.chatTitle)
+            }
+            _state.update { st ->
+                val h = st.voice.history
+                val open = h.detailRow
+                val refreshed = if (open != null) rows.firstOrNull { it.sessionId == open.sessionId } ?: open else null
+                st.copy(voice = st.voice.copy(history = h.copy(
+                    loading = false, loaded = true, error = metaError,
+                    rows = rows, chatCalls = calls, detailRow = refreshed,
+                )))
+            }
+        }
+    }
+
+    fun openVoiceHistoryDetail(row: VoiceHistoryRow) {
+        val ex = extras ?: return
+        val api0 = api ?: return
+        _state.update { st ->
+            val h = st.voice.history
+            st.copy(voice = st.voice.copy(history = h.copy(
+                detailRow = row, detailLines = null, detailLoading = true, detailError = null,
+                summary = null, summaryLoading = ex.has("voice-summary"), notice = null, error = null,
+                confirmDelete = null,
+            )))
+        }
+        viewModelScope.launch {
+            val lines: List<VoiceTranscriptLine>? = try {
+                if (ex.has("history-page")) {
+                    ex.historyPage(row.sessionId, 500, 0, order = "oldest")?.rows?.let(::parseVoiceTranscriptRows)
+                } else {
+                    parseVoiceTranscript(
+                        api0.get(
+                            "/api/sessions/" + Uri.encode(row.sessionId) + "/messages?limit=500&order=oldest",
+                            timeoutMs = 25_000,
+                        ),
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                null
+            }
+            _state.update { st ->
+                val h = st.voice.history
+                if (h.detailRow?.sessionId != row.sessionId) st
+                else st.copy(voice = st.voice.copy(history = h.copy(
+                    detailLoading = false, detailLines = lines,
+                    detailError = if (lines == null) "Couldn't read this call's transcript from the host." else null,
+                )))
+            }
+        }
+        if (ex.has("voice-summary")) {
+            viewModelScope.launch {
+                val res = ex.voiceSummary(row.sessionId)
+                _state.update { st ->
+                    val h = st.voice.history
+                    if (h.detailRow?.sessionId != row.sessionId) st
+                    else st.copy(voice = st.voice.copy(history = h.copy(summaryLoading = false, summary = res.value)))
+                }
+            }
+        }
+    }
+
+    fun askDeleteVoiceHistory(row: VoiceHistoryRow) {
+        _state.update { it.copy(voice = it.voice.copy(history = it.voice.history.copy(confirmDelete = row))) }
+    }
+
+    fun cancelDeleteVoiceHistory() {
+        _state.update { it.copy(voice = it.voice.copy(history = it.voice.history.copy(confirmDelete = null))) }
+    }
+
+    /** Delete a tagged voice session through Hermes' REST route (archived rows included). */
+    fun deleteVoiceHistoryRow(row: VoiceHistoryRow) {
+        val api0 = api ?: return
+        if (_state.value.voice.history.busyId != null) return
+        _state.update { st ->
+            val h = st.voice.history
+            st.copy(voice = st.voice.copy(history = h.copy(
+                busyId = row.sessionId, confirmDelete = null, error = null, notice = null,
+            )))
+        }
+        viewModelScope.launch {
+            try {
+                api0.delete("/api/sessions/" + Uri.encode(row.sessionId), timeoutMs = 20_000)
+                _state.update { st ->
+                    val h = st.voice.history
+                    val wasOpen = h.detailRow?.sessionId == row.sessionId
+                    st.copy(
+                        sessions = st.sessions.filterNot { it.id == row.sessionId },
+                        current = if (st.current?.id == row.sessionId) null else st.current,
+                        voice = st.voice.copy(history = h.copy(
+                            busyId = null,
+                            rows = h.rows.filterNot { it.sessionId == row.sessionId },
+                            detailRow = if (wasOpen) null else h.detailRow,
+                            detailLines = if (wasOpen) null else h.detailLines,
+                            summary = if (wasOpen) null else h.summary,
+                            confirmDelete = null,
+                            notice = "Deleted.",
+                        )),
+                    )
+                }
+                loadVoiceHistory(silent = true)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: app.hermesconduit.net.ApiException) {
+                _state.update { st ->
+                    val h = st.voice.history
+                    st.copy(voice = st.voice.copy(history = h.copy(
+                        busyId = null, error = "Delete failed: " + app.hermesconduit.net.apiErrorDetail(e),
+                    )))
+                }
+            } catch (e: Exception) {
+                _state.update { st ->
+                    val h = st.voice.history
+                    st.copy(voice = st.voice.copy(history = h.copy(
+                        busyId = null, error = "Delete failed: " + (e.message ?: "request failed"),
+                    )))
+                }
+            }
+        }
+    }
+
+    /** `POST /voice/archive` — archives a Classic voice chat the host still lists (pinned/archived: unchanged). */
+    fun archiveVoiceHistoryRow(row: VoiceHistoryRow) {
+        val ex = extras ?: return
+        if (_state.value.voice.history.busyId != null) return
+        _state.update { st ->
+            val h = st.voice.history
+            st.copy(voice = st.voice.copy(history = h.copy(busyId = row.sessionId, error = null, notice = null)))
+        }
+        viewModelScope.launch {
+            val res = ex.voiceArchive(row.sessionId)
+            _state.update { st ->
+                val h = st.voice.history
+                val archived = res.value == true
+                val updated = if (archived && h.detailRow?.sessionId == row.sessionId) {
+                    h.copy(rows = h.rows.map { if (it.sessionId == row.sessionId) it.copy(archived = true) else it },
+                        detailRow = h.detailRow?.let { d -> if (d.sessionId == row.sessionId) d.copy(archived = true) else d })
+                } else h
+                st.copy(voice = st.voice.copy(history = updated.copy(
+                    busyId = null,
+                    error = res.error,
+                    notice = when {
+                        res.error != null -> null
+                        archived -> "Archived."
+                        else -> "Nothing changed — the chat is pinned or already archived."
+                    },
+                )))
+            }
+            if (res.error == null) loadVoiceHistory(silent = true)
+        }
+    }
+
+    /** Open a tagged voice session as an ordinary chat (closes Voice history + Voice screen). */
+    fun openVoiceHistorySession(row: VoiceHistoryRow) {
+        val id = row.sessionId.trim()
+        if (id.isEmpty()) return
+        closeVoiceHistory()
+        _state.update { it.copy(voice = it.voice.copy(show = false)) }
+        val st = _state.value
+        val existing = st.sessions.firstOrNull { it.id == id }
+        openSession(existing ?: SessionRow(id = id, title = row.title.ifBlank { "Voice call" }))
+    }
+
+    /** Open the chat a chat call belongs to (closes Voice history + Voice screen). */
+    fun openVoiceHistoryChat(chatId: String, title: String = "") {
+        val id = chatId.trim()
+        if (id.isEmpty()) return
+        closeVoiceHistory()
+        _state.update { it.copy(voice = it.voice.copy(show = false)) }
+        val st = _state.value
+        val existing = st.sessions.firstOrNull { it.id == id }
+        openSession(existing ?: SessionRow(id = id, title = title.ifBlank { "Chat" }))
     }
 
     // -------------------------------------------------------------- local live

@@ -49,6 +49,8 @@ import app.hermesconduit.model.SelfUpdateStatus
 import app.hermesconduit.model.SpeechPreset
 import app.hermesconduit.model.SpeechServerStatus
 import app.hermesconduit.model.SpeechTestResult
+import app.hermesconduit.model.VoiceSummary
+import app.hermesconduit.model.VoiceTagsAnswer
 import app.hermesconduit.model.WaitingListing
 import app.hermesconduit.model.parseCronNotifications
 import app.hermesconduit.model.parseQuietTurn
@@ -58,6 +60,8 @@ import app.hermesconduit.model.parseSelfUpdateStatus
 import app.hermesconduit.model.parseSpeechPresets
 import app.hermesconduit.model.parseSpeechServerStatus
 import app.hermesconduit.model.parseSpeechTest
+import app.hermesconduit.model.parseVoiceSummary
+import app.hermesconduit.model.parseVoiceTags
 import app.hermesconduit.model.parseWaitingListing
 import app.hermesconduit.model.parseTicks
 import app.hermesconduit.model.arr
@@ -897,6 +901,27 @@ class ConduitExtras(private val api: HermesApi) {
     suspend fun startSelfUpdate(): FeedOp<SelfUpdateJob> = extrasOp("self-update") {
         val res = api.post(path("self/update"), buildJsonObject {}, timeoutMs = 30_000) ?: return@extrasOp null
         parseSelfUpdateJob(res.obj("job"))
+    }
+
+    // ------------------------------------------------ voice history (voice_calls.py)
+
+    /** `GET /voice/tags` — voice labels keyed by session id + calls kept with chats. */
+    suspend fun voiceTags(): FeedOp<VoiceTagsAnswer> = extrasOp("voice-tags") {
+        parseVoiceTags(api.get(path("voice/tags"), timeoutMs = 15_000))
+    }
+
+    /** `GET /voice/summary?session_id=` — stored call summary (`available` false when none). */
+    suspend fun voiceSummary(sessionId: String): FeedOp<VoiceSummary> = extrasOp("voice-summary") {
+        if (sessionId.isBlank()) return@extrasOp null
+        parseVoiceSummary(api.get(path("voice/summary") + "?" + sid(sessionId), timeoutMs = 12_000))
+    }
+
+    /** `POST /voice/archive {session_id}` — archives a Classic voice chat; true when the host archived it. */
+    suspend fun voiceArchive(sessionId: String): FeedOp<Boolean> = extrasOp("voice-sessions") {
+        if (sessionId.isBlank()) return@extrasOp null
+        val res = api.post(path("voice/archive"), buildJsonObject { put("session_id", sessionId) }, timeoutMs = 15_000)
+            ?: return@extrasOp null
+        res.bool("archived") == true
     }
 
     private companion object {

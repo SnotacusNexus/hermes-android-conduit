@@ -234,6 +234,7 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
                 state.rooms.showRooms -> RoomsScreen(state, vm)
                 state.botOverviewName != null -> BotOverviewScreen(state, vm)
                 state.showBots -> BotsScreen(state, vm)
+                state.voice.history.show -> VoiceHistoryScreen(state, vm)
                 state.voice.show -> VoiceScreen(state, vm)
                 state.showSettings -> SettingsScreen(state, vm)
                 state.showProjects -> ProjectsScreen(state, vm)
@@ -2387,6 +2388,9 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 },
                 actions = {
+                    if ("voice-sessions" in state.capabilities) {
+                        TextButton(onClick = { vm.openVoiceHistory() }) { Text("History") }
+                    }
                     IconButton(onClick = { vm.loadVoiceStatus() }) {
                         Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
                     }
@@ -2397,6 +2401,24 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
         Column(Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            if ("voice-sessions" in state.capabilities) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+                ) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text("Voice history", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Past calls and voice chats saved on your Hermes host: transcripts, summaries and tags.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(onClick = { vm.openVoiceHistory() }) { Text("Open Voice history") }
+                    }
+                }
             }
             if ("local-live" in state.capabilities) {
                 Surface(
