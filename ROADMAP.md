@@ -77,7 +77,8 @@ Checked boxes are in the code today.
 - [x] Home-screen widget (Hermes Conduit tile: New chat button + open-app; AppWidgetProvider `HermesWidgetProvider`)
 - [x] Widget shows the last chat title (`last_title` pref, refreshed on open/title change)
 - [x] Local notifications while backgrounded (approval / clarify / reply ready via POST_NOTIFICATIONS channel; cleared on foreground)
-- [ ] Push relay / quick reply
+- [x] Notification quick reply (RemoteInput → ReplyReceiver → sends into the open chat when the socket is alive; falls back to share text)
+- [ ] Push relay / reliable background delivery (the socket dies in background after ~1 min: "Broken pipe" → needs a foreground service)
 - [x] Share sheet intent (ACTION_SEND text/plain → new chat with the text in the composer)
 - [x] App shortcuts (long-press launcher: New chat, Ask Hermes → new chat via intent actions)
 - [ ] Foreground service for live calls

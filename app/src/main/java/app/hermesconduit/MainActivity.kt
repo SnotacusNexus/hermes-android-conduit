@@ -52,6 +52,11 @@ class MainActivity : ComponentActivity() {
                 return
             }
         }
+        if (intent.action == ReplyReceiver.ACTION_REPLY_TEXT) {
+            val reply = intent.getStringExtra(ReplyReceiver.EXTRA_REPLY_TEXT)
+            if (!reply.isNullOrBlank()) vm.onQuickReply(reply)
+            return
+        }
         if (intent.action != Intent.ACTION_SEND) return
         val type = intent.type ?: return
         if (!type.startsWith("text/")) return

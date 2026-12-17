@@ -210,7 +210,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     )
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
 
+    override fun onCleared() {
+        if (instance === this) instance = null
+        super.onCleared()
+    }
+
     init {
+        instance = this
         // Creds are saved: go straight back in on launch.
         if (_state.value.baseUrl.isNotBlank() &&
             (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank())
@@ -230,6 +236,16 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 !_state.value.connecting
             ) connect()
         }
+    }
+
+    /** Quick reply from the reply notification: send straight into the open chat. */
+    fun onQuickReply(text: String): Boolean {
+        if (rpc != null && _state.value.connected && _state.value.current != null) {
+            sendPrompt(text)
+            return true
+        }
+        onShareText(text)
+        return false
     }
 
     fun onShareText(text: String) {
@@ -922,14 +938,28 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             ctx, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val n = NotificationCompat.Builder(ctx, NOTIFY_CHANNEL)
+        val builder = NotificationCompat.Builder(ctx, NOTIFY_CHANNEL)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(title)
             .setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(body))
             .setContentIntent(pi)
             .setAutoCancel(true)
-            .build()
+        if (id == 1003) {
+            val remoteInput = androidx.core.app.RemoteInput.Builder(ReplyReceiver.KEY_REPLY)
+                .setLabel("Reply to Hermes")
+                .build()
+            val replyIntent = Intent(ctx, ReplyReceiver::class.java).setAction(ReplyReceiver.ACTION_REPLY)
+            val replyPi = PendingIntent.getBroadcast(
+                ctx, 10, replyIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+            )
+            val action = NotificationCompat.Action.Builder(android.R.drawable.ic_menu_send, "Reply", replyPi)
+                .addRemoteInput(remoteInput)
+                .build()
+            builder.addAction(action)
+        }
+        val n = builder.build()
         try {
             NotificationManagerCompat.from(ctx).notify(id, n)
         } catch (_: Exception) {
@@ -1688,5 +1718,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     companion object {
         private const val NOTIFY_CHANNEL = "hermes_events"
+
+        /** The live VM for this process, so a notification broadcast can send without an Activity. */
+        @Volatile
+        var instance: ConduitViewModel? = null
+            private set
     }
 }

@@ -142,6 +142,9 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
   (used by `::preview{file="…"}` WebView); `GET /api/fs/default-cwd` → `{cwd, branch}`; `GET /api/fs/list?path=`
   → `{entries:[{name,path,isDirectory}]}`; `GET /api/fs/read-text?path=` → `{text,binary,truncated,…}`;
   `POST /api/fs/write-text {path, content}` → `{ok:true,byteSize}`. Files browser/editor screens use these.
+- Quick reply: RemoteInput "Reply" → `ReplyReceiver` (broadcast) → `ConduitViewModel.instance.onQuickReply()` directly (a
+  background activity start is blocked by BAL: "Indirect notification activity start (trampoline) blocked"). Only works while
+  the socket is alive — the WS dies in background after ~1 min ("Broken pipe"), so reliable delivery needs a foreground service.
 - Local notifications (no push relay needed while the socket lives): MainActivity onStart/onStop → vm.setInForeground;
   approval/clarify server requests and message.complete while backgrounded post to channel `hermes_events`
   (ids 1001/1002/1003); returning to foreground cancels them. POST_NOTIFICATIONS requested on API 33+.

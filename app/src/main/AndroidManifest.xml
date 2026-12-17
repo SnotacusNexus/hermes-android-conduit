@@ -32,6 +32,10 @@
         </activity>
 
         <receiver
+            android:name=".ReplyReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".HermesWidgetProvider"
             android:exported="false">
             <intent-filter>
