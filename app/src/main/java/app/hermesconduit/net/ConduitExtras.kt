@@ -42,6 +42,23 @@ import app.hermesconduit.model.parsePredictions
 import app.hermesconduit.model.parseReplySpeeds
 import app.hermesconduit.model.parseReviewRound
 import app.hermesconduit.model.parseSessionUsage
+import app.hermesconduit.model.CronNotifications
+import app.hermesconduit.model.QuietTurnInfo
+import app.hermesconduit.model.SelfUpdateJob
+import app.hermesconduit.model.SelfUpdateStatus
+import app.hermesconduit.model.SpeechPreset
+import app.hermesconduit.model.SpeechServerStatus
+import app.hermesconduit.model.SpeechTestResult
+import app.hermesconduit.model.WaitingListing
+import app.hermesconduit.model.parseCronNotifications
+import app.hermesconduit.model.parseQuietTurn
+import app.hermesconduit.model.parseReplySources
+import app.hermesconduit.model.parseSelfUpdateJob
+import app.hermesconduit.model.parseSelfUpdateStatus
+import app.hermesconduit.model.parseSpeechPresets
+import app.hermesconduit.model.parseSpeechServerStatus
+import app.hermesconduit.model.parseSpeechTest
+import app.hermesconduit.model.parseWaitingListing
 import app.hermesconduit.model.parseTicks
 import app.hermesconduit.model.arr
 import app.hermesconduit.model.int
@@ -85,6 +102,12 @@ class ConduitExtras(private val api: HermesApi) {
         private set
     @Volatile var version: String = ""
         private set
+    @Volatile var loadedVersion: String = ""
+        private set
+    @Volatile var restartNeeded: Boolean = false
+        private set
+    @Volatile var managed: Boolean = false
+        private set
     @Volatile var capabilities: Set<String> = emptySet()
         private set
 
@@ -110,6 +133,9 @@ class ConduitExtras(private val api: HermesApi) {
         if (res == null) return capabilities
         available = true
         version = res.str("version") ?: ""
+        loadedVersion = res.str("loaded_version") ?: version
+        restartNeeded = res.bool("restart_needed") == true
+        managed = res.bool("managed") == true
         val caps = res.arr("capabilities")?.mapNotNull { el ->
             (el as? JsonPrimitive)?.takeIf { it.isString }?.content
         }?.toSet() ?: emptySet()
@@ -720,6 +746,157 @@ class ConduitExtras(private val api: HermesApi) {
         } catch (e: Exception) {
             FeedOp(null, e.message ?: "Request failed")
         }
+    }
+
+    // ------------------------------------------------ waiting / notifications / speech / self
+
+    /** Like [feedMutate] but gated on an arbitrary [cap]; captures the plugin's refusal detail. */
+    private suspend fun <T> extrasOp(cap: String, block: suspend () -> T?): FeedOp<T> {
+        if (!has(cap)) return FeedOp(null, null)
+        return try {
+            val v = block()
+            if (v == null) FeedOp(null, "Unexpected answer from the host") else FeedOp(v, null)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: ApiException) {
+            if (e.status == 404 && (e.message ?: "").contains("Plugin not found")) available = false
+            FeedOp(null, apiErrorDetail(e))
+        } catch (e: Exception) {
+            FeedOp(null, e.message ?: "Request failed")
+        }
+    }
+
+    /** `GET /waiting[?after=]` — waits (approvals/questions/workstreams), asked questions, reply feed. */
+    suspend fun waitingListing(after: Double? = null): FeedOp<WaitingListing> = extrasOp("waiting-list") {
+        val q = if (after != null) "?after=" + after else ""
+        parseWaitingListing(api.get(path("waiting") + q, timeoutMs = 15_000))
+    }
+
+    /**
+     * `POST /waiting/approval` — answer a *pushed* approval (`choice` "once" or "deny", `commandSha` the
+     * command the notification showed). The answer is `{status, message?}` on 200 (status can be
+     * `not_waiting`, `changed`, `refused`, `too_late`, `failed`, `unconfirmed`), or a 4xx detail.
+     */
+    suspend fun answerWaitingApproval(sessionId: String, choice: String, commandSha: String = ""): FeedOp<JsonObject> =
+        extrasOp("approval-push-answers") {
+            if (sessionId.isBlank()) return@extrasOp null
+            val body = buildJsonObject {
+                put("session_id", sessionId)
+                put("choice", choice)
+                put("command_sha", commandSha)
+            }
+            api.post(path("waiting/approval"), body, timeoutMs = 30_000)
+        }
+
+    /** `POST /waiting/answer` — answer one question of a waiting row's `decision` card. */
+    suspend fun answerWaitingCard(requestId: String, questionId: String, answer: String): FeedOp<JsonObject> =
+        extrasOp("waiting-list") {
+            if (requestId.isBlank() || questionId.isBlank()) return@extrasOp null
+            val body = buildJsonObject {
+                put("request_id", requestId)
+                put("question_id", questionId)
+                put("answer", answer)
+            }
+            api.post(path("waiting/answer"), body, timeoutMs = 20_000)
+        }
+
+    /** `GET /notifications/reply-sources` → per-source reply notifications switch. */
+    suspend fun replySourcesSettings(): FeedOp<Map<String, Boolean>> = extrasOp("reply-sources") {
+        parseReplySources(api.get(path("notifications/reply-sources"), timeoutMs = 15_000))?.sources
+    }
+
+    /** `PUT /notifications/reply-sources {source, notify}` → updated sources map. */
+    suspend fun setReplySource(source: String, notify: Boolean): FeedOp<Map<String, Boolean>> =
+        extrasOp("reply-sources") {
+            val body = buildJsonObject {
+                put("source", source)
+                put("notify", notify)
+            }
+            parseReplySources(api.put(path("notifications/reply-sources"), body, timeoutMs = 15_000))?.sources
+        }
+
+    /** `GET /cron/notifications` → muted/acting job ids + whether reports can go to a Bot Chat. */
+    suspend fun cronNotifications(): FeedOp<CronNotifications> = extrasOp("cron-notifications") {
+        parseCronNotifications(api.get(path("cron/notifications"), timeoutMs = 15_000))
+    }
+
+    /** `PUT /cron/notifications {job_id, notify}` — turn one job's pushes on/off. */
+    suspend fun setCronJobNotify(jobId: String, notify: Boolean): FeedOp<CronNotifications> =
+        extrasOp("cron-notifications") {
+            if (jobId.isBlank()) return@extrasOp null
+            val body = buildJsonObject {
+                put("job_id", jobId)
+                put("notify", notify)
+            }
+            parseCronNotifications(api.put(path("cron/notifications"), body, timeoutMs = 15_000))
+        }
+
+    /** `PUT /cron/notifications {job_id, act}` — let the bot act on one job's Bot Chat report. */
+    suspend fun setCronJobAct(jobId: String, act: Boolean): FeedOp<CronNotifications> =
+        extrasOp("cron-notifications") {
+            if (jobId.isBlank()) return@extrasOp null
+            val body = buildJsonObject {
+                put("job_id", jobId)
+                put("act", act)
+            }
+            parseCronNotifications(api.put(path("cron/notifications"), body, timeoutMs = 15_000))
+        }
+
+    /** `GET /notifications/quiet-turns?session_id=…` — whether the chat's last reply sent no push. */
+    suspend fun quietTurn(sessionIds: List<String>): FeedOp<QuietTurnInfo> = extrasOp("quiet-turns") {
+        val ids = sessionIds.filter { it.isNotBlank() }.distinct().take(4)
+        if (ids.isEmpty()) return@extrasOp null
+        val q = ids.joinToString("&") { "session_id=" + Uri.encode(it) }
+        parseQuietTurn(api.get(path("notifications/quiet-turns") + "?" + q, timeoutMs = 15_000))
+    }
+
+    /** `PUT /notifications/on-screen {device, session_ids, hold_s}` — holds reply pushes for the chat. */
+    suspend fun reportOnScreen(device: String, sessionIds: List<String>, holdS: Double): FeedOp<JsonObject> =
+        extrasOp("chat-on-screen") {
+            val body = buildJsonObject {
+                put("device", device)
+                put("session_ids", buildJsonArray { for (id in sessionIds.distinct().take(16)) add(JsonPrimitive(id)) })
+                put("hold_s", holdS)
+            }
+            api.put(path("notifications/on-screen"), body, timeoutMs = 10_000)
+        }
+
+    /** `PUT /notifications/computer-in-use {device, hold_s}` — desktop in use, no reply pushes. */
+    suspend fun reportComputerInUse(device: String, holdS: Double): FeedOp<JsonObject> =
+        extrasOp("computer-in-use") {
+            val body = buildJsonObject {
+                put("device", device)
+                put("hold_s", holdS)
+            }
+            api.put(path("notifications/computer-in-use"), body, timeoutMs = 10_000)
+        }
+
+    /** `GET /speech-server/status` — configuration + whether the server target is valid. */
+    suspend fun speechServerStatus(): FeedOp<SpeechServerStatus> = extrasOp("speech-server") {
+        parseSpeechServerStatus(api.get(path("speech-server/status"), timeoutMs = 20_000))
+    }
+
+    /** `GET /speech-server/presets` — known servers the host can fill in. */
+    suspend fun speechServerPresets(): List<SpeechPreset> = call {
+        if (!has("speech-server")) return@call null
+        parseSpeechPresets(api.get(path("speech-server/presets"), timeoutMs = 10_000))
+            .takeIf { it.isNotEmpty() }
+    } ?: emptyList()
+
+    /** `POST /speech-server/test` — dials the server from the host and waits for its first event. */
+    suspend fun speechServerTest(): FeedOp<SpeechTestResult> = extrasOp("speech-server") {
+        parseSpeechTest(api.post(path("speech-server/test"), buildJsonObject {}, timeoutMs = 30_000))
+    }
+
+    /** `GET /self/update` — plugin self-update job status + loaded version. */
+    suspend fun selfUpdateStatus(): FeedOp<SelfUpdateStatus> = extrasOp("self-update") {
+        parseSelfUpdateStatus(api.get(path("self/update"), timeoutMs = 20_000))
+    }
+
+    /** `POST /self/update` — asks the host to pull the plugin and restart gateway/dashboard. */
+    suspend fun startSelfUpdate(): FeedOp<SelfUpdateJob> = extrasOp("self-update") {
+        val res = api.post(path("self/update"), buildJsonObject {}, timeoutMs = 30_000) ?: return@extrasOp null
+        parseSelfUpdateJob(res.obj("job"))
     }
 
     private companion object {

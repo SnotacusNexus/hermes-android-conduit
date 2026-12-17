@@ -1247,3 +1247,82 @@ clarify / 1003 reply):
   no dynamic/ShortcutInfoCompat shortcuts; no Android Auto/Assistant voice slice; verified via
   build + `aapt2 dump xmltree/badging` only (phone off adb); no device runtime test of tile,
   boot receiver, WorkManager worker or dynamic colour toggle.
+
+## Waiting screen + notification settings + speech-server panel + plugin self-update
+
+- **Waiting screen** (`ui/ExtrasPanels.kt:WaitingScreen`; overflow menu entry **Waiting** gated on
+  `waiting-list`; state in nested `ExtrasPanelsUi`, `GET /waiting` via
+  `ConduitExtras.waitingListing`). Renders `waiting[]` rows (kind badge, title, summary, age,
+  questions/work/room/reason meta), the bot's open `questions[]` (`WaitingAskedQuestion`), and the
+  `replies[]` feed; clean empty state ("Nothing is waiting for you."). Polls every 15 s while
+  visible/foreground; Refresh icon; re-reads after every action.
+  - Approval rows: **Open chat** + **Deny** when `approval-push-answers` is present
+    (`POST /waiting/approval {session_id, choice:"deny", command_sha:""}`; plugin status/message
+    shown verbatim, non-`answered` status becomes an error banner). **Approve is deliberately not
+    offered from the list**: the list never carries the command_sha `POST /waiting/approval` needs,
+    and the plugin only answers a *pushed* approval; approve stays on the chat card / notification
+    (iOS parity: the Needs you list only opens chats).
+  - Question rows with a kept `decision` card: **Answer** dialog posts one question at a time to
+    `POST /waiting/answer {request_id, question_id, answer}` (choices as buttons; multi-select
+    checkboxes; free-text field; single-question cards use qid `q0`).
+  - Asked `questions[]`: approve / decline / answer (choices + free words) / dismiss via
+    `POST /workstreams/{question-id}/{action}` (`botWorkAction`, `bot-workstreams` cap).
+  - Rows with `session_ids` open that chat (`openWaitingChat` → `openSession`, synthetic row when
+    it isn't in the list); room waits open their chat, not the room panel.
+- **Settings → Notifications** (`ui/ExtrasPanels.kt:NotificationSettingsSection`, gated per cap):
+  - `reply-sources`: four switches (conduit / desktop / messaging / terminal) from
+    `GET/PUT /notifications/reply-sources {source, notify}` with iOS-matching labels; busy/error
+    states; refusal detail verbatim in `replySourcesError`.
+  - `cron-notifications`: `GET /cron/notifications` → muted job ids (Switch off, toggling on sends
+    `PUT {job_id, notify:true}`), acting job ids (Switch on, toggling off sends
+    `PUT {job_id, act:false}`), `shows_reports` note when Hermes can't deliver to a Bot Chat.
+  - `quiet-turns`: read-only; explains the host record, and for the open chat a **Check last reply**
+    button calls `GET /notifications/quiet-turns?session_id=…` and shows kept/quiet/age/place or
+    "no decision kept".
+  - `chat-on-screen` / `computer-in-use`: informational row only. Both are *client-reported hold*
+    routes, not settings; `ConduitExtras.reportOnScreen` / `reportComputerInUse` are wired for
+    completeness but no Android UI calls them because chat_on_screen.py's `DEVICES` list has no
+    Android kind (`iphone/ipad/mac/windows/linux/vision/watch`), so an Android report would be
+    rejected (`device must be one of …`).
+- **Settings → Speech server** (`SpeechServerSettingsSection`, `speech-server` cap): loads
+  `GET /speech-server/status` + `GET /speech-server/presets` on Settings open and after a test;
+  shows configured/available/url/has_key/drive_turns/own_model/model/voice/transcription_model/
+  reason; **Test server** POSTs `/speech-server/test` and renders connected, `latency_ms`,
+  first `event`, abilities (model/voice/answers_alone) or the verbatim `reason`/error detail;
+  presets listed with url/url_hint/model/voice/transcription/needs_key/drive_turns/docs_url.
+- **Settings → About** (`PluginAboutSection`, `self-update` cap): shows the conduit plugin version
+  from capabilities (`ConduitExtras.version`, plus loaded version/restart-needed/managed flags now
+  parsed) and the `/self/update` job (`GET /self/update` on Settings open); **Update plugin**
+  confirms then `POST /self/update`, rendering the job's step/failed_step/code/detail/version
+  verbatim and polling every 4 s while the job step is running (`downloading`,
+  `restarting_gateway`, `waiting_for_chats`, `restarting_dashboard`). No Restart button: the
+  update restarts the gateway/dashboard itself (and `POST /self/restart` refuses with 409 while
+  turns run); UI note says so.
+- **Models/net**: new `model/ExtrasPanels.kt` (waiting, reply-sources, cron notifications,
+  quiet-turn, speech status/presets/test, self-update job/status parsers);
+  `net/ConduitExtras.kt` gained `extrasOp(cap)` refusal-detail helper, `loadedVersion` /
+  `restartNeeded` / `managed`, and the routes above.
+- **State**: added nested `ExtrasPanelsUi` (`extrasPanels` field) — one extra ConduitUiState param;
+  `javap` measured 209 params / 209 slots (≤255). Jobs `waitingPollJob` / `selfUpdatePollJob`
+  cancelled on close/disconnect; `disconnect()` resets `extrasPanels`.
+- **Verified on `adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp`**: build green, install -r, launch,
+  no FATAL in logcat. Waiting screen opened against the live host (read-only): showed
+  `Recent replies (1)` with `Port Conduit iOS app to Android · 6m ago · Open chat` (no pending
+  waits). Settings loaded live notification + speech data: reply sources heading, scheduled jobs
+  "All scheduled jobs notify…", Quiet turns (no chat open note), Reply holds note, Speech server
+  `Configured: yes · Available: yes · URL: ws://192.168.9.104:8765/v1/realtime · Key: none ·
+  Drive turns: on · Own model: off` + Test/Refresh + 3 presets; About showed
+  `Conduit plugin: 0.290.2` + Update plugin + no-restart note. Composite screenshot:
+  `~/.hermes/cache/scratch/waiting_notif.png` (panels: Waiting, Settings top, notifications+speech,
+  About).
+- **Deferrals**: no action button was exercised against the live host (read-only: no deny/answer
+  POST, no speech test, no self-update POST, no restart); Approve from the list is not possible
+  without a command_sha (chat card / notification only); workstream waits open their chat rather
+  than a Work panel card, and room waits don't jump to the room panel; cron notification switches
+  only show currently-muted/acting job ids (no per-job list of unmuted jobs from this route);
+  quiet-turns is read-only by API design; chat-on-screen/computer-in-use have no Android device
+  kind, so the phone doesn't report holds; self-update job fields beyond step/detail/failed_step/
+  code/version/from_version (gateway_stage, running_chats, gateway_restart_at) aren't rendered;
+  no `POST /self/gateway-work/restart-now` or `/self/restart` UI; no managed-host "update with
+  host" explanatory branch beyond the "managed by the host" version suffix; Waiting screen reply
+  feed is display-only (no `after` cursor notification sweep).

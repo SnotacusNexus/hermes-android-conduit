@@ -87,6 +87,15 @@ import app.hermesconduit.model.PulseLeftOut
 import app.hermesconduit.model.PulseMemoryItem
 import app.hermesconduit.model.PulseResult
 import app.hermesconduit.model.PulseState
+import app.hermesconduit.model.CronNotifications
+import app.hermesconduit.model.QuietTurnInfo
+import app.hermesconduit.model.SelfUpdateStatus
+import app.hermesconduit.model.SpeechPreset
+import app.hermesconduit.model.SpeechServerStatus
+import app.hermesconduit.model.SpeechTestResult
+import app.hermesconduit.model.WaitingAskedQuestion
+import app.hermesconduit.model.WaitingListing
+import app.hermesconduit.model.WaitingRow
 import app.hermesconduit.model.ReplySpeed
 import app.hermesconduit.model.ResolveResult
 import app.hermesconduit.model.ReviewChangeSet
@@ -423,6 +432,47 @@ data class BotWorkSettingsUi(
     val policyBusy: Boolean = false,
 )
 
+/**
+ * Waiting screen + Settings extras (notification settings, speech server panel, plugin self-update).
+ * Nested so ConduitUiState stays under the JVM constructor slot cap.
+ */
+data class ExtrasPanelsUi(
+    // Waiting / Needs you
+    val showWaiting: Boolean = false,
+    val waitingListing: WaitingListing? = null,
+    val waitingLoading: Boolean = false,
+    val waitingError: String? = null,
+    val waitingNotice: String? = null,
+    val waitingBusyId: String? = null,
+    // Notification settings (/notifications/*, /cron/notifications)
+    val replySources: Map<String, Boolean>? = null,
+    val replySourcesError: String? = null,
+    val replySourcesBusy: String? = null,
+    val cronNotifications: CronNotifications? = null,
+    val cronNotificationsError: String? = null,
+    val cronNotificationsBusy: String? = null,
+    val quietTurn: QuietTurnInfo? = null,
+    val quietTurnCheckedId: String? = null,
+    val quietTurnError: String? = null,
+    // Speech server panel (/speech-server/*)
+    val speechStatus: SpeechServerStatus? = null,
+    val speechStatusError: String? = null,
+    val speechStatusLoading: Boolean = false,
+    val speechPresets: List<SpeechPreset> = emptyList(),
+    val speechTesting: Boolean = false,
+    val speechTest: SpeechTestResult? = null,
+    val speechTestError: String? = null,
+    // Plugin self-update (/self/update)
+    val pluginVersion: String = "",
+    val pluginLoadedVersion: String = "",
+    val pluginManaged: Boolean = false,
+    val pluginRestartNeeded: Boolean = false,
+    val selfUpdate: SelfUpdateStatus? = null,
+    val selfUpdateLoading: Boolean = false,
+    val selfUpdateBusy: Boolean = false,
+    val selfUpdateError: String? = null,
+)
+
 data class ConduitUiState(
     val baseUrl: String = "",
     val username: String = "",
@@ -650,8 +700,10 @@ data class ConduitUiState(
     // ---- Group Rooms / Group Chats (docs/CONTRACT_ROOMS.md) ----
     /** Grouped so the data-class constructor stays under the JVM 255-slot limit. */
     val rooms: RoomsUiState = RoomsUiState(),
-    // ---- in-app update (download portal) ----
+    // ---- in-app update (download portal)
     val update: UpdateUiState = UpdateUiState(),
+    // ---- Waiting + Settings extras (notifications, speech server, plugin self-update)
+    val extrasPanels: ExtrasPanelsUi = ExtrasPanelsUi(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -974,6 +1026,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     private var roomPollJob: Job? = null
     private var roomsListPollJob: Job? = null
     private var feedsPollJob: Job? = null
+    private var waitingPollJob: Job? = null
+    private var selfUpdatePollJob: Job? = null
     private var terminalSocket: PluginTerminalSocket? = null
     private var terminalEnd: Int = 0
     private var liveJob: Job? = null
@@ -1021,8 +1075,374 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearError() = _state.update { it.copy(error = null) }
 
-    fun openSettings() = _state.update { it.copy(showSettings = true) }
-    fun closeSettings() = _state.update { it.copy(showSettings = false) }
+    fun openSettings() {
+        _state.update { it.copy(showSettings = true) }
+        loadSettingsExtras()
+    }
+
+    fun closeSettings() {
+        selfUpdatePollJob?.cancel()
+        selfUpdatePollJob = null
+        _state.update { it.copy(showSettings = false) }
+    }
+
+    // ---------------------------------------------- Waiting / Needs you (waiting.py)
+
+    fun openWaiting() {
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(showWaiting = true, waitingError = null, waitingNotice = null))
+        }
+        loadWaiting()
+        startWaitingPolling()
+    }
+
+    fun closeWaiting() {
+        waitingPollJob?.cancel()
+        waitingPollJob = null
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(showWaiting = false, waitingBusyId = null))
+        }
+    }
+
+    /** Poll GET /waiting every 15 s while the screen is visible and the app is in front. */
+    private fun startWaitingPolling() {
+        waitingPollJob?.cancel()
+        waitingPollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(15_000)
+                val st = _state.value
+                if (!st.extrasPanels.showWaiting || !st.connected) break
+                if (!inForeground) continue
+                loadWaiting(silent = true)
+            }
+        }
+    }
+
+    fun loadWaiting(silent: Boolean = false) {
+        val ex = extras ?: return
+        if (!ex.has("waiting-list")) return
+        viewModelScope.launch {
+            if (!silent) {
+                _state.update { it.copy(extrasPanels = it.extrasPanels.copy(waitingLoading = true, waitingError = null)) }
+            }
+            val res = ex.waitingListing()
+            _state.update { st ->
+                val ep = st.extrasPanels
+                if (res.value != null) {
+                    st.copy(extrasPanels = ep.copy(waitingListing = res.value, waitingLoading = false, waitingError = null))
+                } else {
+                    st.copy(
+                        extrasPanels = ep.copy(
+                            waitingLoading = false,
+                            waitingError = if (!silent || ep.waitingListing == null) res.error else ep.waitingError,
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    /** Open the chat a waiting row names (falls back to a synthetic row so openSession resumes it). */
+    fun openWaitingChat(sessionId: String, title: String = "") {
+        val id = sessionId.trim()
+        if (id.isEmpty()) return
+        closeWaiting()
+        val st = _state.value
+        val row = st.sessions.firstOrNull { it.id == id } ?: SessionRow(id = id, title = title.ifBlank { "Chat" })
+        openSession(row)
+    }
+
+    /**
+     * Deny an approval from its waiting row. `POST /waiting/approval` only answers a *pushed*
+     * approval; approving needs the command_sha the list never shows, so Approve stays on the
+     * chat card / notification. The plugin's status/message is shown verbatim.
+     */
+    fun denyWaitingApproval(row: WaitingRow) {
+        val ex = extras ?: return
+        val sessionId = row.sessionIds.firstOrNull() ?: return
+        if (_state.value.extrasPanels.waitingBusyId != null) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(waitingBusyId = row.id, waitingError = null, waitingNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.answerWaitingApproval(sessionId, "deny", "")
+            val v = res.value
+            val status = v?.str("status") ?: ""
+            val message = v?.str("message")
+            _state.update { st ->
+                val ep = st.extrasPanels
+                if (res.error != null) {
+                    st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingError = res.error))
+                } else if (status == "answered") {
+                    st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingNotice = message ?: "Denied."))
+                } else {
+                    st.copy(
+                        extrasPanels = ep.copy(
+                            waitingBusyId = null,
+                            waitingError = message ?: "The host refused the answer: ${status.ifBlank { "unknown" }}",
+                        )
+                    )
+                }
+            }
+            loadWaiting(silent = true)
+        }
+    }
+
+    /** Answer one question of a waiting row's `decision` card (`POST /waiting/answer`). */
+    fun answerWaitingCard(row: WaitingRow, questionId: String, answer: String) {
+        val ex = extras ?: return
+        val card = row.card ?: return
+        if (card.requestId.isBlank() || questionId.isBlank()) return
+        if (_state.value.extrasPanels.waitingBusyId != null) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(waitingBusyId = row.id, waitingError = null, waitingNotice = null))
+        }
+        viewModelScope.launch {
+            val res = ex.answerWaitingCard(card.requestId, questionId, answer)
+            val status = res.value?.str("status") ?: ""
+            _state.update { st ->
+                val ep = st.extrasPanels
+                when {
+                    res.error != null -> st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingError = res.error))
+                    status == "answered" || status == "already_answered" ->
+                        st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingNotice = if (status == "answered") "Answer sent." else "That question was already answered."))
+                    else -> st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingError = "The host refused the answer: ${status.ifBlank { "unknown" }}"))
+                }
+            }
+            loadWaiting(silent = true)
+        }
+    }
+
+    /** Act on an asked question (`POST /workstreams/{id}/{action}`): approve, decline, dismiss or answer. */
+    fun actWaitingQuestion(q: WaitingAskedQuestion, action: String, choice: String? = null) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.waitingBusyId != null) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(waitingBusyId = q.id, waitingError = null, waitingNotice = null))
+        }
+        viewModelScope.launch {
+            val body = buildJsonObject { if (choice != null) put("choice", choice) }
+            val res = ex.botWorkAction(null, q.id, action, body)
+            _state.update { st ->
+                val ep = st.extrasPanels
+                if (res.error != null) st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingError = res.error))
+                else st.copy(extrasPanels = ep.copy(waitingBusyId = null, waitingNotice = "Sent: $action"))
+            }
+            loadWaiting(silent = true)
+        }
+    }
+
+    // ------------------------------------------- Settings extras: notifications / speech / self
+
+    private fun loadSettingsExtras() {
+        val ex = extras ?: return
+        _state.update { st ->
+            st.copy(extrasPanels = st.extrasPanels.copy(
+                pluginVersion = ex.version,
+                pluginLoadedVersion = ex.loadedVersion,
+                pluginManaged = ex.managed,
+                pluginRestartNeeded = ex.restartNeeded,
+            ))
+        }
+        if (ex.has("reply-sources")) loadReplySources()
+        if (ex.has("cron-notifications")) loadCronNotifications()
+        if (ex.has("speech-server")) loadSpeechServer()
+        if (ex.has("self-update")) loadSelfUpdateStatus()
+    }
+
+    fun loadReplySources() {
+        val ex = extras ?: return
+        viewModelScope.launch {
+            val res = ex.replySourcesSettings()
+            _state.update { st ->
+                val ep = st.extrasPanels
+                when {
+                    res.value != null -> st.copy(extrasPanels = ep.copy(replySources = res.value, replySourcesError = null))
+                    res.error != null -> st.copy(extrasPanels = ep.copy(replySourcesError = res.error))
+                    else -> st
+                }
+            }
+        }
+    }
+
+    fun setReplySource(source: String, notify: Boolean) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.replySourcesBusy != null) return
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(replySourcesBusy = source, replySourcesError = null)) }
+        viewModelScope.launch {
+            val res = ex.setReplySource(source, notify)
+            _state.update { st ->
+                val ep = st.extrasPanels
+                when {
+                    res.value != null -> st.copy(extrasPanels = ep.copy(replySources = res.value, replySourcesBusy = null, replySourcesError = null))
+                    else -> st.copy(extrasPanels = ep.copy(replySourcesBusy = null, replySourcesError = res.error ?: "Could not change this setting"))
+                }
+            }
+        }
+    }
+
+    fun loadCronNotifications() {
+        val ex = extras ?: return
+        viewModelScope.launch {
+            val res = ex.cronNotifications()
+            _state.update { st ->
+                val ep = st.extrasPanels
+                when {
+                    res.value != null -> st.copy(extrasPanels = ep.copy(cronNotifications = res.value, cronNotificationsError = null))
+                    res.error != null -> st.copy(extrasPanels = ep.copy(cronNotificationsError = res.error))
+                    else -> st
+                }
+            }
+        }
+    }
+
+    fun setCronJobNotify(jobId: String, notify: Boolean) = updateCronNotification("$jobId|notify") { ex ->
+        ex.setCronJobNotify(jobId, notify)
+    }
+
+    fun setCronJobAct(jobId: String, act: Boolean) = updateCronNotification("$jobId|act") { ex ->
+        ex.setCronJobAct(jobId, act)
+    }
+
+    private fun updateCronNotification(key: String, call: suspend (ConduitExtras) -> app.hermesconduit.net.FeedOp<CronNotifications>) {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.cronNotificationsBusy != null) return
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(cronNotificationsBusy = key, cronNotificationsError = null)) }
+        viewModelScope.launch {
+            val res = call(ex)
+            _state.update { st ->
+                val ep = st.extrasPanels
+                when {
+                    res.value != null -> st.copy(extrasPanels = ep.copy(cronNotifications = res.value, cronNotificationsBusy = null, cronNotificationsError = null))
+                    else -> st.copy(extrasPanels = ep.copy(cronNotificationsBusy = null, cronNotificationsError = res.error ?: "Could not change this setting"))
+                }
+            }
+        }
+    }
+
+    fun checkQuietTurn() {
+        val ex = extras ?: return
+        val sid = _state.value.current?.id ?: return
+        viewModelScope.launch {
+            val res = ex.quietTurn(listOf(sid))
+            _state.update { st ->
+                val ep = st.extrasPanels
+                if (res.value != null) {
+                    st.copy(extrasPanels = ep.copy(quietTurn = res.value, quietTurnCheckedId = sid, quietTurnError = null))
+                } else {
+                    st.copy(extrasPanels = ep.copy(quietTurnError = res.error ?: "Could not read the quiet-turn decision"))
+                }
+            }
+        }
+    }
+
+    fun loadSpeechServer() {
+        val ex = extras ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(extrasPanels = it.extrasPanels.copy(speechStatusLoading = true)) }
+            val st = ex.speechServerStatus()
+            val presets = ex.speechServerPresets()
+            _state.update { cur ->
+                val ep = cur.extrasPanels
+                cur.copy(extrasPanels = ep.copy(
+                    speechStatus = st.value ?: ep.speechStatus,
+                    speechStatusError = st.error,
+                    speechStatusLoading = false,
+                    speechPresets = if (presets.isNotEmpty()) presets else ep.speechPresets,
+                ))
+            }
+        }
+    }
+
+    fun testSpeechServer() {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.speechTesting) return
+        _state.update {
+            it.copy(extrasPanels = it.extrasPanels.copy(speechTesting = true, speechTest = null, speechTestError = null))
+        }
+        viewModelScope.launch {
+            val res = ex.speechServerTest()
+            _state.update { st ->
+                st.copy(extrasPanels = st.extrasPanels.copy(
+                    speechTesting = false,
+                    speechTest = res.value,
+                    speechTestError = res.error,
+                ))
+            }
+            loadSpeechServer()
+        }
+    }
+
+    fun loadSelfUpdateStatus() {
+        val ex = extras ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(extrasPanels = it.extrasPanels.copy(selfUpdateLoading = true)) }
+            val res = ex.selfUpdateStatus()
+            _state.update { st ->
+                val ep = st.extrasPanels
+                if (res.value != null) {
+                    st.copy(extrasPanels = ep.copy(
+                        selfUpdate = res.value,
+                        selfUpdateLoading = false,
+                        selfUpdateError = null,
+                        pluginLoadedVersion = res.value.loadedVersion?.takeIf { it.isNotBlank() } ?: ep.pluginLoadedVersion,
+                    ))
+                } else {
+                    st.copy(extrasPanels = ep.copy(
+                        selfUpdateLoading = false,
+                        selfUpdateError = res.error ?: ep.selfUpdateError,
+                    ))
+                }
+            }
+            pollSelfUpdateWhileRunning()
+        }
+    }
+
+    private fun pollSelfUpdateWhileRunning() {
+        val job = _state.value.extrasPanels.selfUpdate?.job ?: return
+        if (!job.running) return
+        if (selfUpdatePollJob?.isActive == true) return
+        selfUpdatePollJob = viewModelScope.launch {
+            while (isActive) {
+                delay(4_000)
+                val st = _state.value
+                if (!st.showSettings || !st.connected) break
+                val cur = st.extrasPanels.selfUpdate?.job ?: break
+                if (!cur.running) break
+                val ex = extras ?: break
+                val res = ex.selfUpdateStatus()
+                if (res.value != null) {
+                    _state.update { s ->
+                        s.copy(extrasPanels = s.extrasPanels.copy(
+                            selfUpdate = res.value,
+                            pluginLoadedVersion = res.value.loadedVersion?.takeIf { it.isNotBlank() } ?: s.extrasPanels.pluginLoadedVersion,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    fun startPluginUpdate() {
+        val ex = extras ?: return
+        if (_state.value.extrasPanels.selfUpdateBusy) return
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(selfUpdateBusy = true, selfUpdateError = null)) }
+        viewModelScope.launch {
+            val res = ex.startSelfUpdate()
+            _state.update { st ->
+                val ep = st.extrasPanels
+                if (res.value != null) {
+                    st.copy(extrasPanels = ep.copy(
+                        selfUpdateBusy = false,
+                        selfUpdate = SelfUpdateStatus(job = res.value, loadedVersion = ep.selfUpdate?.loadedVersion),
+                    ))
+                } else {
+                    st.copy(extrasPanels = ep.copy(selfUpdateBusy = false, selfUpdateError = res.error ?: "Could not start the update"))
+                }
+            }
+            loadSelfUpdateStatus()
+        }
+    }
 
     /** Save what's on the connection fields and dial again. */
     fun saveAndReconnect() {
@@ -1154,6 +1574,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         stopKanbanWs(clearBoard = true)
         kanbanWsFatalBoard = null
         stopFeedsPolling()
+        waitingPollJob?.cancel()
+        waitingPollJob = null
+        selfUpdatePollJob?.cancel()
+        selfUpdatePollJob = null
         stopRoomsPolling()
         rooms = null
         botsPollJob?.cancel()
@@ -1186,6 +1610,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 showPulse = false, pulseFeed = null, pulseState = null, pulseLearned = null,
                 pulseLeftOut = emptyList(), pulseMemory = emptyList(), pulseError = null,
                 pulseUndo = null, pulseBusy = false, pendingDraft = null,
+                extrasPanels = ExtrasPanelsUi(),
                 showTasks = false, kanbanAvailable = true, kanbanBoards = emptyList(),
                 kanbanBoardSlug = null, kanbanBoard = null, kanbanBoardLoading = false,
                 kanbanTaskDetail = null, kanbanTaskDetailId = null, kanbanDetailLoading = false,

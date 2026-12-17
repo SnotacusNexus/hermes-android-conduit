@@ -229,6 +229,7 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
                 state.showPulse -> PulseScreen(state, vm)
                 state.showTasks -> TasksScreen(state, vm)
                 state.showInbox -> InboxScreen(state, vm)
+                state.extrasPanels.showWaiting -> WaitingScreen(state, vm)
                 state.rooms.openRoomId != null -> RoomChatScreen(state, vm)
                 state.rooms.showRooms -> RoomsScreen(state, vm)
                 state.botOverviewName != null -> BotOverviewScreen(state, vm)
@@ -479,6 +480,13 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                             DropdownMenuItem(
                                 text = { Text("Rooms") },
                                 onClick = { menu = false; vm.openRooms() },
+                            )
+                        }
+                        if ("waiting-list" in state.capabilities) {
+                            val waits = state.extrasPanels.waitingListing?.waiting?.size ?: 0
+                            DropdownMenuItem(
+                                text = { Text(if (waits > 0) "Waiting ($waits)" else "Waiting") },
+                                onClick = { menu = false; vm.openWaiting() },
                             )
                         }
                         DropdownMenuItem(
@@ -2736,6 +2744,8 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     Switch(checked = state.predictEnabled, onCheckedChange = { vm.setPredictEnabled(it) })
                 }
             }
+            NotificationSettingsSection(state, vm)
+            SpeechServerSettingsSection(state, vm)
             Spacer(Modifier.height(16.dp))
             Row {
                 Button(onClick = {
@@ -2756,6 +2766,7 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            PluginAboutSection(state, vm)
             Spacer(Modifier.height(8.dp))
             TextButton(onClick = { showShortcuts = true }) { Text("Keyboard shortcuts") }
             Spacer(Modifier.height(20.dp))
