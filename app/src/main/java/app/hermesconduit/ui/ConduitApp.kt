@@ -287,6 +287,22 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
         }
     }
+    val pickFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val mime = ctx.contentResolver.getType(uri) ?: "application/octet-stream"
+            var name = uri.lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "file"
+            runCatching {
+                ctx.contentResolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) name = c.getString(0) ?: name
+                }
+            }
+            scope.launch(Dispatchers.IO) {
+                val bytes = runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                if (bytes != null) vm.attachFile(name, mime, bytes)
+            }
+        }
+    }
+    var attachMenu by remember { mutableStateOf(false) }
     val submit = {
         val t = draft.trim()
         if (t.isNotEmpty()) {
@@ -368,8 +384,14 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { pickImage.launch("image/*") }) {
-                    Icon(Icons.Filled.AttachFile, contentDescription = "Attach image")
+                Box {
+                    IconButton(onClick = { attachMenu = true }) {
+                        Icon(Icons.Filled.AttachFile, contentDescription = "Attach")
+                    }
+                    DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
+                        DropdownMenuItem(text = { Text("Photo") }, onClick = { attachMenu = false; pickImage.launch("image/*") })
+                        DropdownMenuItem(text = { Text("File") }, onClick = { attachMenu = false; pickFile.launch(arrayOf("*/*")) })
+                    }
                 }
                 OutlinedTextField(
                     value = draft,

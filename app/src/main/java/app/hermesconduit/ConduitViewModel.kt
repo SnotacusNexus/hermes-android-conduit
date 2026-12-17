@@ -51,7 +51,7 @@ data class ClarifyRequest(val requestId: String, val sessionId: String, val ques
 
 data class ModelChoice(val provider: String, val providerName: String, val model: String)
 
-data class StagedAttachment(val path: String, val mime: String, val name: String)
+data class StagedAttachment(val path: String, val mime: String, val name: String, val ref: String? = null)
 
 data class CommandEntry(val name: String, val desc: String)
 
@@ -294,6 +294,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val authority = client.sessionAuthority.value
                 val staged = _state.value.attachments
+                val fileRefs = staged.mapNotNull { it.ref }
+                val promptText = when {
+                    fileRefs.isEmpty() -> text
+                    text.isBlank() -> fileRefs.joinToString("\n")
+                    else -> fileRefs.joinToString("\n") + "\n\n" + text
+                }
+                val stagedImages = staged.filter { it.ref == null }
                 // A turn is already running: the authority takes a mid-turn steering line instead of a
                 // second prompt (a second prompt queues behind the turn and never reaches the agent).
                 if (authority && _state.value.busy) {
@@ -301,7 +308,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         buildJsonObject {
                             put("session_id", cur.id)
                             put("execution_generation", generation)
-                            put("text", text)
+                            put("text", promptText)
                         }
                     }
                     val status = try {
@@ -317,12 +324,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
                 val receipt = client.call("prompt.submit", buildJsonObject {
                     put("session_id", cur.id)
-                    put("text", text)
+                    put("text", promptText)
                     if (authority) {
                         put("submission_id", UUID.randomUUID().toString())
-                        if (staged.isNotEmpty()) {
+                        if (stagedImages.isNotEmpty()) {
                             put("attachments", buildJsonArray {
-                                for (a in staged) add(buildJsonObject {
+                                for (a in stagedImages) add(buildJsonObject {
                                     put("path", a.path)
                                     put("mime", a.mime)
                                 })
@@ -480,6 +487,46 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(error = e.message ?: "attach failed") }
             }
         }
+    }
+
+    fun attachFile(name: String, mime: String, bytes: ByteArray) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                val res = client.call("file.attach", buildJsonObject {
+                    put("session_id", cur.id)
+                    put("data_url", "data:" + mime + ";base64," + b64)
+                    put("name", name)
+                    put("path", "")
+                }, timeoutMs = 300_000)
+                val o = res.jsonObject
+                val refRaw = o.str("ref_text")?.trim()
+                val ref = if (refRaw != null && refRaw.startsWith("@file:") && refRaw.length > 6) refRaw else {
+                    val p = o.str("ref_path") ?: o.str("path")
+                    if (p.isNullOrBlank()) null else "@file:" + quoteRef(p)
+                }
+                if (ref == null) {
+                    _state.update { it.copy(error = "file not staged") }
+                    return@launch
+                }
+                val path = o.str("path") ?: ref
+                _state.update {
+                    it.copy(attachments = it.attachments + StagedAttachment(path, mime, o.str("name") ?: name, ref))
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "attach failed") }
+            }
+        }
+    }
+
+    /** Quote a reference value holding whitespace/brackets so Hermes reads it back whole. */
+    private fun quoteRef(value: String): String {
+        val needsQuote = value.any { it.isWhitespace() || it in "()[]{}<>\"'`" }
+        if (!needsQuote) return value
+        for (q in listOf("`", "\"", "'")) if (!value.contains(q)) return q + value + q
+        return value
     }
 
     fun removeAttachment(att: StagedAttachment) {

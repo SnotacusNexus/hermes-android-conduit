@@ -22,7 +22,8 @@ Checked boxes are in the code today.
 - [ ] Rich cards (maps, places, media, diff, review)
 - [ ] HTML `::preview` pages inline (WebView)
 - [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)
-- [ ] Attachments: camera, files, audio, paste-to-attachment
+- [x] File attachments (paperclip → Photo / File → `file.attach` data_url → `@file:` reference prepended to the prompt text)
+- [ ] Attachments: camera, audio, paste-to-attachment
 - [ ] Image mosaic, viewer, swipe, save/share
 - [x] Steer (mid-turn `session.steer`), stop with generation fence, context meter (`session.stats`), Usage dialog, Compress Now (`session.mutate operation=compress`)
 - [ ] Queue display + cost ($)
