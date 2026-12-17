@@ -145,6 +145,9 @@ our client shapes for authority up-front from `HermesRpc.sessionAuthority`.
 - Local notifications (no push relay needed while the socket lives): MainActivity onStart/onStop → vm.setInForeground;
   approval/clarify server requests and message.complete while backgrounded post to channel `hermes_events`
   (ids 1001/1002/1003); returning to foreground cancels them. POST_NOTIFICATIONS requested on API 33+.
+- Voice is server-side: `voice.toggle {action: status|on|off|tts}` → `{enabled, tts, available, details}`;
+  `voice.record {action: start|stop, session_id}` (needs voice mode on) → `voice.transcript`/`voice.partial`/`voice.status`
+  events; the host mic records, local faster-whisper transcribes. The phone needs no mic permission for this.
 - `session.info` events carry `{pending, running, execution_generation, revision}` — `pending` rows with
   `status: "queued"` are the queue strip; cancel with `prompt.cancel {session_id, admission_id}`.
   `prompt.submit` receipts with `status: "queued"` add a row too.

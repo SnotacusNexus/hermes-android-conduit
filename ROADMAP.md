@@ -51,7 +51,8 @@ Checked boxes are in the code today.
 
 ## Voice
 
-- [ ] Classic voice mode (speech server), live voice providers (Gemini/Qwen/Grok/Live)
+- [x] Classic voice mode screen (mic button in composer → voice.toggle status/on/off/tts, voice.record push-to-talk, voice.transcript/partial/status events, send transcript to chat)
+- [ ] Live voice providers (Gemini/Qwen/Grok/Live), voice call screen, background audio
 - [ ] Voice call screen, minimise bar, background audio
 
 ## Host surfaces

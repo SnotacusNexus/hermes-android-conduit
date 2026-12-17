@@ -177,6 +177,14 @@ data class ConduitUiState(
     val terminalBusy: Boolean = false,
     val preview: PreviewPayload? = null,
     val previewLoading: Boolean = false,
+    val showVoice: Boolean = false,
+    val voiceOn: Boolean = false,
+    val voiceTts: Boolean = false,
+    val voiceAvailable: Boolean? = null,
+    val voiceDetails: String = "",
+    val voiceRecording: Boolean = false,
+    val voiceTranscript: String = "",
+    val voicePartial: String = "",
     val showFiles: Boolean = false,
     val fsPath: String = "",
     val fsEntries: List<FsEntry> = emptyList(),
@@ -672,6 +680,90 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(error = e.message) }
             }
         }
+    }
+
+    // ----------------------------------------------------------------- voice
+
+    fun openVoice() {
+        _state.update { it.copy(showVoice = true, voiceTranscript = "", voicePartial = "") }
+        loadVoiceStatus()
+    }
+
+    fun closeVoice() = _state.update { it.copy(showVoice = false) }
+
+    fun loadVoiceStatus() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                val res = client.call("voice.toggle", buildJsonObject { put("action", "status") }, timeoutMs = 30_000).jsonObject
+                _state.update {
+                    it.copy(
+                        voiceOn = res.bool("enabled") ?: false,
+                        voiceTts = res.bool("tts") ?: false,
+                        voiceAvailable = res.bool("available"),
+                        voiceDetails = res.str("details") ?: "",
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    fun setVoiceOn(on: Boolean) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                client.call("voice.toggle", buildJsonObject { put("action", if (on) "on" else "off") }, timeoutMs = 30_000)
+                loadVoiceStatus()
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    fun toggleVoiceTts() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                client.call("voice.toggle", buildJsonObject { put("action", "tts") }, timeoutMs = 30_000)
+                loadVoiceStatus()
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    /** Server-side push-to-talk: the host mic records, STT sends a voice.transcript event. */
+    fun voiceRecord(start: Boolean) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                val res = client.call("voice.record", buildJsonObject {
+                    put("action", if (start) "start" else "stop")
+                    put("session_id", cur.id)
+                }, timeoutMs = 30_000).jsonObject
+                val st = res.str("status") ?: ""
+                _state.update {
+                    it.copy(
+                        voiceRecording = st == "recording",
+                        error = if (st == "busy") (res.str("reason") ?: "voice is busy") else it.error,
+                    )
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    fun clearVoiceTranscript() = _state.update { it.copy(voiceTranscript = "", voicePartial = "") }
+
+    fun sendVoiceTranscript() {
+        val t = _state.value.voiceTranscript.trim()
+        if (t.isEmpty()) return
+        _state.update { it.copy(showVoice = false, voiceTranscript = "", voicePartial = "") }
+        sendPrompt(t)
     }
 
     // ----------------------------------------------------------------- files
@@ -1479,6 +1571,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             if (cur == null || e.sessionId.isEmpty() || mine) generation = maxOf(generation, g)
         }
         when (e.type) {
+            "voice.transcript" -> _state.update { it.copy(voiceTranscript = e.text, voicePartial = "", voiceRecording = false) }
+            "voice.partial" -> _state.update { it.copy(voicePartial = e.text) }
+            "voice.status" -> {
+                val st = e.payload?.str("state") ?: ""
+                _state.update { it.copy(voiceRecording = st == "recording" || st == "capturing" || st == "listening") }
+            }
             "message.start" -> if (mine) {
                 _state.update { it.copy(busy = true) }
                 appendStreaming()

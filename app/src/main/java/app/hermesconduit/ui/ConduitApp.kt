@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -34,6 +35,7 @@ import java.util.Locale
 import android.widget.Toast
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -61,6 +63,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.darkColorScheme
@@ -117,6 +120,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showTools -> ToolsScreen(state, vm)
                 state.showTerminal -> TerminalScreen(state, vm)
                 state.showFiles -> FilesScreen(state, vm)
+                state.showVoice -> VoiceScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -517,6 +521,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { vm.openVoice() }) {
+                    Icon(Icons.Filled.Mic, contentDescription = "Voice")
+                }
                 Box {
                     IconButton(onClick = { attachMenu = true }) {
                         Icon(Icons.Filled.AttachFile, contentDescription = "Attach")
@@ -1393,6 +1400,88 @@ private fun FileViewer(f: FsFile, loading: Boolean, saving: Boolean, onClose: ()
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Voice") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeVoice() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadVoiceStatus() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize().padding(16.dp)) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("Voice mode", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        state.voiceDetails.ifBlank {
+                            when (state.voiceAvailable) {
+                                true -> "Available on the gateway"
+                                false -> "Not available on the gateway"
+                                null -> "Checking…"
+                            }
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 3,
+                    )
+                }
+                Switch(checked = state.voiceOn, onCheckedChange = { vm.setVoiceOn(it) })
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("Speak replies (TTS)", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Switch(checked = state.voiceTts, onCheckedChange = { vm.toggleVoiceTts() })
+            }
+            Spacer(Modifier.height(20.dp))
+            Text("Transcript", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+            Spacer(Modifier.height(4.dp))
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 90.dp),
+            ) {
+                val shown = state.voiceTranscript.ifBlank { state.voicePartial }
+                    .ifBlank { if (state.voiceRecording) "Listening…" else "Nothing yet — press Start talking" }
+                Text(
+                    shown,
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = { vm.voiceRecord(!state.voiceRecording) }) {
+                    Text(if (state.voiceRecording) "⏹ Stop" else "🎤 Start talking")
+                }
+                Spacer(Modifier.width(8.dp))
+                TextButton(onClick = { vm.clearVoiceTranscript() }) { Text("Clear") }
+            }
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = { vm.sendVoiceTranscript() },
+                enabled = state.voiceTranscript.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text("Send transcript to chat") }
         }
     }
 }
