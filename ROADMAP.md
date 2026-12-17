@@ -62,6 +62,7 @@ Checked boxes are in the code today.
 - [x] MCP servers status list (`mcp.servers.status`: transport, tool count, connected/disabled)
 - [x] Skills browser (`skills.manage list`: categories → names, filter field)
 - [x] Cron job create (name / schedule / prompt → `cron.manage action=add`)
+- [x] Tools screen (`tools.list`: toolsets with ✓/○ enabled state, counts, descriptions, expandable tool names)
 - [ ] Cron job edit; Kanban, terminals (Code tab)
 - [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
 

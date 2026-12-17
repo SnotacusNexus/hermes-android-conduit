@@ -83,6 +83,7 @@ import app.hermesconduit.CronJob
 import app.hermesconduit.McpServer
 import app.hermesconduit.ProfileInfo
 import app.hermesconduit.SkillCategory
+import app.hermesconduit.Toolset
 import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.model.ChatMessage
 import app.hermesconduit.model.SessionRow
@@ -105,6 +106,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showMcp -> McpScreen(state, vm)
                 state.showProfiles -> ProfilesScreen(state, vm)
                 state.showSkills -> SkillsScreen(state, vm)
+                state.showTools -> ToolsScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -220,6 +222,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         DropdownMenuItem(
                             text = { Text("Skills") },
                             onClick = { menu = false; vm.openSkills() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Tools") },
+                            onClick = { menu = false; vm.openTools() },
                         )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
@@ -1048,4 +1054,72 @@ private fun AddCronDialog(onDismiss: () -> Unit, onAdd: (String, String, String)
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ToolsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Tools") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeTools() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { vm.loadTools() }) {
+                        Icon(Icons.Filled.Refresh, contentDescription = "Refresh")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(Modifier.padding(pad).fillMaxSize()) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            if (state.loadingTools && state.toolsets.isEmpty()) {
+                CircularProgressIndicator(modifier = Modifier.padding(24.dp))
+            }
+            LazyColumn(Modifier.fillMaxSize()) {
+                items(state.toolsets, key = { it.name }) { ts ->
+                    var expanded by remember { mutableStateOf(false) }
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { expanded = !expanded },
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                (if (ts.enabled) "✓ " else "○ ") + ts.name,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                "${ts.toolCount} tools " + (if (expanded) "▾" else "▸"),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        if (ts.description.isNotBlank()) {
+                            Text(ts.description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        if (expanded) {
+                            for (t in ts.tools) {
+                                Text(
+                                    "  " + t,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                        }
+                    }
+                    Divider()
+                }
+            }
+        }
+    }
 }

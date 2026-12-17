@@ -58,6 +58,14 @@ data class CommandEntry(val name: String, val desc: String)
 
 data class QueuedPrompt(val admissionId: String, val text: String)
 
+data class Toolset(
+    val name: String,
+    val description: String,
+    val toolCount: Int,
+    val enabled: Boolean,
+    val tools: List<String>,
+)
+
 data class ProfileInfo(
     val name: String,
     val displayName: String,
@@ -145,6 +153,9 @@ data class ConduitUiState(
     val skillFilter: String = "",
     val sharedText: String? = null,
     val pendingNewChat: Boolean = false,
+    val showTools: Boolean = false,
+    val toolsets: List<Toolset> = emptyList(),
+    val loadingTools: Boolean = false,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -621,6 +632,40 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 loadCron()
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------- tools
+
+    fun openTools() {
+        _state.update { it.copy(showTools = true) }
+        loadTools()
+    }
+
+    fun closeTools() = _state.update { it.copy(showTools = false) }
+
+    fun loadTools() {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(loadingTools = true) }
+            try {
+                val res = client.call("tools.list", buildJsonObject { }, timeoutMs = 60_000).jsonObject
+                val arr = res.arr("toolsets")
+                val list = arr?.mapNotNull { el ->
+                    val o = el as? JsonObject ?: return@mapNotNull null
+                    val name = o.str("name") ?: return@mapNotNull null
+                    Toolset(
+                        name = name,
+                        description = o.str("description") ?: "",
+                        toolCount = o.int("tool_count") ?: 0,
+                        enabled = o.bool("enabled") ?: true,
+                        tools = o.arr("tools")?.mapNotNull { (it as? JsonPrimitive)?.content } ?: emptyList(),
+                    )
+                } ?: emptyList()
+                _state.update { it.copy(toolsets = list, loadingTools = false) }
+            } catch (e: Exception) {
+                _state.update { it.copy(loadingTools = false, error = e.message) }
             }
         }
     }
