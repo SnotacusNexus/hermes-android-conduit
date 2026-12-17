@@ -57,15 +57,16 @@ Checked boxes are in the code today.
 - [x] Model picker (`model.options` → `session.mutate` operation=model on the authority, `config.set` otherwise)
 - [x] Cron jobs list (schedule, next/last run, last status, prompt preview) with Pause/Resume/Remove (`cron.manage`, `name`=job_id)
 - [x] MCP servers status list (`mcp.servers.status`: transport, tool count, connected/disabled)
-- [x] Skills browser (`skills.manage list`: categories → names)
-- [ ] Cron job create/edit; Kanban, terminals (Code tab)
+- [x] Skills browser (`skills.manage list`: categories → names, filter field)
+- [x] Cron job create (name / schedule / prompt → `cron.manage action=add`)
+- [ ] Cron job edit; Kanban, terminals (Code tab)
 - [ ] Notifications (Hermes Conduit Notifier plugin, push relay)
 
 ## Device features
 
 - [ ] Android home-screen widgets (chats, jobs)
 - [ ] Notifications + quick reply
-- [ ] Share sheet intent
+- [x] Share sheet intent (ACTION_SEND text/plain → new chat with the text in the composer)
 - [ ] App shortcuts / intent actions (Ask Hermes, New chat)
 - [ ] Foreground service for live calls
 

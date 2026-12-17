@@ -142,6 +142,8 @@ data class ConduitUiState(
     val showSkills: Boolean = false,
     val skillCategories: List<SkillCategory> = emptyList(),
     val loadingSkills: Boolean = false,
+    val skillFilter: String = "",
+    val sharedText: String? = null,
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -166,6 +168,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             connect()
         }
     }
+
+    fun onShareText(text: String) {
+        _state.update { it.copy(sharedText = text) }
+        if (rpc != null && _state.value.connected && _state.value.current == null) newSession()
+    }
+
+    fun clearSharedText() = _state.update { it.copy(sharedText = null) }
 
     fun setTheme(t: String) {
         store.theme = t
@@ -264,7 +273,10 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val arr = (res.jsonObject as? JsonObject)?.get("sessions") as? JsonArray
                 val rows = arr?.mapNotNull { (it as? JsonObject)?.let(::parseSessionRow) } ?: emptyList()
                 _state.update { it.copy(sessions = rows, loadingSessions = false) }
-                if (_state.value.current == null) restoreLastSession()
+                if (_state.value.current == null) {
+                    if (store.lastSession.isNotBlank()) restoreLastSession()
+                    else if (_state.value.sharedText != null) newSession()
+                }
             } catch (e: Exception) {
                 _state.update { it.copy(loadingSessions = false, error = e.message) }
             }
@@ -532,6 +544,23 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update { it.copy(cronJobs = jobs, loadingCron = false) }
             } catch (e: Exception) {
                 _state.update { it.copy(loadingCron = false, error = e.message) }
+            }
+        }
+    }
+
+    fun addCron(name: String, schedule: String, prompt: String) {
+        val client = rpc ?: return
+        viewModelScope.launch {
+            try {
+                client.call("cron.manage", buildJsonObject {
+                    put("action", "add")
+                    put("name", name)
+                    put("schedule", schedule)
+                    put("prompt", prompt)
+                }, timeoutMs = 60_000)
+                loadCron()
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message) }
             }
         }
     }

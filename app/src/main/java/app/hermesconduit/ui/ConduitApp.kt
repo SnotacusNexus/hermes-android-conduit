@@ -368,6 +368,12 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             draft = ""
         }
     }
+    LaunchedEffect(state.sharedText) {
+        state.sharedText?.let { t ->
+            draft = t
+            vm.clearSharedText()
+        }
+    }
     val listState = rememberLazyListState()
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) listState.animateScrollToItem(state.messages.size - 1)
@@ -738,9 +744,17 @@ private fun CronScreen(state: ConduitUiState, vm: ConduitViewModel) {
             )
         },
     ) { pad ->
+        var showAdd by remember { mutableStateOf(false) }
+        if (showAdd) AddCronDialog(onDismiss = { showAdd = false }) { name, schedule, prompt ->
+            vm.addCron(name, schedule, prompt)
+            showAdd = false
+        }
         Column(Modifier.padding(pad).fillMaxSize()) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
+            }
+            Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp)) {
+                Button(onClick = { showAdd = true }, modifier = Modifier.fillMaxWidth()) { Text("+ Add scheduled job") }
             }
             if (state.loadingCron && state.cronJobs.isEmpty()) {
                 CircularProgressIndicator(modifier = Modifier.padding(24.dp))
@@ -939,20 +953,33 @@ private fun SkillsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             state.error?.let { err ->
                 Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(12.dp))
             }
+            var filter by remember { mutableStateOf("") }
+            OutlinedTextField(
+                value = filter,
+                onValueChange = { filter = it },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                placeholder = { Text("Filter skills") },
+                singleLine = true,
+            )
+            val q = filter.trim().lowercase()
             if (state.loadingSkills && state.skillCategories.isEmpty()) {
                 CircularProgressIndicator(modifier = Modifier.padding(24.dp))
             }
             LazyColumn(Modifier.fillMaxSize()) {
                 state.skillCategories.forEach { cat ->
+                    val list = if (q.isEmpty()) cat.skills else cat.skills.filter {
+                        it.lowercase().contains(q) || cat.name.lowercase().contains(q)
+                    }
+                    if (list.isEmpty()) return@forEach
                     item(key = "cat-" + cat.name) {
                         Text(
-                            cat.name.uppercase(Locale.US) + "  (${cat.skills.size})",
+                            cat.name.uppercase(Locale.US) + "  (${list.size})",
                             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 4.dp),
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary,
                         )
                     }
-                    items(cat.skills, key = { cat.name + "/" + it }) { name ->
+                    items(list, key = { cat.name + "/" + it }) { name ->
                         Text(
                             name,
                             modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
@@ -963,4 +990,32 @@ private fun SkillsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             }
         }
     }
+}
+
+
+@Composable
+private fun AddCronDialog(onDismiss: () -> Unit, onAdd: (String, String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var schedule by remember { mutableStateOf("") }
+    var prompt by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("New scheduled job") },
+        text = {
+            Column {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = schedule, onValueChange = { schedule = it }, label = { Text("Schedule (e.g. every 30m, 0 9 * * *)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                Spacer(Modifier.height(6.dp))
+                OutlinedTextField(value = prompt, onValueChange = { prompt = it }, label = { Text("Prompt") }, modifier = Modifier.fillMaxWidth().heightIn(min = 80.dp, max = 160.dp))
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { if (name.isNotBlank() && schedule.isNotBlank() && prompt.isNotBlank()) onAdd(name.trim(), schedule.trim(), prompt.trim()) },
+                enabled = name.isNotBlank() && schedule.isNotBlank() && prompt.isNotBlank(),
+            ) { Text("Add") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
 }
