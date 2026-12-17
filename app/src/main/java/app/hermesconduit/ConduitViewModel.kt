@@ -177,6 +177,7 @@ data class ConduitUiState(
     val terminalBusy: Boolean = false,
     val preview: PreviewPayload? = null,
     val previewLoading: Boolean = false,
+    val showSettings: Boolean = false,
     val showVoice: Boolean = false,
     val voiceOn: Boolean = false,
     val voiceTts: Boolean = false,
@@ -289,6 +290,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearError() = _state.update { it.copy(error = null) }
+
+    fun openSettings() = _state.update { it.copy(showSettings = true) }
+    fun closeSettings() = _state.update { it.copy(showSettings = false) }
+
+    /** Save what's on the connection fields and dial again. */
+    fun saveAndReconnect() {
+        disconnect()
+        connect()
+    }
 
     private fun startConnectionService() {
         val ctx = getApplication<Application>()

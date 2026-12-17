@@ -29,9 +29,7 @@ fun renderMarkdown(source: String, codeBg: Color, linkColor: Color): AnnotatedSt
             val trimmed = line.trimStart()
             if (trimmed.startsWith("```")) {
                 if (inFence) {
-                    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
-                        append(fence.toString().trimEnd('\n'))
-                    }
+                    appendCodeBlock(fence.toString().trimEnd('\n'), codeBg, linkColor)
                     append("\n")
                     fence.clear()
                     inFence = false
@@ -106,11 +104,82 @@ fun renderMarkdown(source: String, codeBg: Color, linkColor: Color): AnnotatedSt
             i++
         }
         if (inFence) {
-            withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
-                append(fence.toString().trimEnd('\n'))
-            }
+            appendCodeBlock(fence.toString().trimEnd('\n'), codeBg, linkColor)
         }
     }
+
+private val CODE_KEYWORDS = setOf(
+    "fun", "val", "var", "if", "else", "when", "for", "while", "do", "return", "break", "continue",
+    "class", "object", "interface", "enum", "data", "import", "package", "try", "catch", "finally",
+    "throw", "this", "super", "null", "true", "false", "in", "is", "as", "by", "lateinit", "suspend",
+    "def", "lambda", "async", "await", "yield", "pass", "None", "True", "False", "and", "or", "not",
+    "with", "except", "raise", "from", "global", "nonlocal", "elif",
+    "function", "const", "let", "new", "typeof", "undefined", "export", "default", "extends", "switch",
+    "case", "public", "private", "static", "void", "int", "string", "bool", "struct", "type",
+    "func", "go", "defer", "range", "chan", "map", "fn", "pub", "use", "mod", "impl", "trait", "match",
+)
+
+/** Fenced code with a light token pass: comments, strings, numbers, keywords. */
+private fun AnnotatedString.Builder.appendCodeBlock(text: String, codeBg: Color, accent: Color) {
+    withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = codeBg)) {
+        var i = 0
+        while (i <= text.length) {
+            val nl = text.indexOf('\n', i)
+            val end = if (nl < 0) text.length else nl
+            appendHighlightedLine(text.substring(i, end), accent)
+            if (nl < 0) break
+            append("\n")
+            i = nl + 1
+        }
+    }
+}
+
+private fun AnnotatedString.Builder.appendHighlightedLine(line: String, accent: Color) {
+    var i = 0
+    while (i < line.length) {
+        val c = line[i]
+        if ((c == '#' && (i == 0 || line[i - 1].isWhitespace())) || line.startsWith("//", i)) {
+            withStyle(SpanStyle(color = Color(0xFF8A8A8A), fontStyle = FontStyle.Italic)) {
+                append(line.substring(i))
+            }
+            return
+        }
+        if (c == '"' || c == '\'') {
+            val q = c
+            var j = i + 1
+            while (j < line.length) {
+                if (line[j] == '\\') { j += 2; continue }
+                if (line[j] == q) { j++; break }
+                j++
+            }
+            val stop = j.coerceAtMost(line.length)
+            withStyle(SpanStyle(color = Color(0xFF98C379))) { append(line.substring(i, stop)) }
+            i = stop
+            continue
+        }
+        if (c.isDigit() && (i == 0 || !line[i - 1].isLetterOrDigit())) {
+            var j = i
+            while (j < line.length && (line[j].isDigit() || line[j] == '.')) j++
+            withStyle(SpanStyle(color = Color(0xFFD19A66))) { append(line.substring(i, j)) }
+            i = j
+            continue
+        }
+        if (c.isLetter() || c == '_') {
+            var j = i
+            while (j < line.length && (line[j].isLetterOrDigit() || line[j] == '_')) j++
+            val word = line.substring(i, j)
+            if (word in CODE_KEYWORDS) {
+                withStyle(SpanStyle(color = accent, fontWeight = FontWeight.Medium)) { append(word) }
+            } else {
+                append(word)
+            }
+            i = j
+            continue
+        }
+        append(c)
+        i++
+    }
+}
 
 private fun isTableRow(line: String): Boolean {
     val t = line.trim()

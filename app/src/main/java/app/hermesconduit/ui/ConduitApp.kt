@@ -90,6 +90,7 @@ import app.hermesconduit.FsFile
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import app.hermesconduit.BuildConfig
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.CronJob
 import app.hermesconduit.McpServer
@@ -122,6 +123,7 @@ fun ConduitApp(vm: ConduitViewModel) {
                 state.showTerminal -> TerminalScreen(state, vm)
                 state.showFiles -> FilesScreen(state, vm)
                 state.showVoice -> VoiceScreen(state, vm)
+                state.showSettings -> SettingsScreen(state, vm)
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
@@ -260,6 +262,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         DropdownMenuItem(
                             text = { Text("Files") },
                             onClick = { menu = false; vm.openFiles() },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Settings") },
+                            onClick = { menu = false; vm.openSettings() },
                         )
                         DropdownMenuItem(
                             text = { Text("Disconnect") },
@@ -1524,6 +1530,87 @@ private fun VoiceScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 enabled = state.voiceTranscript.isNotBlank(),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Send transcript to chat") }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = { vm.closeSettings() }) {
+                        Icon(Icons.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+            )
+        },
+    ) { pad ->
+        Column(
+            modifier = Modifier.padding(pad).fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
+        ) {
+            state.error?.let { err ->
+                Text(err, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(bottom = 8.dp))
+            }
+            Text("Connection", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = state.baseUrl,
+                onValueChange = vm::setBaseUrl,
+                label = { Text("Dashboard URL") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = state.username,
+                onValueChange = vm::setUsername,
+                label = { Text("Username") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = state.password,
+                onValueChange = vm::setPassword,
+                label = { Text("Password") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = state.token,
+                onValueChange = vm::setToken,
+                label = { Text("Bearer token (optional)") },
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation(),
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(16.dp))
+            Row {
+                Button(onClick = {
+                    vm.closeSettings()
+                    vm.saveAndReconnect()
+                }) { Text("Save & reconnect") }
+                Spacer(Modifier.width(12.dp))
+                TextButton(onClick = {
+                    vm.closeSettings()
+                    vm.disconnect()
+                }) { Text("Disconnect") }
+            }
+            Spacer(Modifier.height(24.dp))
+            Text("About", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "Hermes Conduit for Android " + BuildConfig.VERSION_NAME + " — native client for the Hermes gateway (WS JSON-RPC + dashboard HTTP).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
