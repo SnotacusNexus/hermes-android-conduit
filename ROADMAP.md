@@ -10,17 +10,19 @@ Checked boxes are in the code today.
 - [x] Open a chat with history (`session.resume`)
 - [x] Send prompt, stream deltas, complete message, interrupt
 - [x] Markdown subset (fenced code, inline code, bold, italic, headings, bullets, links)
-- [ ] Tool-call rows + reasoning fold (reasoning shows as a Thinking… label today)
+- [x] Tool-call rows + reasoning fold (▸ Thinking toggle expands reasoning; tool rows show ⚙ tool name)
 - [ ] Settings screen (server, token, theme)
 - [ ] Persist last-open chat
 
 ## Chat
 
 - [ ] Markdown, syntax highlighting, math, Mermaid, task lists
-- [ ] Thinking / tool calls / steps live and folded
+- [x] Thinking / tool calls live and folded
+- [x] Long-press a message to copy its text
 - [ ] Rich cards (maps, places, media, diff, review)
 - [ ] HTML `::preview` pages inline (WebView)
-- [ ] Attachments: photos, camera, files, audio, paste-to-attachment
+- [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)
+- [ ] Attachments: camera, files, audio, paste-to-attachment
 - [ ] Image mosaic, viewer, swipe, save/share
 - [ ] Steer / queue / stop; context meter, Compress Now, cost
 - [x] Rename / archive / delete sessions (row ⋮ menu: `session.mutate` operation=rename|archive|delete on the authority, `session.title`/`session.archive`/`session.delete` otherwise)

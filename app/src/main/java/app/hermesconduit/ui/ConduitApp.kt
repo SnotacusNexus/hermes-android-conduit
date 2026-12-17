@@ -1,6 +1,8 @@
 package app.hermesconduit.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,7 +23,16 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import android.widget.Toast
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -58,6 +69,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -261,6 +273,19 @@ private fun SessionItem(
 @Composable
 private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var draft by remember { mutableStateOf("") }
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
+            val rawName = uri.lastPathSegment?.substringAfterLast('/') ?: "image.jpg"
+            val name = if (rawName.contains('.')) rawName else "$rawName.jpg"
+            scope.launch(Dispatchers.IO) {
+                val bytes = runCatching { ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } }.getOrNull()
+                if (bytes != null) vm.attachImage(name, mime, bytes)
+            }
+        }
+    }
     val submit = {
         val t = draft.trim()
         if (t.isNotEmpty()) {
@@ -305,14 +330,24 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
             )
         },
         bottomBar = {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .navigationBarsPadding()
                     .imePadding()
                     .padding(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (state.attachments.isNotEmpty()) {
+                    Row(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+                        for (a in state.attachments) {
+                            TextButton(onClick = { vm.removeAttachment(a) }) { Text("📎 ${a.name} ✕") }
+                        }
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { pickImage.launch("image/*") }) {
+                    Icon(Icons.Filled.AttachFile, contentDescription = "Attach image")
+                }
                 OutlinedTextField(
                     value = draft,
                     onValueChange = { draft = it },
@@ -324,6 +359,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 )
                 IconButton(onClick = { submit() }) {
                     Icon(Icons.Filled.Send, contentDescription = "Send")
+                }
                 }
             }
         },
@@ -342,8 +378,11 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(m: ChatMessage) {
+    val ctx = LocalContext.current
+    val clip = LocalClipboardManager.current
     val isUser = m.role == "user"
     var showReasoning by remember { mutableStateOf(false) }
     val bg = when {
@@ -384,7 +423,17 @@ private fun MessageBubble(m: ChatMessage) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Surface(color = bg, shape = MaterialTheme.shapes.medium) {
+            Surface(
+                color = bg,
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier.combinedClickable(
+                    onClick = { },
+                    onLongClick = {
+                        clip.setText(AnnotatedString(m.text))
+                        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+                    },
+                ),
+            ) {
                 val shown = renderMarkdown(
                     m.text.ifBlank { if (m.streaming) "…" else "" },
                     codeBg = MaterialTheme.colorScheme.surface,

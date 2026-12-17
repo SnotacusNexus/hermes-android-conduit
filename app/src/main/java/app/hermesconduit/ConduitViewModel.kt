@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -50,6 +51,8 @@ data class ClarifyRequest(val requestId: String, val sessionId: String, val ques
 
 data class ModelChoice(val provider: String, val providerName: String, val model: String)
 
+data class StagedAttachment(val path: String, val mime: String, val name: String)
+
 data class ConduitUiState(
     val baseUrl: String = "",
     val username: String = "",
@@ -70,6 +73,7 @@ data class ConduitUiState(
     val loadingModels: Boolean = false,
     val showModelPicker: Boolean = false,
     val renameTarget: SessionRow? = null,
+    val attachments: List<StagedAttachment> = emptyList(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -256,12 +260,25 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(messages = it.messages + userMsg, error = null) }
         viewModelScope.launch {
             try {
+                val authority = client.sessionAuthority.value
+                val staged = _state.value.attachments
                 // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
                 client.call("prompt.submit", buildJsonObject {
                     put("session_id", cur.id)
                     put("text", text)
-                    if (client.sessionAuthority.value) put("submission_id", UUID.randomUUID().toString())
+                    if (authority) {
+                        put("submission_id", UUID.randomUUID().toString())
+                        if (staged.isNotEmpty()) {
+                            put("attachments", buildJsonArray {
+                                for (a in staged) add(buildJsonObject {
+                                    put("path", a.path)
+                                    put("mime", a.mime)
+                                })
+                            })
+                        }
+                    }
                 })
+                _state.update { it.copy(attachments = emptyList()) }
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
             }
@@ -276,6 +293,47 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 client.call("session.interrupt", buildJsonObject { put("session_id", cur.id) })
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- attachments
+
+    fun attachImage(name: String, mime: String, bytes: ByteArray) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                val res = client.call("image.attach_bytes", buildJsonObject {
+                    put("session_id", cur.id)
+                    put("content_base64", b64)
+                    put("filename", name)
+                }, timeoutMs = 180_000)
+                val o = res.jsonObject
+                val path = o.str("path") ?: return@launch
+                val resolvedMime = o.str("mime") ?: mime
+                _state.update {
+                    it.copy(attachments = it.attachments + StagedAttachment(path, resolvedMime, o.str("name") ?: name))
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "attach failed") }
+            }
+        }
+    }
+
+    fun removeAttachment(att: StagedAttachment) {
+        val client = rpc
+        val cur = _state.value.current
+        _state.update { it.copy(attachments = it.attachments.filterNot { a -> a.path == att.path }) }
+        // On the authority the staged list lives here and is named at prompt.submit; legacy gateway
+        // keeps its own staged copy, so it has to be told to drop it.
+        if (client != null && cur != null && !client.sessionAuthority.value) {
+            viewModelScope.launch {
+                try {
+                    client.call("image.detach", buildJsonObject { put("session_id", cur.id); put("path", att.path) })
+                } catch (_: Exception) {
+                }
             }
         }
     }
