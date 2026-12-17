@@ -65,11 +65,15 @@ private fun contentText(v: JsonObject, key: String): String? {
     }
 }
 
-/** Convert a TranscriptMessage / StoredTranscriptRow to a ChatMessage. */
-fun messageFromRow(row: JsonObject): ChatMessage {
+/**
+ * Convert a TranscriptMessage / StoredTranscriptRow to a ChatMessage. An assistant row with no
+ * text and no reasoning is a tool-call turn: there's nothing to show, so it's dropped.
+ */
+fun messageFromRow(row: JsonObject): ChatMessage? {
     val role = row.str("role") ?: "assistant"
     val text = row.str("text") ?: contentText(row, "content") ?: ""
     val reasoning = row.str("reasoning") ?: row.str("reasoning_content")
+    if (role == "assistant" && text.isBlank() && reasoning.isNullOrBlank()) return null
     val rowId = row.num("row_id")?.toLong()?.toString()
     return ChatMessage(
         key = rowId ?: "row-${row.hashCode()}",

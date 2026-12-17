@@ -112,6 +112,15 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     )
     val state: StateFlow<ConduitUiState> = _state.asStateFlow()
 
+    init {
+        // Creds are saved: go straight back in on launch.
+        if (_state.value.baseUrl.isNotBlank() &&
+            (_state.value.password.isNotEmpty() || _state.value.token.isNotBlank())
+        ) {
+            connect()
+        }
+    }
+
     fun setTheme(t: String) {
         store.theme = t
         _state.update { it.copy(theme = t) }
@@ -209,6 +218,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 val arr = (res.jsonObject as? JsonObject)?.get("sessions") as? JsonArray
                 val rows = arr?.mapNotNull { (it as? JsonObject)?.let(::parseSessionRow) } ?: emptyList()
                 _state.update { it.copy(sessions = rows, loadingSessions = false) }
+                if (_state.value.current == null) restoreLastSession()
             } catch (e: Exception) {
                 _state.update { it.copy(loadingSessions = false, error = e.message) }
             }
@@ -267,8 +277,16 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun restoreLastSession() {
+        val last = store.lastSession
+        if (last.isBlank()) return
+        val row = _state.value.sessions.firstOrNull { it.id == last } ?: return
+        openSession(row)
+    }
+
     fun openSession(row: SessionRow) {
         val client = rpc ?: return
+        store.lastSession = row.id
         _state.update { it.copy(current = row, messages = emptyList(), busy = false, error = null) }
         viewModelScope.launch {
             try {
@@ -310,6 +328,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun closeSession() {
+        store.lastSession = ""
         _state.update { it.copy(current = null, messages = emptyList()) }
         loadSessions()
     }

@@ -528,7 +528,7 @@ private fun MessageBubble(m: ChatMessage) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Surface(
+            if (m.text.isNotBlank() || m.streaming) Surface(
                 color = bg,
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.combinedClickable(

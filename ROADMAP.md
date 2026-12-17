@@ -14,7 +14,7 @@ Checked boxes are in the code today.
 - [x] Theme picker (System / Light / Dark, persisted)
 - [x] Chats search filter
 - [ ] Settings screen (server, token, notifications)
-- [ ] Persist last-open chat
+- [x] Auto-connect on launch (saved creds) + reopen last chat (`last_session` pref)
 
 ## Chat
 
@@ -22,6 +22,7 @@ Checked boxes are in the code today.
 - [ ] Syntax highlighting, math, Mermaid
 - [x] Thinking / tool calls live and folded
 - [x] Long-press a message to copy its text
+- [x] Empty assistant tool-call rows and empty bubbles are dropped from the transcript
 - [ ] Rich cards (maps, places, media, diff, review)
 - [ ] HTML `::preview` pages inline (WebView)
 - [x] Photo attachments (picker → `image.attach_bytes` → chips in composer → `prompt.submit.attachments` on the authority / server staging on legacy; ✕ removes)

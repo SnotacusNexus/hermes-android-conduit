@@ -32,11 +32,17 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_THEME, "system") ?: "system"
         set(v) = prefs.edit().putString(KEY_THEME, v).apply()
 
+    /** Last chat opened, so the app comes back to it on reconnect. */
+    var lastSession: String
+        get() = prefs.getString(KEY_LAST_SESSION, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_LAST_SESSION, v).apply()
+
     companion object {
         private const val KEY_URL = "base_url"
         private const val KEY_USER = "username"
         private const val KEY_PASS = "password"
         private const val KEY_TOKEN = "token"
         private const val KEY_THEME = "theme"
+        private const val KEY_LAST_SESSION = "last_session"
     }
 }
