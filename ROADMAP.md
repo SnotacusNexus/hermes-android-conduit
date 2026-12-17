@@ -100,6 +100,6 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] Bots Home (roster grid/list/avatars, canonical Bot Chat, overview, create/delete)
 - [x] Rooms / group chats (CONTRACT_ROOMS.md): list, invites, drafts, copies, room chat via groups.* RPC, members/people, approvals, context settings, leave/disband
 - [x] In-app updates: Settings → Check for updates (download.gophernuttz.us/api/files → download → installer, daily auto-check, Chats banner)
-- [ ] Launcher icon (Android-ified iOS-style) — design in flight
+- [x] Launcher icon (Android-ified iOS-style: robot head silhouette + gold headphone / green earcup orb + gold traces; adaptive + monochrome + legacy mipmaps; design in ~/.hermes/cache/scratch/icon_design)
 - [ ] Bots Rooms follow-ons: workstream actions, holds/policy writes, edit/dup bot, avatar upload
-- [ ] Extra features backlog — docs/EXTRA_FEATURES.md
+- [x] Extra features backlog — docs/EXTRA_FEATURES.md (ranked top 15 "do next")
