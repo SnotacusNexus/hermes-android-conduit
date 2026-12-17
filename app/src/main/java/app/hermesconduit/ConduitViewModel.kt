@@ -528,6 +528,30 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Branch the conversation at this message into a new session (copies rows up to row_id). */
+    fun branchFrom(m: ChatMessage) {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        val rowId = m.key.toLongOrNull() ?: return
+        viewModelScope.launch {
+            try {
+                val res = authorityMutate(
+                    client, cur.id, "branch",
+                    buildJsonObject { put("through_message_id", rowId) },
+                    fencesGeneration = true,
+                    timeoutMs = 180_000,
+                )
+                val newId = res.jsonObject.str("branched_session_id")
+                loadSessions()
+                if (!newId.isNullOrBlank()) {
+                    openSession(SessionRow(id = newId, title = (cur.title.ifBlank { "Chat" }) + " (branch)"))
+                }
+            } catch (e: Exception) {
+                _state.update { it.copy(error = e.message ?: "branch failed") }
+            }
+        }
+    }
+
     // ------------------------------------------------------------------- cron
 
     fun openCron() {

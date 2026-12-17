@@ -35,7 +35,9 @@ Checked boxes are in the code today.
 - [x] Queue strip (queued admissions from `session.info`/resume/receipt, ✕ → `prompt.cancel`)
 - [ ] Cost ($)
 - [x] Rename / archive / delete sessions (row ⋮ menu: `session.mutate` operation=rename|archive|delete on the authority, `session.title`/`session.archive`/`session.delete` otherwise)
-- [ ] Branch, pin, Done marks, categories
+- [x] Branch from here (long-press a message → `session.mutate operation=branch payload.through_message_id` → opens the new session)
+- [x] Chat error banner (shows refused calls like session_busy, dismissible)
+- [ ] Pin, Done marks, categories
 - [ ] Projects + project chats
 - [ ] Artifacts browser, file browser/editor
 - [ ] Live Pages

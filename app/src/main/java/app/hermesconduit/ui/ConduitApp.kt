@@ -440,6 +440,21 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         }
                     }
                 }
+                state.error?.let { err ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            err,
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 3,
+                        )
+                        TextButton(onClick = { vm.clearError() }) { Text("✕") }
+                    }
+                }
                 if (state.queued.isNotEmpty()) {
                     Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
                         for (q in state.queued) {
@@ -508,7 +523,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp),
                 state = listState,
             ) {
-                items(state.messages, key = { it.key }) { m -> MessageBubble(m) }
+                items(state.messages, key = { it.key }) { m -> MessageBubble(m) { vm.branchFrom(m) } }
             }
         }
     }
@@ -516,9 +531,10 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MessageBubble(m: ChatMessage) {
+private fun MessageBubble(m: ChatMessage, onBranch: (() -> Unit)? = null) {
     val ctx = LocalContext.current
     val clip = LocalClipboardManager.current
+    var menu by remember { mutableStateOf(false) }
     val isUser = m.role == "user"
     var showReasoning by remember { mutableStateOf(false) }
     val bg = when {
@@ -564,10 +580,7 @@ private fun MessageBubble(m: ChatMessage) {
                 shape = MaterialTheme.shapes.medium,
                 modifier = Modifier.combinedClickable(
                     onClick = { },
-                    onLongClick = {
-                        clip.setText(AnnotatedString(m.text))
-                        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
-                    },
+                    onLongClick = { menu = true },
                 ),
             ) {
                 val shown = renderMarkdown(
@@ -580,6 +593,22 @@ private fun MessageBubble(m: ChatMessage) {
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     style = if (m.role == "tool" || m.role == "system") MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                 )
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                DropdownMenuItem(
+                    text = { Text("Copy") },
+                    onClick = {
+                        menu = false
+                        clip.setText(AnnotatedString(m.text))
+                        Toast.makeText(ctx, "Copied", Toast.LENGTH_SHORT).show()
+                    },
+                )
+                if (onBranch != null && m.key.toLongOrNull() != null) {
+                    DropdownMenuItem(
+                        text = { Text("Branch from here") },
+                        onClick = { menu = false; onBranch() },
+                    )
+                }
             }
         }
     }
