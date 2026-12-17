@@ -337,6 +337,19 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                     .imePadding()
                     .padding(8.dp),
             ) {
+                if (draft.startsWith("/") && !draft.contains(' ') && state.commands.isNotEmpty()) {
+                    val q = draft.drop(1).lowercase()
+                    val matches = state.commands.filter { it.name.drop(1).lowercase().startsWith(q) }.take(8)
+                    if (matches.isNotEmpty()) {
+                        Column(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
+                            for (c in matches) {
+                                TextButton(onClick = { draft = c.name + " " }, modifier = Modifier.fillMaxWidth()) {
+                                    Text("${c.name}  ${c.desc}", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
                 if (state.attachments.isNotEmpty()) {
                     Row(Modifier.fillMaxWidth().padding(bottom = 4.dp)) {
                         for (a in state.attachments) {
@@ -388,7 +401,7 @@ private fun MessageBubble(m: ChatMessage) {
     val bg = when {
         m.error -> MaterialTheme.colorScheme.errorContainer
         isUser -> MaterialTheme.colorScheme.primaryContainer
-        m.role == "tool" -> MaterialTheme.colorScheme.surfaceVariant
+        m.role == "tool" || m.role == "system" -> MaterialTheme.colorScheme.surfaceVariant
         else -> MaterialTheme.colorScheme.secondaryContainer
     }
     Row(
@@ -442,7 +455,7 @@ private fun MessageBubble(m: ChatMessage) {
                 Text(
                     text = shown,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    style = if (m.role == "tool") MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
+                    style = if (m.role == "tool" || m.role == "system") MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium,
                 )
             }
         }

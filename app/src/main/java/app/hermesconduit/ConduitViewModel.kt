@@ -53,6 +53,8 @@ data class ModelChoice(val provider: String, val providerName: String, val model
 
 data class StagedAttachment(val path: String, val mime: String, val name: String)
 
+data class CommandEntry(val name: String, val desc: String)
+
 data class ConduitUiState(
     val baseUrl: String = "",
     val username: String = "",
@@ -74,6 +76,7 @@ data class ConduitUiState(
     val showModelPicker: Boolean = false,
     val renameTarget: SessionRow? = null,
     val attachments: List<StagedAttachment> = emptyList(),
+    val commands: List<CommandEntry> = emptyList(),
 )
 
 class ConduitViewModel(app: Application) : AndroidViewModel(app) {
@@ -234,6 +237,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         model = curModel?.let { m -> if (!curProv.isNullOrBlank()) "$curProv/$m" else m },
                     )
                 }
+                loadCommands()
                 // Approvals/clarify requests still waiting (reconnect snapshot).
                 (res.jsonObject["open_requests"] as? JsonArray)?.forEach { el ->
                     val o = el as? JsonObject ?: return@forEach
@@ -260,6 +264,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(messages = it.messages + userMsg, error = null) }
         viewModelScope.launch {
             try {
+                if (text.startsWith("/")) {
+                    val res = client.call("slash.exec", buildJsonObject {
+                        put("session_id", cur.id)
+                        put("command", text)
+                    }, timeoutMs = 120_000)
+                    val o = res.jsonObject
+                    val out = listOfNotNull(o.str("output"), o.str("display"), o.str("message"), o.str("notice"))
+                        .firstOrNull { it.isNotBlank() } ?: o.str("type") ?: "ok"
+                    _state.update {
+                        it.copy(messages = it.messages + ChatMessage(key = "cmd-" + UUID.randomUUID(), role = "system", text = out))
+                    }
+                    return@launch
+                }
                 val authority = client.sessionAuthority.value
                 val staged = _state.value.attachments
                 // A session authority admits a prompt by its own id and rejects extra keys like `surface`.
@@ -293,6 +310,27 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 client.call("session.interrupt", buildJsonObject { put("session_id", cur.id) })
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message) }
+            }
+        }
+    }
+
+    // ----------------------------------------------------------- slash commands
+
+    fun loadCommands() {
+        val client = rpc ?: return
+        val cur = _state.value.current ?: return
+        viewModelScope.launch {
+            try {
+                val res = client.call("commands.catalog", buildJsonObject { put("session_id", cur.id) }, timeoutMs = 60_000)
+                val pairs = res.jsonObject["pairs"] as? JsonArray
+                val list = pairs?.mapNotNull { el ->
+                    val arr = el as? JsonArray ?: return@mapNotNull null
+                    val name = (arr.getOrNull(0) as? JsonPrimitive)?.content ?: return@mapNotNull null
+                    val desc = (arr.getOrNull(1) as? JsonPrimitive)?.content ?: ""
+                    CommandEntry(name, desc)
+                } ?: emptyList()
+                if (list.isNotEmpty()) _state.update { it.copy(commands = list) }
+            } catch (_: Exception) {
             }
         }
     }

@@ -35,7 +35,7 @@ Checked boxes are in the code today.
 
 - [x] Approvals (server→client `approval` request → choice back as the JSON-RPC response)
 - [x] Clarify questions (server→client `clarify` request, single/multiple questions, choice buttons)
-- [ ] Slash commands (`slash.exec`, `command.dispatch`)
+- [x] Slash commands (`commands.catalog` suggestions while typing `/…` → `slash.exec`, output shown as a system bubble)
 
 ## Voice
 
