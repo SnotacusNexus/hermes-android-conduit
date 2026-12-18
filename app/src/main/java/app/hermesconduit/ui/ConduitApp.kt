@@ -2796,7 +2796,7 @@ private fun AndroidAutoSettingsSection(state: ConduitUiState, vm: ConduitViewMod
         Column(Modifier.weight(1f)) {
             Text("Listen on Android Auto", style = MaterialTheme.typography.titleSmall)
             Text(
-                "Start a Local Live voice chat when Android Auto connects. Android has no always-on wake phrase; the connect wiring lands with the car voice screen.",
+                "Start a Local Live voice chat when Android Auto connects (phone mic + phone audio; there is no always-on wake phrase on Android).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

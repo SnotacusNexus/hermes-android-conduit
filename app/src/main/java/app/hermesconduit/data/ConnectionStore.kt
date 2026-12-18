@@ -157,7 +157,7 @@ class ConnectionStore(context: Context) {
 
     /**
      * Android Auto analogue of CarPlay's "Listen on CarPlay" wake phrase: start a Local Live voice
-     * chat when Android Auto connects. Stored now; the connect wiring lands with the car voice screen.
+     * chat when Android Auto connects (ConduitCarSession.onCreateScreen → VM startLocalLiveForCar).
      */
     var aaListenOnAuto: Boolean
         get() = prefs.getBoolean(KEY_AA_LISTEN_ON_AUTO, false)

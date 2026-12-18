@@ -37,6 +37,13 @@ class ConduitCarSession : Session() {
     override fun onCreateScreen(intent: Intent): Screen {
         // Tier 0: CarInfo model/speed/fuel/range/odometer listeners (read-only).
         CarAutoBridge.startVehicleTelemetry(carContext)
+        // Settings → Android Auto → Listen on Android Auto: when AA connects, start a Local Live
+        // call through the same VM path (without pulling the phone's call screen to the front).
+        runCatching {
+            if (CarAutoBridge.store(carContext).aaListenOnAuto) {
+                CarAutoBridge.listenOnAutoConnect(CarAutoBridge.vm(carContext))
+            }
+        }
         return CarHomeScreen(carContext)
     }
 }

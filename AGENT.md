@@ -1676,7 +1676,8 @@ gate), `device_store.py` op list, `dashboard/api/capabilities.py` cap `device-st
 ## Android Auto (Phase 0+1): CarAppService templates + MessagingStyle + DHU verification
 
 Design: `docs/CONTRACT_ANDROID_AUTO.md`. Phase 0+1 shipped in this slice; Phase 2 (CarVoiceScreen,
-earcons, in-car Local Live audio) and Phase 3 (Telecom "Call Hermes", media browse tree) not built.
+earcons, in-car Local Live audio) shipped in the next slice (see "Android Auto Phase 2" below);
+Phase 3 (Telecom "Call Hermes", media browse tree) not built.
 
 - **Gradle / manifest**: `androidx.car.app:app:1.8.0` + `app-projected:1.8.0`
   (`app/build.gradle.kts`). `AndroidManifest.xml`: `com.google.android.gms.car.application` →
@@ -1749,7 +1750,8 @@ earcons, in-car Local Live audio) and Phase 3 (Telecom "Call Hermes", media brow
 - **Not exercised / deferred**: `ConversationCallback.onTextReply` dictation (no Assistant voice
   dictation in DHU; Reply button present but not spoken), on-car Local Live audio routing,
   shortcut add → tap-from-car round trip, Choose-a-chat-first reorder, Mark-as-read tap from AA.
-  CarVoiceScreen + earcons + audio focus (Phase 2), Telecom CALLING + media tree (Phase 3).
+  (CarVoiceScreen + earcons + audio focus landed in Phase 2 below; Telecom CALLING + media tree
+  remain Phase 3.)
 
 ### DHU on this box — how to actually run it (learned the hard way)
 
@@ -1772,10 +1774,20 @@ earcons, in-car Local Live audio) and Phase 3 (Telecom "Call Hermes", media brow
   started via `su -c am start -n …`); tap Continue (phone coords ~750,2126) once and the DHU
   leaves "When safe, check your phone to start Android Auto" and shows AA.
 - UI: Hyprland window `desktop-head-unit` at 1927,782 1267x1381 → `grim -g "1927,782 1267x1381"
-  out.png`. **`xdotool` does not move the Hyprland cursor** (hyprctl cursorpos unchanged); use
-  `ydotool` (`YDOTOOL_SOCKET=/run/user/1000/.ydotool_socket`) with damped relative moves in a
-  `hyprctl cursorpos` feedback loop (`~/.hermes/cache/scratch/click_dhu.py X Y --click`). Window
-  coords = screenshot_px × 1.3335 + (1927, 782).
+  out.png`. **`xdotool` does not move the Hyprland cursor** (hyprctl cursorpos unchanged) for
+  ydotool needs; use `ydotool` (`YDOTOOL_SOCKET=/run/user/1000/.ydotool_socket`) with damped
+  relative moves in a `hyprctl cursorpos` feedback loop (`~/.hermes/cache/scratch/click_dhu.py X Y --click`).
+  **But SDL input to the DHU works with `xdotool` on its X11 window** (`DISPLAY=:0 xdotool search
+  --name "Desktop Head Unit"`): `mousemove --window $WID X Y click 1`, and slow drags with
+  `mousedown 1` + `mousemove_relative` steps + `mouseup 1` to scroll lists (wheel doesn't scroll).
+  Window coords == the 1900x1026 DHU screenshot pixels (displayed/2x when viewing downscaled).
+  If SDL_Init fails with "wayland not available", set `SDL_VIDEODRIVER=x11` (this run) — the
+  window then lands tiled at [3206,1479] 1267x684 (`grim -g "3206,1479 1267x684"`).
+- AA preflight/TapHeadUnit: when DHU sits on "Waiting for phone..." and the phone shows
+  `frx.phonescreen.TapHeadUnitActivity` ("select Android Auto on your vehicle screen"), enable
+  `car_force_logging=true` in `action_developer_settings.xml` (stop AA first), start the head-unit
+  service, then launch DHU; projection starts and the launcher appears. Opening the Vehicle
+  screen triggers `CarAppPermissionActivity` (grant the three CAR_* permissions on the phone).
 - The phone's AA projection is a **live device**: the owner may be using the phone while you poke
   it; don't rely on long UI scripts staying in the foreground.
 
@@ -1842,21 +1854,111 @@ not built.
   slots (≤255; `ExtrasPanelsUi.showVehicle` added no `ConduitUiState` param).
 - `aapt2 dump permissions` on `app-debug.apk` lists the three `com.google.android.gms.permission.CAR_*`
   permissions.
+- **DHU + phone verification (2026-12-18, follow-up):** DHU (AA 18.1, `default_sensors.ini`,
+  SDL X11) → Hermes → Vehicle shows **Model "2015 Google Desktop Head Unit"** (fetchModel
+  SUCCESS), Speed/Fuel/Range `—` before sensors feed
+  (`~/.hermes/cache/scratch/aa_vehicle_dhu.png`). After feeding the DHU console
+  `speed 0`, `fuel 50`, `range 420`, `odometer 12345 12` the screen shows **Speed 0 km/h,
+  Fuel 50%, Range 420 km, Odometer 12 km**, Source "Android Auto (CarInfo) — read-only · updated"
+  (`aa_vehicle_dhu2.png`, `aa_vehicle_dhu_populated.png`, `aa_vehicle_dhu_bottom.png`).
+  **Gotcha:** opening Vehicle the first time launches `CarAppPermissionActivity` on the phone to
+  grant `CAR_SPEED`/`CAR_FUEL`/`CAR_MILEAGE`; listeners registered before the grant stay silent
+  ("—"), so sensors only populated after force-stopping the app (AA rebound `CarAppService` and
+  re-registered listeners with permissions granted). Phone Vehicle screen (Chats overflow →
+  Vehicle) shows the same live data + "from Android Auto · read-only · updated HH:mm:ss" + Sources
+  "Android Auto (CarInfo) — read-only — Connected" (`~/.hermes/cache/scratch/vehicle_screen.png`);
+  no FATAL in logcat.
 
 ### Not verified / deferred (honest state)
 
-- Phone install/launch and the phone Vehicle screenshot (`~/.hermes/cache/scratch/vehicle_screen.png`)
-  were **not** captured: the phone's wireless adb was unreachable (mdns advertised
-  `adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp` at `192.168.10.159:39599`, connection refused;
-  no open TCP port in 30000-45000 on 192.168.10.159; ping alive). No device-UI evidence yet.
-- AA/DHU `Vehicle` template screenshots (`aa_vehicle_*.png`) were **not** captured for the same
-  reason — DHU needs the phone's head-unit server. DHU mock-vs-real CarInfo notes for the next
-  attempt: `~/Android/Sdk/extras/google/auto/config/default_sensors.ini` enables `fuel`,
-  `odometer`, `speed`, `toll_card` sensors (default.ini does not); the DHU binary has console
-  commands `fuel <percent>`, `lowfuel on|off`, `odometer <kms> [trip_kms]`, `range <kms>`,
-  `speed <m/s>` (strings in `desktop-head-unit`; not exercised here).
+- (Superseded 2026-12-18) The phone + DHU Vehicle evidence originally missing; the wireless adb
+  endpoint for this run was `adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp`. Screenshots are
+  listed in "Verified" above.
+- **Known bug, not fixed in this slice:** first-open CarInfo listeners are added before the
+  `CarAppPermissionActivity` grant and don't re-register on grant, so values stay "—" until an AA
+  session restart (`CarVehicleTelemetry.start()` could re-add listeners in the
+  `requestPermissions` callback).
 - Dependence on the sideload/AAXLU gate is unchanged (`CONTRACT_ANDROID_AUTO.md` spike #1).
 - Not built (later phases): OBD-II ELM327/STN/CAN transports, `vehicle.*` ops on the device
   channel, `CarSensors` (compass/accel), `fetchEnergyProfile`, Tier 3. The phone screen only sees
   CarInfo data when an AA session has populated the in-process singleton bridge (known limit:
   CarInfo is only readable from the car context).
+
+## Android Auto Phase 2 — CarVoiceScreen, earcons, audio focus, Listen on Android Auto
+
+Contract: `docs/CONTRACT_ANDROID_AUTO.md` §3.5, §3.8, §4 Phase 2. Builds on Phase 0+1; no new
+`ConduitUiState` top-level fields (measured 211 declared / 219 synthetic JVM ctor slots ≤255).
+
+- **`car/CarVoiceScreen.kt`** (new): `CarVoiceState` (READY/LISTENING/THINKING/SPEAKING/ERROR) +
+  pure `carVoiceStateOf(LocalLiveUi)` mirroring iOS `CarPlayVoiceStateMapping` /
+  contract §3.5: `error` → Error; no call → Ready; starting / not ready → Thinking ("Setting up the
+  speech server…"); muted → Ready (muted); speaking → Speaking; else Listening.
+  `carVoiceButtons(state, muted, active)` mirrors `CarPlayVoiceButton.buttons`: Ready/Error →
+  **Listen** (`vm.startLocalLiveForCar` via bridge; refreshes status/toast if unavailable) +
+  **Browse** (`screenManager.pop`); active → **Mute/Unmute** (`toggleLocalLiveMute`) + **End**
+  (`stopLocalLive` + pop); Speaking → **Stop** (`interruptLocalLive`) + **End**. `ListTemplate`
+  titled "Voice": first row is the state (never a transcript/reply text), then the action rows.
+  Earcons collector plays `CarEarcons` on Listening→Thinking and →Error when
+  `store.aaStatusSounds` is on; `CarAutoBridge.observeLocalLive(this)` invalidates on changes.
+  Never uses `voice.record` (Classic host mic).
+- **`car/CarEarcons.kt`** (new): `CarEarcon` SENT/FAILED, `carEarconFor(old, new)` (same rules as
+  `CarPlayEarcons.swift:15-36`), `carEarconNotes` (660→880 Hz 70/90 ms rise; 330 Hz 160 ms fail),
+  `synthesizeEarconPcm16` (sine, 8 ms fades, 35% volume) and `CarEarconPlayer` (AudioTrack
+  MODE_STATIC, `USAGE_ASSISTANCE_SONIFICATION`, background daemon thread, throttled 120 ms,
+  best-effort). No sound asset files.
+- **`car/CarAutoBridge.kt`**: added `localLive: StateFlow<LocalLiveUi>` mirrored from
+  `vm.state.localLive` once per VM (`mirrorLocalLive`, called from `acquire` and screens),
+  `observeLocalLive(screen)` (signature-based invalidate), `localLiveSignature`,
+  `listenOnAutoConnect(vm)` (waits ≤25 s for connected + `local-live` capability, then calls
+  `vm.startLocalLiveForCar()`), `startLocalLiveForCar(vm)`; `startLocalLive(vm)` now routes
+  through the car-initiated VM entry point so car calls request audio focus.
+- **`car/ConduitCarAppService.kt`**: `ConduitCarSession.onCreateScreen` checks
+  `ConnectionStore.aaListenOnAuto` and calls `listenOnAutoConnect` — "Listen on Android Auto"
+  auto-starts a Local Live call when AA connects; the VM path keeps `localLive.show=false` so the
+  phone's screen is not pulled over (doesn't fight the Activity flow).
+- **`ConduitViewModel.kt`**: private `startLocalLiveForCar()` (loads status if needed, marks
+  `localLiveCarPending`, auto-starts when `/local-live/status` reports available, or surfaces the
+  host reason as the call error for the car's Error state); private
+  `localLiveCarCall`/`localLiveCarPending` flags, no new `ConduitUiState` fields.
+  **Audio focus:** car-originated calls request `AUDIOFOCUS_GAIN_TRANSIENT` with
+  `USAGE_MEDIA`/`CONTENT_TYPE_SPEECH` via `AudioFocusRequest` (API 26+), abandon it in
+  `stopLocalLive`; `AUDIOFOCUS_LOSS` / `LOSS_TRANSIENT` posts `stopLocalLive()` on the main
+  thread when a car call is active (call ends cleanly, no crash); `CAN_DUCK` ignored. Phone-started
+  calls don't request focus (phone behaviour unchanged). `loadLocalLiveStatus` gained the
+  pending-car-start hook; `stopLocalLive` clears the car flags + releases focus.
+  (Local Live is still started from the VM's `viewModelScope`; background-mic restrictions on
+  Android 14 when the Activity isn't foreground are unchanged — the car call needs the app allowed
+  to record / a foreground service of type microphone for long background runs.)
+- **`car/CarHomeScreen.kt`**: Talk **New voice chat** pushes `CarVoiceScreen` + starts Local Live
+  (when available; else opens it with a toast/status refresh); Talk status row pushes the voice
+  screen; **Continue** now goes to the voice screen + starts Local Live when available (falls back
+  to `ConversationScreen` when Local Live isn't); Voice tab gained **Voice controls (Local Live)**
+  row (pushes voice screen + starts when available) and the Classic row/subtitle now says it is
+  not usable in the car (host mic).
+- **`ui/ConduitApp.kt` / `data/ConnectionStore.kt`**: updated the Listen on Android Auto caption
+  and pref comment (now wired).
+- **`app/src/test/.../car/CarVoiceStateTest.kt`** (new): 5 JVM tests for the state mapping, button
+  policy, earcon transitions/notes and PCM synthesis (1280 samples at 8 kHz, zero edges).
+
+### Verified for Phase 2 (2026-12-18, phone `adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp` + DHU)
+
+- `:app:assembleDebug` green; `:app:testDebugUnitTest` green (Vehicle 4 + Voice 5 tests).
+  Installed with `install -r`, launched, **no FATAL** in logcat.
+- DHU (SDL X11, `default_sensors.ini`, AA 18.1) → Hermes → Talk → **New voice chat**:
+  `CarVoiceScreen` shows **Thinking… / "Setting up the speech server…"** with **Mute / End**
+  (`~/.hermes/cache/scratch/aa_voice_ready.png`), then **Error** with the host reason and
+  **Listen / Browse** (`aa_voice_after3s.png`, `aa_voice_error2.png`). Tapping **Listen** retried
+  (Thinking → Error again, `aa_voice_listen_retry.png`); **Browse** popped back to Talk with the
+  status row `Local Live · Error` (`aa_voice_browse_back.png`). Voice tab shows the new
+  "Voice controls (Local Live)" row + Classic "Not usable in the car" note
+  (`aa_voice_tab_p2.png`).
+- **Listen on Android Auto**: pref flipped to `aa_listen_on_auto=true`, app force-stopped →
+  AA rebound `ConduitCarAppService` → Local Live auto-started (Talk showed `Local Live · Error`
+  without any tap; speech server `192.168.9.104:8765` was down so Error is the expected state)
+  while the phone stayed on its launcher (no call screen pulled up,
+  `aa_talk_listen_auto.png`, `phone_listen_auto_1.png`). Pref restored to false afterwards.
+- **Not exercised:** Listening / Speaking / Mute / Unmute / Stop / End success paths (speech
+  server unreachable: phone ping to 192.168.9.104 failed and the host relay returned 4502); real
+  in-car audio routing / phone-mic-while-screen-off; audible earcon playback (synth/transition
+  unit-tested only); foreground-service background mic on Android 14. Audio focus request is
+  wired for car calls (not visible in DHU audio).

@@ -8,16 +8,21 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.lifecycle.lifecycleScope
 import app.hermesconduit.ConduitUiState
 import app.hermesconduit.ConduitViewModel
+import app.hermesconduit.LocalLiveUi
 import app.hermesconduit.ReplyReceiver
 import app.hermesconduit.data.ConnectionStore
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * State bridge between the Android Auto template screens (same process as the phone app) and the
@@ -35,13 +40,18 @@ object CarAutoBridge {
     @Volatile
     private var ownedVm: ConduitViewModel? = null
 
+    /** Background scope for bridge-owned observers (process-lifetime singleton, never leaks the VM). */
+    private val bridgeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
     /** Returns the process's live VM or creates one (registering as `ConduitViewModel.instance`). */
     fun acquire(app: Application): ConduitViewModel {
-        synchronized(lock) {
-            ConduitViewModel.instance?.let { return it }
-            val vm = ConduitViewModel(app)
-            return ConduitViewModel.instance ?: vm.also { ownedVm = it }
+        val vm = synchronized(lock) {
+            ConduitViewModel.instance?.let { return@synchronized it }
+            val created = ConduitViewModel(app)
+            ConduitViewModel.instance ?: created.also { ownedVm = it }
         }
+        mirrorLocalLive(vm)
+        return vm
     }
 
     /** Application context from a [CarContext] (screen/service) → the bridge VM. */
@@ -117,6 +127,70 @@ object CarAutoBridge {
 
     fun store(ctx: Context): ConnectionStore = ConnectionStore(ctx.applicationContext ?: ctx)
 
+    // ---- Local Live snapshot for the car voice screen (docs/CONTRACT_ANDROID_AUTO.md §3.5) ----
+
+    private val _localLive = MutableStateFlow(LocalLiveUi())
+
+    /** Latest Local Live state mirrored out of the VM, observed by [CarVoiceScreen]. */
+    val localLive: StateFlow<LocalLiveUi> = _localLive.asStateFlow()
+
+    @Volatile
+    private var localLiveMirroredVm: ConduitViewModel? = null
+
+    /** Mirrors `vm.state.localLive` into [localLive] once per VM (idempotent). */
+    fun mirrorLocalLive(vm: ConduitViewModel) {
+        synchronized(lock) {
+            if (localLiveMirroredVm === vm) return
+            localLiveMirroredVm = vm
+            _localLive.value = vm.state.value.localLive
+            bridgeScope.launch {
+                vm.state
+                    .map { it.localLive }
+                    .distinctUntilChanged()
+                    .collect { _localLive.value = it }
+            }
+        }
+    }
+
+    /** Calls [Screen.invalidate] when the Local Live state changes; dies with the screen. */
+    fun observeLocalLive(screen: Screen) {
+        runCatching {
+            screen.lifecycleScope.launch(Dispatchers.Main.immediate) {
+                localLive
+                    .map { localLiveSignature(it) }
+                    .distinctUntilChanged()
+                    .collect {
+                        runCatching { screen.invalidate() }
+                    }
+            }
+        }
+    }
+
+    fun localLiveSignature(ll: LocalLiveUi): String = buildString {
+        append(ll.statusLoaded).append('|').append(ll.available).append('|')
+        append(ll.starting).append('|').append(ll.connected).append('|').append(ll.ready).append('|')
+        append(ll.muted).append('|').append(ll.speaking).append('|').append(ll.error).append('|')
+        append(ll.reason).append('|').append(ll.agentMode)
+    }
+
+    /**
+     * "Listen on Android Auto" (Settings → Android Auto): once AA connects and the VM is connected,
+     * start a Local Live call using the same VM path as the phone, without opening the phone screen.
+     */
+    fun listenOnAutoConnect(vm: ConduitViewModel) {
+        runCatching {
+            mirrorLocalLive(vm)
+            bridgeScope.launch {
+                // Wait for the connection AND the conduit_push capability probe (local-live).
+                val st = withTimeoutOrNull(25000L) {
+                    vm.state.first { it.connected && "local-live" in it.capabilities }
+                } ?: return@launch
+                if (st.localLive.connected || st.localLive.starting) return@launch
+                vm.startLocalLiveForCar()
+            }
+        }
+    }
+
     // ---- existing VM actions the car screens call ----
 
     fun requestOpenSession(vm: ConduitViewModel, sessionId: String) {
@@ -145,8 +219,14 @@ object CarAutoBridge {
         runCatching { vm.refreshLocalLiveStatus() }
     }
 
+    /** Car voice screen Listen / Talk "New voice chat": a car-initiated Local Live call (audio focus). */
     fun startLocalLive(vm: ConduitViewModel) {
-        runCatching { vm.startLocalLive() }
+        runCatching { vm.startLocalLiveForCar() }
+    }
+
+    /** Car-initiated start ("Listen on Android Auto"): keeps the phone call screen closed. */
+    fun startLocalLiveForCar(vm: ConduitViewModel) {
+        runCatching { vm.startLocalLiveForCar() }
     }
 
     fun toggleLocalLiveMute(vm: ConduitViewModel) {

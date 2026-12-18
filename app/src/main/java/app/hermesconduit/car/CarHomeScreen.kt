@@ -104,7 +104,9 @@ class CarTalkScreen(carContext: CarContext) : Screen(carContext) {
                 carRow(
                     "Local Live · $status",
                     ll.error ?: "Phone mic + phone audio (state on your phone)",
-                ),
+                ) {
+                    screenManager.push(CarVoiceScreen(carContext))
+                },
             )
         }
 
@@ -118,12 +120,12 @@ class CarTalkScreen(carContext: CarContext) : Screen(carContext) {
                 if (!st.connected) {
                     CarToast.makeText(carContext, "Not connected", CarToast.LENGTH_SHORT).show()
                 } else if (ll.available) {
+                    screenManager.push(CarVoiceScreen(carContext))
                     CarAutoBridge.startLocalLive(vm)
-                    CarToast.makeText(carContext, "Starting Local Live voice chat", CarToast.LENGTH_SHORT).show()
                 } else {
-                    CarAutoBridge.openLocalLive(vm)
+                    screenManager.push(CarVoiceScreen(carContext))
                     CarAutoBridge.refreshLocalLiveStatus(vm)
-                    CarToast.makeText(carContext, "Open Hermes on your phone to start Local Live", CarToast.LENGTH_LONG).show()
+                    CarToast.makeText(carContext, "Local Live is not available — see your phone", CarToast.LENGTH_LONG).show()
                 }
             },
         )
@@ -131,7 +133,13 @@ class CarTalkScreen(carContext: CarContext) : Screen(carContext) {
         st.current?.let { cur ->
             list.addItem(
                 carRow("Continue", cur.title.trim().ifBlank { "Current chat" }) {
-                    screenManager.push(ConversationScreen(carContext, cur.id))
+                    // CarPlay's Continue row: talk in the chat that's open on the phone.
+                    if (ll.available) {
+                        screenManager.push(CarVoiceScreen(carContext))
+                        CarAutoBridge.startLocalLive(vm)
+                    } else {
+                        screenManager.push(ConversationScreen(carContext, cur.id))
+                    }
                 },
             )
         }
@@ -275,6 +283,19 @@ class CarVoicePickScreen(carContext: CarContext) : Screen(carContext) {
 
         list.addItem(
             carRow(
+                "Voice controls (Local Live)",
+                if (!st.connected) "Connecting…"
+                else if (ll.available) "Talk, mute, stop, end — phone mic + phone audio"
+                else "Local Live status: " + (ll.reason.ifBlank { "checking…" }),
+            ) {
+                screenManager.push(CarVoiceScreen(carContext))
+                if (st.connected && ll.available) CarAutoBridge.startLocalLive(vm)
+                else CarAutoBridge.refreshLocalLiveStatus(vm)
+            },
+        )
+
+        list.addItem(
+            carRow(
                 (if (mode == "local_live") "✓ Local Live" else "Local Live"),
                 "Phone mic + phone audio — the mode that hears you in the car",
             ) {
@@ -286,11 +307,11 @@ class CarVoicePickScreen(carContext: CarContext) : Screen(carContext) {
         list.addItem(
             carRow(
                 (if (mode == "classic") "✓ Classic" else "Classic"),
-                "Host-side push-to-talk — the Hermes host mic records, not the phone",
+                "Not usable in the car — Classic records on the Hermes host mic, not the phone",
             ) {
                 store.aaVoiceMode = "classic"
                 invalidate()
-                CarToast.makeText(carContext, "Voice mode: Classic", CarToast.LENGTH_SHORT).show()
+                CarToast.makeText(carContext, "Voice mode: Classic (phone screen only)", CarToast.LENGTH_SHORT).show()
             },
         )
 

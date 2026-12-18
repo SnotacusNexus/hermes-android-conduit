@@ -8,7 +8,12 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
@@ -1217,6 +1222,21 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     @Volatile private var localLiveTurnId: String? = null
     @Volatile private var localLiveTurnSession: String? = null
     @Volatile private var localLiveTurnText: StringBuilder = StringBuilder()
+    /** Car-initiated Local Live ("Listen on Android Auto" / car voice screen): request audio focus, no phone screen. */
+    @Volatile private var localLiveCarCall: Boolean = false
+    @Volatile private var localLiveCarPending: Boolean = false
+    private var localLiveFocusRequest: AudioFocusRequest? = null
+    private val localLiveMainHandler by lazy { Handler(Looper.getMainLooper()) }
+    private val localLiveFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        // A call or another app took audio: end the car call cleanly instead of crashing.
+        if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+            runCatching {
+                localLiveMainHandler.post {
+                    runCatching { if (localLiveCarCall) stopLocalLive() }
+                }
+            }
+        }
+    }
 
     fun setBaseUrl(v: String) {
         store.baseUrl = v.trim()
@@ -3517,11 +3537,12 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(localLive = it.localLive.copy(statusLoaded = false)) }
         viewModelScope.launch {
             val st = LocalLiveApi.status(api)
+            val available = st?.available == true
             _state.update {
                 it.copy(
                     localLive = it.localLive.copy(
                         statusLoaded = true,
-                        available = st?.available == true,
+                        available = available,
                         reason = st?.reason
                             ?: if (st == null) "Could not read Local Live status from the host." else "",
                         serverUrl = st?.speechServerUrl ?: "",
@@ -3534,6 +3555,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                         frontModelName = st?.frontModelName ?: "",
                     )
                 )
+            }
+            if (localLiveCarPending) {
+                localLiveCarPending = false
+                if (available) {
+                    localLiveCarCall = true
+                    startLocalLive()
+                } else {
+                    // Surface why the car-requested call couldn't start (Error state on the car screen).
+                    val why = st?.reason?.takeIf { it.isNotBlank() }
+                        ?: if (st == null) "Could not read Local Live status from the host."
+                        else "Local Live is not available on this server."
+                    _state.update { it.copy(localLive = it.localLive.copy(error = why)) }
+                }
             }
         }
     }
@@ -3556,16 +3590,60 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(localLive = it.localLive.copy(show = false)) }
     }
 
+    /**
+     * "Listen on Android Auto" (Settings → Android Auto): start a Local Live call from the car using
+     * the same VM path as the phone, without opening the phone call screen. Loads the host status
+     * first if needed and starts as soon as it reports available.
+     */
+    fun startLocalLiveForCar() {
+        val ll = _state.value.localLive
+        if (ll.connected || ll.starting) return
+        if (!localLiveCapable()) return
+        if (ll.statusLoaded && ll.available) {
+            localLiveCarCall = true
+            startLocalLive()
+            return
+        }
+        localLiveCarPending = true
+        loadLocalLiveStatus()
+    }
+
+    private fun requestCarAudioFocus() {
+        runCatching {
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener(localLiveFocusListener, localLiveMainHandler)
+                .build()
+            localLiveFocusRequest = req
+            am.requestAudioFocus(req)
+        }
+    }
+
+    private fun releaseCarAudioFocus() {
+        runCatching {
+            val req = localLiveFocusRequest ?: return
+            localLiveFocusRequest = null
+            val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            am.abandonAudioFocusRequest(req)
+        }
+    }
+
     fun startLocalLive() {
         val ll = _state.value.localLive
         if (ll.connected || ll.starting) return
-        val api = api ?: return
-        if (!localLiveCapable()) return
+        val api = api ?: run { localLiveCarCall = false; return }
+        if (!localLiveCapable()) { localLiveCarCall = false; return }
         if (!ll.available) {
             loadLocalLiveStatus()
             return
         }
         localLiveGreetingPending = null
+        if (localLiveCarCall) requestCarAudioFocus()
         _state.update {
             it.copy(
                 localLive = it.localLive.copy(
@@ -3608,6 +3686,9 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun stopLocalLive() {
+        localLiveCarPending = false
+        localLiveCarCall = false
+        releaseCarAudioFocus()
         localLiveReadinessJob?.cancel()
         localLiveReadinessJob = null
         localLiveReadinessMarker = null
