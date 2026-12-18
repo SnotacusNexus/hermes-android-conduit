@@ -167,6 +167,16 @@ MediaProjection, and the Android side of `/phone/*` (calendar, alarms, shortcuts
 location, health) so the existing host tools work on Android. **Phase 3** — install/files/UI
 automation loop with a live "Hermes is using this phone" status.
 
+### Head-unit Vehicle Module v0 (`vehicle-module/`)
+
+A small standalone APK (`app.hermesconduit.vehicle`) for the Q91/AC8227L head unit: a foreground
+service with a runtime `BroadcastReceiver` on the xygala canbus broadcasts (`xy.auto.canbus.RX_DATA_CON`
+raw frames + air/outtemp/key/cmd supplements), a `canbox_rx_uart` parser (`2E | b1 | len | payload | checksum`,
+checksum `~sum & 0xff`), a 200-frame ring buffer and a long-poll client for the same device channel
+(`caps=vehicle` → `vehicle status | read | can_monitor`). Rootless; read-only. Details and live
+findings: `docs/HEADUNIT_VEHICLE_MODULE.md` §12. Build: `cd vehicle-module && ./gradlew :app:assembleDebug`
+(Java 17 + Android SDK 34).
+
 ### What it will never do
 
 No local LLM on the phone (5.6 GB RAM — 7–9B models don't fit; host plans, phone executes), no
@@ -211,6 +221,7 @@ First run: point it at a Hermes dashboard (base URL + username/password or beare
 | Path | What's in it |
 |---|---|
 | `app/src/main/java/app/hermesconduit/` | Kotlin sources: `ui/` (Compose screens), `net/` (REST, RPC, sockets), `model/`, `data/`, services, receivers, widgets |
+| `vehicle-module/` | Standalone head-unit APK (`app.hermesconduit.vehicle`): canbox RX_DATA_CON capture + `vehicle` device-channel ops (v0) |
 | `docs/CONTRACT_*.md` | Live contracts for chat extras, voice, cards, pulse, tasks/feeds, bots, rooms |
 | `docs/EXTRA_FEATURES.md` | Ranked post-parity backlog (all 15 top items shipped) |
 | `docs/PHONE_AGENT_STUDY.md` | On-device phone agent / out-of-band adb alternative + root stealth manager |

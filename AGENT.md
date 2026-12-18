@@ -2021,3 +2021,49 @@ status `available:true, speech_server.available:true, drive_turns:true`), echo L
   phone screen is off / Android 14 foreground-service microphone; audible earcons;
   "Listen on Android Auto" auto-start with the speech server up (the auto-start trigger itself
   was verified via the Error path in the earlier run); AAXLU/real-car projection.
+
+
+## Head-unit Vehicle Module v0 (Q91 radio canbox capture)
+
+New standalone Gradle project `vehicle-module/` (Java, no deps; package `app.hermesconduit.vehicle`,
+minSdk 26 / targetSdk 29 / compileSdk 34) — read-only canbox capture + `vehicle` device-channel ops,
+per `docs/HEADUNIT_VEHICLE_MODULE.md` §12. Plugin: `device_tool.py` `op: "vehicle"` with
+`action: status|read|can_monitor`, optional `limit` (1..200, default 40) and `enable` (bool, for
+can_monitor), gated on the device's `vehicle` cap; `device-vehicle` added to
+`dashboard/api/capabilities.py` + `tests/test_capabilities.py`; tests in
+`tests/test_device_channel.py` (schema, cap refusal, round-trip args, truncation, bad args).
+Wire request shape: op `vehicle`, args `{action, limit?, enable?}`; the APK also accepts
+`vehicle.status` / `vehicle.read` / `vehicle.can_monitor` op names.
+
+APK pieces (`vehicle-module/app/src/main/java/app/hermesconduit/vehicle/`):
+- `CanboxParser` — `2E | b1 | len | payload[len] | checksum`, checksum `~(b1+len+sum(payload)) & 0xff`,
+  max 100 bytes (matches `CanbusSerial.canbox_rx_uart()` smali). 5 unit tests
+  (`./gradlew --offline :app:assembleDebug :app:testDebugUnitTest`).
+- `CanState` — 200-frame ring, per-type counts/last hex, supplemental counters, persisted
+  `filesDir/last_frames.txt`, `statusText` / `readText` / `canMonitorText`.
+- `VehicleService` — foreground service, runtime receiver (API 27 old `registerReceiver(receiver, filter)`
+  with priority 1000) for `xy.auto.canbus.RX_DATA_CON` (`KEY_RXDATA`), `RX_AIR_CON` (`KEY_DATA`/`KEY_USER`),
+  `RX_OUTTEMP_CON` (`KEY_OUTTEMPDATA`), `canbus.intent.action.key` (`canbus_key`),
+  `canbus.intent.action.cmd` (`mcu_cmd`); long-poll loop (`/api/plugins/conduit_push/device/next`,
+  `caps=vehicle`, device id prefs default `q91-headunit`, name `Q91 Head Unit`) + `/auth/password-login`
+  cookie login; `status` reads com.xygala.canbus PackageInfo + `canbus_str` (Settings.System then
+  `settings get system` via shell), maps `Jeep Cherokee` → protocol `2008004 (0x1ea3c4)`.
+- `MainActivity` — base URL / username / password / device id / enable + Save+Start / Stop / Inject test
+  frame; accepts `am start` extras `url|base_url`, `user|username`, `pass|password`, `device_id`,
+  `--ez autostart true`, `--ez selftest true` (loaded after prefs so extras win, saved to prefs).
+- `SelfTestReceiver` — exported debug receiver: `am broadcast -a app.hermesconduit.vehicle.SELFTEST
+  -p app.hermesconduit.vehicle [--es hex <frame>]` self-broadcasts `RX_DATA_CON` `KEY_RXDATA` to prove
+  the parse path (default frame `2e 21 02 00 00 dc`).
+
+Verified live 2026-12-18 on the Q91 radio (`adb -s 192.168.10.185:5555`, `am start ... --ez autostart true`):
+installed, foreground service up, `ARMED receivers=5`, `/device/state` shows `q91-headunit`
+`online:true`, `model:Q91-V2-A5-CPL`, `caps:["vehicle"]`; direct-import device_tool calls returned
+status (`com.xygala.canbus version=9.13.0 (versionCode=913)`, `canbus_str=XINPU-Jeep Cherokee--V9.13.0--disconnect`,
+`profile=XINPU-Jeep Cherokee`, `protocol_id=2008004 (0x1ea3c4)`, `canbox_connected=false`,
+`frames_total=0`, `last_frame_age_s=none`), read (`no frames — canbox not connected`), can_monitor
+on/off, and after SELFTEST read returned `type=0x21 n=1 last=2e21020000dc` + recent line (service was
+then force-stopped/restarted with autostart to reset state; monitor default on). No real canbox frames
+exist on the bench (`--disconnect`); mapping `byte[1]` types to signals waits for a canbox capture.
+Not verified: live canbox traffic, boot persistence (service starts only via app Start/autostart; no
+BOOT_COMPLETED receiver), battery/reboot behavior. Gateway was NOT restarted (reload needed to expose
+`op: vehicle` in the Hermes tool schema); the new plugin code is locally committed only.
