@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
@@ -778,7 +779,9 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     var viewerTarget by remember { mutableStateOf<ImageGalleryTarget?>(null) }
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+    // Single-select photo picker: one tap on a thumbnail returns it straight away (the GetContent
+    // picker opened Google Photos' multi-select UI, which waits for a Done tap before returning).
+    val pickImage = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
             val mime = ctx.contentResolver.getType(uri) ?: "image/jpeg"
             val rawName = uri.lastPathSegment?.substringAfterLast('/') ?: "image.jpg"
@@ -819,7 +822,8 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
     }
     val submit = {
         val t = draft.trim()
-        if (t.isNotEmpty()) {
+        // An attach RPC is still in flight: send later so the photo isn't dropped from the prompt.
+        if (t.isNotEmpty() && !state.attaching) {
             vm.sendPrompt(t)
             draft = ""
         }
@@ -1111,7 +1115,7 @@ private fun ChatScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         Icon(Icons.Filled.AttachFile, contentDescription = "Attach")
                     }
                     DropdownMenu(expanded = attachMenu, onDismissRequest = { attachMenu = false }) {
-                        DropdownMenuItem(text = { Text("Photo") }, onClick = { attachMenu = false; pickImage.launch("image/*") })
+                        DropdownMenuItem(text = { Text("Photo") }, onClick = { attachMenu = false; pickImage.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) })
                         DropdownMenuItem(
                             text = { Text("Camera") },
                             onClick = {

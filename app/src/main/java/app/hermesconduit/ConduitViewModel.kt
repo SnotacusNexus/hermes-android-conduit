@@ -603,6 +603,7 @@ data class ConduitUiState(
     val renameTarget: SessionRow? = null,
     val deleteTarget: SessionRow? = null,
     val attachments: List<StagedAttachment> = emptyList(),
+    val attaching: Boolean = false,
     val commands: List<CommandEntry> = emptyList(),
     val stats: SessionStats? = null,
     val showStats: Boolean = false,
@@ -2458,6 +2459,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         if (client == null) { dropTapNow(); return }
         val cur = _state.value.current
         if (cur == null) { dropTapNow(); return }
+        if (_state.value.attaching) { dropTapNow(); return }
         if (text.isBlank()) { dropTapNow(); return }
         if (tapSessionId != null && cur.id != tapSessionId) { dropTapNow(); return }
         if (tapId != null && _state.value.attachments.isNotEmpty()) { dropTapNow(); return }
@@ -4647,6 +4649,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val client = rpc ?: return
         val cur = _state.value.current ?: return
         viewModelScope.launch {
+            _state.update { it.copy(attaching = true) }
             try {
                 val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                 val res = client.call("image.attach_bytes", buildJsonObject {
@@ -4655,13 +4658,19 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                     put("filename", name)
                 }, timeoutMs = 180_000)
                 val o = res.jsonObject
-                val path = o.str("path") ?: return@launch
+                val path = o.str("path")
+                if (path == null) {
+                    _state.update { it.copy(error = "attach failed: no path returned") }
+                    return@launch
+                }
                 val resolvedMime = o.str("mime") ?: mime
                 _state.update {
                     it.copy(attachments = it.attachments + StagedAttachment(path, resolvedMime, o.str("name") ?: name))
                 }
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message ?: "attach failed") }
+            } finally {
+                _state.update { it.copy(attaching = false) }
             }
         }
     }
@@ -4670,6 +4679,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         val client = rpc ?: return
         val cur = _state.value.current ?: return
         viewModelScope.launch {
+            _state.update { it.copy(attaching = true) }
             try {
                 val b64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
                 val res = client.call("file.attach", buildJsonObject {
@@ -4694,6 +4704,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 }
             } catch (e: Exception) {
                 _state.update { it.copy(error = e.message ?: "attach failed") }
+            } finally {
+                _state.update { it.copy(attaching = false) }
             }
         }
     }
