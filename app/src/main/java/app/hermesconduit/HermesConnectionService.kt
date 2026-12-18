@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import app.hermesconduit.net.DeviceChannel
+import app.hermesconduit.phone.PhoneSync
 
 /**
  * Keeps the process (and with it the gateway WebSocket) alive while the app is in the
@@ -52,12 +53,14 @@ class HermesConnectionService : Service() {
             startForeground(NOTIF_ID, n)
         }
         DeviceChannel.onServiceStart(this)
+        PhoneSync.onServiceStart(this)
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
         DeviceChannel.onServiceStop()
+        PhoneSync.onServiceStop()
         super.onDestroy()
     }
 

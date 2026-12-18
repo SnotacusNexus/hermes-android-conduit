@@ -76,6 +76,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Scaffold
 import android.content.Context
 import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import app.hermesconduit.phone.PhoneSync
+import java.text.SimpleDateFormat
+import java.util.Date
 import android.net.Uri
 import android.provider.Settings
 import androidx.core.content.FileProvider
@@ -2739,6 +2745,84 @@ private fun DeviceControlSettingsSection(state: ConduitUiState, vm: ConduitViewM
     )
 }
 
+/** Settings → Phone sync: sealed /phone/… sync (status, calendar, contacts, alarms). */
+@Composable
+private fun PhoneSyncSettingsSection(state: ConduitUiState, vm: ConduitViewModel) {
+    val ctx = LocalContext.current
+    val ep = state.extrasPanels
+    val st = ep.phoneSyncStatus
+    val permissions = listOf(
+        Manifest.permission.READ_CALENDAR,
+        Manifest.permission.WRITE_CALENDAR,
+        Manifest.permission.READ_CONTACTS,
+        Manifest.permission.READ_PHONE_STATE,
+    )
+    var permTick by remember { mutableStateOf(0) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        permTick++
+        PhoneSync.requestSync()
+    }
+    val missing = remember(permTick) {
+        permissions.filter { ContextCompat.checkSelfPermission(ctx, it) != PackageManager.PERMISSION_GRANTED }
+    }
+    Spacer(Modifier.height(16.dp))
+    Text("Phone sync", style = MaterialTheme.typography.titleMedium)
+    Spacer(Modifier.height(4.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Share phone data with Hermes", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Send your calendars (past 7 days to next 60 days), contacts (names, phones, emails, organizations, birthdays), phone status (battery, charging, low power, network, audio route) and next alarm to Hermes on this dashboard. Bodies are sealed end to end (X25519 + ChaCha20-Poly1305). While on, Hermes may add, change or delete calendar events and set alarms on this phone. Off by default.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(
+            checked = ep.phoneSyncEnabled,
+            onCheckedChange = { vm.setPhoneSyncEnabled(it) },
+        )
+    }
+    Spacer(Modifier.height(6.dp))
+    if (missing.isNotEmpty()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { launcher.launch(missing.toTypedArray()) }) { Text("Grant permissions") }
+            Spacer(Modifier.width(10.dp))
+            Text(
+                "Missing: " + missing.joinToString(", ") { it.substringAfterLast('.') },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    } else {
+        Text("Permissions: calendar and contacts granted", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    Spacer(Modifier.height(4.dp))
+    Text("Sync: ${st.state}", style = MaterialTheme.typography.bodySmall)
+    if (st.deviceId.isNotBlank()) {
+        Text("Device: ${st.deviceId}" + if (st.kid.isNotBlank()) " · key ${st.kid.take(8)}…" else "", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (st.lastSyncAt > 0L) {
+        val whenText = remember(st.lastSyncAt) { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(st.lastSyncAt)) }
+        Text("Last sync: $whenText · batches ${st.batches}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (st.calendars > 0 || st.events > 0 || st.contacts > 0 || st.alarms > 0) {
+        Text(
+            "Shared: ${st.calendars} calendars · ${st.events} events · ${st.contacts} contacts · ${st.alarms} alarms",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    if (st.detail.isNotBlank()) {
+        Text(st.detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (st.lastError.isNotBlank()) {
+        Text(st.lastError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+    }
+    if (ep.phoneSyncEnabled) {
+        TextButton(onClick = { PhoneSync.requestSync() }) { Text("Sync now") }
+    }
+}
+
 @Composable
 private fun AndroidAutoSettingsSection(state: ConduitUiState, vm: ConduitViewModel) {
     val ctx = LocalContext.current
@@ -3103,6 +3187,7 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                 }
             }
             DeviceControlSettingsSection(state, vm)
+            PhoneSyncSettingsSection(state, vm)
             AndroidAutoSettingsSection(state, vm)
             NotificationSettingsSection(state, vm)
             SpeechServerSettingsSection(state, vm)

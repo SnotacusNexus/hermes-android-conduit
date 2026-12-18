@@ -159,6 +159,8 @@ import app.hermesconduit.net.ConduitRooms
 import app.hermesconduit.net.ConduitSurfaces
 import app.hermesconduit.net.DeviceChannel
 import app.hermesconduit.net.DeviceChannelStatus
+import app.hermesconduit.phone.PhoneSync
+import app.hermesconduit.phone.PhoneSyncStatus
 import app.hermesconduit.net.HermesApi
 import app.hermesconduit.net.HermesRpc
 import app.hermesconduit.net.PulseClient
@@ -580,6 +582,9 @@ data class ExtrasPanelsUi(
     // Device control channel (conduit_phone_device): Hermes drives this phone
     val deviceControlEnabled: Boolean = false,
     val deviceChannelStatus: DeviceChannelStatus = DeviceChannelStatus(),
+    // Phone sync (sealed /phone/* routes: status, calendar, contacts, alarms)
+    val phoneSyncEnabled: Boolean = false,
+    val phoneSyncStatus: PhoneSyncStatus = PhoneSyncStatus(),
     // Root stealth manager (Magisk) opt-in: channel advertises the device-stealth cap
     val stealthControlEnabled: Boolean = false,
     // Vehicle screen (Tier 0 CarInfo telemetry from Android Auto; local only, no network)
@@ -854,11 +859,18 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
                 deviceControlEnabled = store.deviceControlEnabled,
                 deviceChannelStatus = DeviceChannel.status.value,
                 stealthControlEnabled = store.stealthControlEnabled,
+                phoneSyncEnabled = store.phoneSyncEnabled,
+                phoneSyncStatus = PhoneSync.status.value,
             ))
         }
         viewModelScope.launch {
             DeviceChannel.status.collect { st ->
                 _state.update { s -> s.copy(extrasPanels = s.extrasPanels.copy(deviceChannelStatus = st)) }
+            }
+        }
+        viewModelScope.launch {
+            PhoneSync.status.collect { st ->
+                _state.update { s -> s.copy(extrasPanels = s.extrasPanels.copy(phoneSyncStatus = st)) }
             }
         }
         // Creds are saved: go straight back in on launch.
@@ -2089,6 +2101,13 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         store.stealthControlEnabled = on
         _state.update { it.copy(extrasPanels = it.extrasPanels.copy(stealthControlEnabled = on)) }
         DeviceChannel.sync(getApplication(), recheck = true)
+    }
+
+    /** Settings → Phone sync: master switch "Share phone data with Hermes" (default off). */
+    fun setPhoneSyncEnabled(on: Boolean) {
+        store.phoneSyncEnabled = on
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(phoneSyncEnabled = on)) }
+        PhoneSync.sync(getApplication(), recheck = true)
     }
 
     fun connect() {
@@ -4189,6 +4208,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             } catch (_: Exception) {
             }
             if (_state.value.showTasks) startKanbanWs()
+            PhoneSync.requestSync()
         } else {
             if (_state.value.showTasks) stopKanbanWs()
         }

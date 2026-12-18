@@ -143,6 +143,23 @@ class ConnectionStore(context: Context) {
         get() = prefs.getString(KEY_DEVICE_ID, "") ?: ""
         set(v) = prefs.edit().putString(KEY_DEVICE_ID, v).apply()
 
+    // ---- Phone sync (sealed /phone/* routes; status, calendar, contacts, alarms) ----
+
+    /** Master switch "Share phone data with Hermes". Default off. */
+    var phoneSyncEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PHONE_SYNC_ENABLED, false)
+        set(v) = prefs.edit().putBoolean(KEY_PHONE_SYNC_ENABLED, v).apply()
+
+    /** The agreed /phone/key session (private key + derived keys), encrypted at rest. */
+    var phoneSyncKeyring: String
+        get() = getSecret(KEY_PHONE_SYNC_KEYRING)
+        set(v) = putSecret(KEY_PHONE_SYNC_KEYRING, v)
+
+    /** Sync bookkeeping (hashes, unreported outcomes, counts) as JSON; no secrets. */
+    var phoneSyncState: String
+        get() = prefs.getString(KEY_PHONE_SYNC_STATE, "") ?: ""
+        set(v) = prefs.edit().putString(KEY_PHONE_SYNC_STATE, v).apply()
+
     // ---- Android Auto (Settings → Android Auto; CarPlay parity) ----
 
     /** Land on Chats on Android Auto and require a chat before talking (CarPlay "Choose a chat first"). */
@@ -224,6 +241,9 @@ class ConnectionStore(context: Context) {
         private const val KEY_DEVICE_CONTROL = "device_control_enabled"
         private const val KEY_STEALTH_CONTROL = "stealth_control_enabled"
         private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_PHONE_SYNC_ENABLED = "phone_sync_enabled"
+        private const val KEY_PHONE_SYNC_KEYRING = "phone_sync_keyring"
+        private const val KEY_PHONE_SYNC_STATE = "phone_sync_state"
         private const val KEY_AA_CHOOSE_FIRST = "aa_choose_chat_first"
         private const val KEY_AA_STATUS_SOUNDS = "aa_status_sounds"
         private const val KEY_AA_LISTEN_ON_AUTO = "aa_listen_on_auto"
@@ -262,7 +282,7 @@ class ConnectionStore(context: Context) {
         }
 
         private const val SECURE_PREFS = "conduit_secure"
-        private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN, KEY_EXTRA_HEADERS)
+        private val SECRET_KEYS = listOf(KEY_PASS, KEY_TOKEN, KEY_EXTRA_HEADERS, KEY_PHONE_SYNC_KEYRING)
         private val HEADER_NAME = Regex("^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
 
         /**
