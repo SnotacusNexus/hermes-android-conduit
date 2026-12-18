@@ -2023,6 +2023,119 @@ status `available:true, speech_server.available:true, drive_turns:true`), echo L
   was verified via the Error path in the earlier run); AAXLU/real-car projection.
 
 
+## Android Auto Phase 3 — Telecom "Call Hermes", CALLING category, media browse fallback
+
+Contract: `docs/CONTRACT_ANDROID_AUTO.md` §3.5/§3.7, §4 Phase 3. No new `ConduitUiState` top-level
+fields (constructor slot count unchanged: 3 ctors incl. default/synthetic). No vehicle-module edits.
+
+- **API choice — Jetpack Telecom `androidx.core:core-telecom:1.0.1`** (stable, not alpha02):
+  resolves from Google Maven with `minCompileSdk=34`, `minAndroidGradlePluginVersion=8.1.1` —
+  fits our `compileSdk 34` / AGP 8.5.2. `1.1.0` requires `compileSdk 36` + AGP 8.9.1 (not usable);
+  `1.0.0-alpha02` also resolves but 1.0.1 is stable with the same API. On Android 14 it uses the
+  platform transactional `TelecomManager.addCall` path (`CallControl`); API 26–33 fall back to the
+  library's legacy `ConnectionService` (`JetpackConnectionService`, merged from the AAR manifest).
+  Chosen over a hand-rolled `ConnectionService` because it builds cleanly, handles phone-account
+  registration + both API paths, and exposes mute/hold callbacks. Manifest adds
+  `MANAGE_OWN_CALLS`, `MODIFY_AUDIO_SETTINGS`, `FOREGROUND_SERVICE_PHONE_CALL` (the AAR also merges
+  `BLUETOOTH_CONNECT`, `JetpackConnectionService`, `MuteStateReceiver`).
+- **`call/CallSession.kt`** (new, pure Kotlin): state machine `CallState { DISCONNECTED, CONNECTING,
+  ACTIVE }`; `start()` (→ CONNECTING + `onVoiceStart`), `activate()` (CONNECTING → ACTIVE),
+  `setMuted`/`toggleMute` (effective mute = user mute OR held; emits `onMuteChanged` only on
+  change), `setHeld(true/false)` (Telecom `onSetInactive`/`onSetActive` pauses mic and restores the
+  user mute on unhold), `end()` (idempotent → DISCONNECTED + `onVoiceStop`, clears mute/hold).
+- **`call/HermesCalls.kt`** (new): singleton + `state: StateFlow<CallState>` / `muted: StateFlow<Boolean>`.
+  `placeCall(ctx)`: acquires the VM through `CarAutoBridge.acquire`, builds `CallSession`
+  (`onVoiceStart` → `vm.startLocalLiveForTelecom()`, `onVoiceStop` → `CarAutoBridge.stopLocalLive`,
+  `onMuteChanged` → `vm.setLocalLiveMuted`), sets `audioManager.mode = MODE_IN_COMMUNICATION`
+  (saved/restored), starts `HermesCallService`, then `CallsManager.registerAppWithTelecom(
+  CAPABILITY_BASELINE)` once and `addCall(CallAttributesCompat("Hermes", sip:hermes,
+  DIRECTION_OUTGOING, CALL_TYPE_AUDIO_CALL, 0), onAnswer, onDisconnect, onSetActive, onSetInactive,
+  block)`. The `CallControlScope` block runs `setActive()` (call → ACTIVE) and collects
+  `isMuted` → `CallSession.setMuted` (Telecom/AA in-call mute → Local Live mute); `onAnswer` /
+  `onSetActive` activate the session, `onSetInactive` holds, `onDisconnect` ends Local Live.
+  `hangUp()` calls `scope.disconnect(DisconnectCause(LOCAL))` (or flags pending if the call is still
+  being added); `cleanup` in the addCall `finally` ends the session, stops the FGS, cancels
+  notification 1004, restores audio mode and resets state. Coroutines launched inside the block run
+  on the object's own scope (addCall's `coroutineScope` would otherwise wait on infinite `isMuted`
+  collection); canceled in cleanup.
+- **`call/HermesCallService.kt`** (new): `service foregroundServiceType="phoneCall"`, `startForeground`
+  with `Notification.CallStyle.forOngoingCall(Person("Hermes"), hangUpPendingIntent)` (channel
+  `hermes_call`, id 1004; plain notification + Hang up action on API <31). Required on API 34:
+  posting CallStyle via `NotificationManager.notify` without an FGS fails ("CallStyle notifications
+  must be for a foreground service or user initated job or use a fullScreenIntent") — verified
+  before the fix. Hang-up PendingIntent → `CallActionReceiver`.
+- **`call/CallActionReceiver.kt`** (new, `exported=false`): `ACTION_HANGUP` → `HermesCalls.hangUp`;
+  `ACTION_PLACE` (`app.hermesconduit.CALL_PLACE`, internal test hook).
+- **`ConduitViewModel.kt`**: `setLocalLiveMuted(Boolean)` (absolute mute for Telecom; mic flag +
+  `localLive.muted`; `toggleLocalLiveMute` delegates to it); `startLocalLiveForTelecom()` +
+  `localLiveTelecomCall` flag: starts Local Live without the separate `AUDIOFOCUS_GAIN_TRANSIENT`
+  car-media focus request and without treating `AUDIOFOCUS_LOSS` as a call stop — Telecom owns the
+  call's audio focus/route, and in the first live run our own focus request was abandoned 83 ms
+  later when Telecom took focus, killing local voice. Pending status path preserves the flag;
+  `stopLocalLive` resets it. Existing phone/car Local Live paths unchanged.
+- **Manifest**: `<category android:name="androidx.car.app.category.CALLING" />` added to the same
+  `ConduitCarAppService` intent filter as `MESSAGING` (docs require both in one filter for apps
+  supporting both); `CallActionReceiver`; `HermesCallService` (phoneCall);
+  `HermesMediaBrowserService` (`exported=true`, `android.media.browse.MediaBrowserService` filter);
+  permissions above.
+- **`ui/ConduitApp.kt`**: Settings → Android Auto gains **Call Hermes (Telecom test)** row: status
+  (Placing… / Call active [· muted]) + Call / Hang up button, collecting `HermesCalls.state` /
+  `muted` (no new `ConduitUiState` fields).
+- **`car/CarHomeScreen.kt`**: Talk screen gains a **Call Hermes** row (place / hang up, status from
+  `HermesCalls`, observed via `Screen.lifecycleScope` → `invalidate()`); subtitle notes car mic /
+  Local Live availability.
+- **`car/HermesMediaBrowserService.kt`** (new, media fallback §3.7): `MediaBrowserServiceCompat` +
+  `MediaSessionCompat`. `onGetRoot` → `hermes_chats` ("Hermes chats"); children = browsable chat
+  items from `state.sessions` (up to 50, title + preview); chat children = playable replies — up to
+  20 non-streaming assistant messages of the chat currently open on the phone, otherwise one
+  playable `:latest` item from the session preview. IDs are cached with their text/description in
+  service memory (rebuilt on each browse). Own `TextToSpeech` + `UtteranceProgressListener` drives
+  `MediaSessionCompat` PlaybackState (BUFFERING/PLAYING/PAUSED/STOPPED/ERROR) and metadata;
+  callback implements onPlay (replay current, else newest reply of the open/first chat),
+  onPause/onStop, onPlayFromMediaId, onSkipToNext/Previous across the chat's queue (clamped, no
+  wrap). No MediaStyle notification; not a voice-call replacement.
+- **`automotive_app_desc.xml`**: added `<uses name="media" />` (notification + template retained).
+- **`app/src/test/.../call/CallSessionTest.kt`** (new): 5 JVM tests — lifecycle
+  disconnected→connecting→active→disconnected + idempotence, activate requires connecting, mute
+  toggle/idempotence (and ignored when disconnected), hold mutes mic and restores user mute, end
+  clears mute and a new call restarts unmuted voice.
+- **Phase 2 deferral status (part C)**: `ConversationScreen` already implements
+  `ConversationCallback.onTextReply` → `sendQuickReplyToSession` and `onMarkAsRead` →
+  `CarAutoBridge.markConversationRead` (cancels the ReplyReceiver notification); **Choose a chat
+  first** reorder already lands on Chats in `CarHomeScreen`; shortcut tap-from-car submits
+  `sendCarPrompt` to the open/new chat (no `speakWithSpeechServer` reply read-aloud) — still
+  deferred.
+- **Verified live 2026-12-18 (phone `adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp`, Android 14,
+  before the owner's live-AA hold)**: build green, `:app:testDebugUnitTest` green (18 tests:
+  CallSession 5, Voice 5, Vehicle 4, PhoneSync 4), `install -r`, perms
+  MANAGE_OWN_CALLS/MODIFY_AUDIO_SETTINGS/FOREGROUND_SERVICE_PHONE_CALL granted, no FATAL.
+  Settings → Android Auto → **Call** → `dumpsys telecom`: outgoing self-managed call ACTIVE
+  (`tpac=ComponentInfo{app.hermesconduit/app.hermesconduit}`, `prop=[ self_mng]`, voip=true,
+  `GAINED_FGS_DELEGATION`), phone account `Capabilities: SelfManaged TransactOps` with
+  `isCoreTelecomAccount`; `dumpsys activity services`: `HermesCallService isForeground=true
+  foregroundId=1004 types=00000004` (PHONE_CALL); notification id 1004 channel `hermes_call`
+  category=call actions=1; Telecom requested `USAGE_VOICE_COMMUNICATION` focus; Local Live started
+  (AudioTrack started 24 kHz `USAGE_MEDIA/CONTENT_TYPE_SPEECH`; no `requestAudioFocus` from our
+  app, no early abandon); Logcat `ConduitCall: setActive result=CallControlResult(Success)`;
+  `mode (internal) = NORMAL` after Hang up (was MODE_IN_COMMUNICATION during call), Telecom
+  `mCalls` empty, HermesCallService gone, notification only in archive, `ConduitCall: call cleaned
+  up`; no FATAL. After install the device channel UI line read "Channel: Waiting for ops · id
+  1698da5bf17b5155 · root".
+- **Not verified live**: AA in-call UI on real car / DHU (`CALLING` listing + system in-call
+  UI); DHU connected (AA launcher, Hermes icon visible in app grid) but app-open tap and
+  calling/media UI were not exercised before the owner's live-AA hold; Telecom/AA mute →
+  `isMuted` → Local Live mute (unit-tested only; no in-call mute surface on the phone); car mic
+  via HFP, actual in-car audio route, `MODE_IN_COMMUNICATION` on real BT/HFP; media
+  `MediaBrowserService` binding/browse/TTS playback (service declared in `dumpsys package` only);
+  API 26–33 legacy ConnectionService path (phone is Android 14); `onAnswer`/`onSetActive`/
+  `onSetInactive` remote-surface paths (implemented, not fired).
+- **Deferred (not in this slice)**: templated CALLING listing beyond the home/Talk rows (AA's
+  system in-call UI comes from Telecom; no contacts/call-log template); `/calls*` client work from
+  `CONTRACT_VOICE.md:64-74` (Call Hermes is a Local Live voice call, not a Hermes telephony call);
+  media browse for chats not open on the phone exposes only one preview item; media session has no
+  notification / no auto-advance; mute from Local Live UI is not echoed back to Telecom (core-
+  telecom 1.0.1 has no setMute call); shortcut tap-from-car reply read-aloud.
+
 ## Head-unit Vehicle Module v0 (Q91 radio canbox capture)
 
 New standalone Gradle project `vehicle-module/` (Java, no deps; package `app.hermesconduit.vehicle`,

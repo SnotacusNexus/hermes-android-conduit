@@ -80,6 +80,8 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.core.content.ContextCompat
 import app.hermesconduit.phone.PhoneSync
+import app.hermesconduit.call.CallState
+import app.hermesconduit.call.HermesCalls
 import java.text.SimpleDateFormat
 import java.util.Date
 import android.net.Uri
@@ -2924,6 +2926,35 @@ private fun AndroidAutoSettingsSection(state: ConduitUiState, vm: ConduitViewMod
                 store.aaListenOnAuto = it
             },
         )
+    }
+
+    val callState by HermesCalls.state.collectAsStateWithLifecycle()
+    val callMuted by HermesCalls.muted.collectAsStateWithLifecycle()
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Call Hermes (Telecom test)", style = MaterialTheme.typography.titleSmall)
+            Text(
+                when (callState) {
+                    CallState.ACTIVE ->
+                        "Call active" + (if (callMuted) " · muted" else "") +
+                            " — Android Auto shows the in-call UI while the call is up."
+                    CallState.CONNECTING -> "Placing call…"
+                    CallState.DISCONNECTED ->
+                        "Self-managed Telecom call wired to Local Live: answering starts voice, hang-up ends it, mute maps to Local Live mute. Calling is a beta Android Auto category (closed testing)."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        if (callState == CallState.DISCONNECTED) {
+            Button(onClick = {
+                val ok = HermesCalls.placeCall(ctx)
+                if (!ok) Toast.makeText(ctx, "A call is already active", Toast.LENGTH_SHORT).show()
+            }) { Text("Call") }
+        } else {
+            Button(onClick = { HermesCalls.hangUp(ctx) }) { Text("Hang up") }
+        }
     }
 
     Spacer(Modifier.height(8.dp))

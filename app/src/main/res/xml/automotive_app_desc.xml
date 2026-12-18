@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Android Auto capabilities: MessagingStyle notifications + Car App Library templates
-     (templated messaging requires both "notification" and "template"). -->
+     (templated messaging requires both "notification" and "template"); media browse tree
+     (MediaBrowserService "Hermes chats"). -->
 <automotiveApp>
     <uses name="notification" />
     <uses name="template" />
+    <uses name="media" />
 </automotiveApp>

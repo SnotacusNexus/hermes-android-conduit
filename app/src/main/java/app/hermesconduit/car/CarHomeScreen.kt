@@ -9,8 +9,13 @@ import androidx.car.app.model.ListTemplate
 import androidx.car.app.model.Row
 import androidx.car.app.model.Template
 import androidx.car.app.model.Toggle
+import androidx.lifecycle.lifecycleScope
+import app.hermesconduit.call.CallState
+import app.hermesconduit.call.HermesCalls
 import app.hermesconduit.data.ConnectionStore
 import app.hermesconduit.model.SessionRow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 
 /** Builds a title/status-only row (never reply text — driver-safety rule from the design doc). */
 internal fun carRow(title: String, subtitle: String = "", onClick: (() -> Unit)? = null): Row {
@@ -83,6 +88,11 @@ class CarTalkScreen(carContext: CarContext) : Screen(carContext) {
     init {
         CarAutoBridge.observe(this, vm) { CarAutoBridge.listSignature(it) }
         if (vm.state.value.connected) CarAutoBridge.refreshLocalLiveStatus(vm)
+        runCatching {
+            lifecycleScope.launch(Dispatchers.Main.immediate) {
+                HermesCalls.state.collect { runCatching { invalidate() } }
+            }
+        }
     }
 
     override fun onGetTemplate(): Template {
@@ -109,6 +119,39 @@ class CarTalkScreen(carContext: CarContext) : Screen(carContext) {
                 },
             )
         }
+
+        val callState = HermesCalls.state.value
+        val callMuted = HermesCalls.muted.value
+        list.addItem(
+            carRow(
+                "Call Hermes",
+                when (callState) {
+                    CallState.ACTIVE -> "Call active" + (if (callMuted) " · muted" else "") + " — in-call UI on Android Auto"
+                    CallState.CONNECTING -> "Placing call…"
+                    CallState.DISCONNECTED ->
+                        if (!st.connected) "Connecting…"
+                        else if (ll.available) "Telecom call with car mic — answer starts Local Live voice"
+                        else "Local Live status: " + (ll.reason.ifBlank { "checking…" })
+                },
+            ) {
+                when {
+                    callState != CallState.DISCONNECTED -> {
+                        HermesCalls.hangUp(carContext)
+                        CarToast.makeText(carContext, "Hanging up", CarToast.LENGTH_SHORT).show()
+                    }
+                    !st.connected -> CarToast.makeText(carContext, "Not connected", CarToast.LENGTH_SHORT).show()
+                    else -> {
+                        val ok = HermesCalls.placeCall(carContext)
+                        CarToast.makeText(
+                            carContext,
+                            if (ok) "Calling Hermes" else "Call already active",
+                            CarToast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+                runCatching { invalidate() }
+            },
+        )
 
         list.addItem(
             carRow(

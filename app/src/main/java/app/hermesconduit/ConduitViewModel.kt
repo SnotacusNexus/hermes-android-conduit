@@ -1239,6 +1239,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     /** Car-initiated Local Live ("Listen on Android Auto" / car voice screen): request audio focus, no phone screen. */
     @Volatile private var localLiveCarCall: Boolean = false
     @Volatile private var localLiveCarPending: Boolean = false
+    /** Telecom "Call Hermes" owns call audio focus/route itself (no separate car media focus). */
+    @Volatile private var localLiveTelecomCall: Boolean = false
     private var localLiveFocusRequest: AudioFocusRequest? = null
     private val localLiveMainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val localLiveFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
@@ -3580,7 +3582,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
             if (localLiveCarPending) {
                 localLiveCarPending = false
                 if (available) {
-                    localLiveCarCall = true
+                    if (!localLiveTelecomCall) localLiveCarCall = true
                     startLocalLive()
                 } else {
                     // Surface why the car-requested call couldn't start (Error state on the car screen).
@@ -3629,6 +3631,25 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
         loadLocalLiveStatus()
     }
 
+    /**
+     * Telecom "Call Hermes" (Android Auto Phase 3): start Local Live for a self-managed call.
+     * Telecom owns the call's audio focus and route (mode MODE_IN_COMMUNICATION), so no separate
+     * car media-focus request is made and an AUDIOFOCUS_LOSS from the call itself does not stop
+     * the voice session.
+     */
+    fun startLocalLiveForTelecom() {
+        val ll = _state.value.localLive
+        if (ll.connected || ll.starting) return
+        if (!localLiveCapable()) return
+        localLiveTelecomCall = true
+        if (ll.statusLoaded && ll.available) {
+            startLocalLive()
+            return
+        }
+        localLiveCarPending = true
+        loadLocalLiveStatus()
+    }
+
     private fun requestCarAudioFocus() {
         runCatching {
             val am = getApplication<Application>().getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
@@ -3657,8 +3678,8 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun startLocalLive() {
         val ll = _state.value.localLive
         if (ll.connected || ll.starting) return
-        val api = api ?: run { localLiveCarCall = false; return }
-        if (!localLiveCapable()) { localLiveCarCall = false; return }
+        val api = api ?: run { localLiveCarCall = false; localLiveTelecomCall = false; return }
+        if (!localLiveCapable()) { localLiveCarCall = false; localLiveTelecomCall = false; return }
         if (!ll.available) {
             loadLocalLiveStatus()
             return
@@ -3694,9 +3715,18 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun toggleLocalLiveMute() {
-        val muted = !_state.value.localLive.muted
+        setLocalLiveMuted(!_state.value.localLive.muted)
+    }
+
+    /**
+     * Absolute mute (used by the Telecom "Call Hermes" in-call mute): applies the mic flag even
+     * while the call is still connecting, and mirrors it into `localLive.muted`.
+     */
+    fun setLocalLiveMuted(muted: Boolean) {
         localLiveMic?.setMuted(muted)
-        _state.update { it.copy(localLive = it.localLive.copy(muted = muted)) }
+        if (_state.value.localLive.muted != muted) {
+            _state.update { it.copy(localLive = it.localLive.copy(muted = muted)) }
+        }
     }
 
     /** Stop the reply playing now and ask the speech server to drop it. */
@@ -3709,6 +3739,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     fun stopLocalLive() {
         localLiveCarPending = false
         localLiveCarCall = false
+        localLiveTelecomCall = false
         releaseCarAudioFocus()
         localLiveReadinessJob?.cancel()
         localLiveReadinessJob = null
