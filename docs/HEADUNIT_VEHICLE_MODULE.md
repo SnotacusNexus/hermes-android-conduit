@@ -373,3 +373,124 @@ No new host routes and no new ops needed for v1: `vehicle.status`, `vehicle.conn
 [Podofo AC8227L root/dump](https://xdaforums.com/t/podofo-jcac10003-android-head-unit-ac8227l-2-64-gb-mcu-jcmm30-info-root-firmware-restoration.4807276/post-90807203) · [XDA legacy su](https://xdaforums.com/t/root-tutorial-for-alps-8227l-demo-looking-for-feedback.4197561) ·
 [zscreenusa 8227L settings](https://zscreenusa.com/settings.html) · [DUDUAUTO brand list](https://wiki.dudu-auto.com/en/%E5%AE%89%E8%A3%85%E6%95%99%E7%A8%8B/%E5%8D%8F%E8%AE%AE%E7%9B%92%E5%B8%B8%E8%A7%81%E9%97%AE%E9%A2%98%E5%8F%8A%E6%8E%92%E6%9F%A5) ·
 [morcibacsi/JunsunPSARemote](https://github.com/morcibacsi/JunsunPSARemote) · [iscle/MainUI](https://github.com/iscle/MainUI) · [XDA CANbus API](https://xdaforums.com/t/reading-changing-canbus-api-for-new-car.4517195/).
+
+---
+
+## 12. Live findings (measured)
+
+Measured on the radio 2026-12-18 over Wi-Fi adb (`adb -s 192.168.10.185:5555`, same box as USB
+`ORZ5WWU4G6N7LNHU`). Root form is **`su 0 <cmd>`** (`su -c` fails with `invalid uid/gid -c`); uid 0
+but context `u:r:shell:s0`. Build: Android 8.1 / SDK 27, board `ac8227l`, model `9520`, build
+`9520_00033_V001`, `ro.build.tags=test-keys`, `ro.debuggable=1`, `ro.secure=1`, SELinux permissive.
+Vendor APKs were pulled to `~/.hermes/cache/scratch/radio/` (not committed) and decompiled with
+`apktool`; the test receiver APK was uninstalled afterwards and no radio setting was changed.
+
+### 12.1 Package, service, process — what is actually running
+
+| Item | Measured / decompiled |
+|---|---|
+| Host package | `com.xygala.canbus` `9.13.0` (versionCode 913, minSdk 23, targetSdk 29), `/vendor/operator/app/CanBus/CanBus.apk`, **sharedUserId `android.uid.system`** (uid 1000), flags DEBUGGABLE. One 6.7 MB `classes.dex` with every protocol in-app (no plugin APK needed for 2008004; only `/sdcard/CanBus/plugin/0/0/P1_301.apk` exists). |
+| Process / service | pid **1281**, `:com.xygala.canbus` uid 1000, `ServiceRecord com.xygala.canbus/.CanbusService` (`intent=com.xygala.canbus.START`, **not exported**). `com.xygala.pvcanset` (pid 1298) is the CAN Set / metazone UI (`/system/app/PvCanset/PvCanset.apk`). |
+| Framework service | `canbus_service` → `android.os.ICanbusService`, descriptor `android.os.ICanbusService` (both `ICanbusService` and `ICanbusInterface` live in `boot-framework.vdex`). **`system_server` (pid 489) owns the serial ports**: fd 189 → `/dev/ttyMT3`, fd 194 → `/dev/ttyMT2`. The canbus app holds **no tty fd** — only sockets/binder. |
+| AIDL surface (from app smali, transaction names) | `ICanbusService`: `setCanbusInterface(ICanbusInterface)`, `removeCanbusInterface(ICanbusInterface)`, `setValue(byte[]):int`, `setBCS(int)`. `ICanbusInterface`: `onResult(byte[], int)`. The app registers in `CanbusService.registerSystemCanbusServer()`; static `Canbus_aidl_flag = registerSystemCanbusServer()`. |
+| Selection storage | **No `Canset_User` key on this build** (old-build assumption). `settings get system canbus_str` = `XINPU-Jeep Cherokee--V9.13.0--disconnect` — a display string written by `ToolClass.WirteStrCan`; the actual protocol id is read by `ToolClass.getPvCansetValue()` from the **METAZONE** reserved block (`AtcMetazone.readreserved`, partition `/dev/block/mmcblk0p15`, header `metazone`), cached in `CanbusService.mCanbusUser`. UI id `2008004` = `0x1ea3c4` = `CanbusUser.Xp_Jeep_Cherokee`; the big dispatch switch in `CanbusService` maps `0x1ea3c4 → xpCherokeeDis()`. |
+| Settings snapshot | `canbus_back_off=0 canbus_bandrate=38400 canbus_ipc=1 canbus_radio=0 canbus_set_dis=1 canbus_str=XINPU-Jeep Cherokee--V9.13.0--disconnect xy_canbus_gone_airconstatus=0 shexangshow=0 xyauto_copycanbus_resume=3`. |
+| Package extras | `com.example.tmedia` (`/system/app/CopyCanbus/CopyCanbus.apk`) only copies `/system/media/CanBus` → `/mnt/vendor/protect_f/CanBus`; `/system/etc/canbus_version_history.xml` is the app changelog (`9.13.0` is newer than `1.023`). |
+
+### 12.2 Wire framer on 9.13.0 (corrects §2.1/§2.3 guess)
+
+`CanbusSerial.ReInit`/`RxData` choose the parser with `ToolClass.getBaudrate(mCanbusUser)`. `0x1ea3c4`
+is **not** in `getBaudrate`'s sparse-switch, so it falls through to the default **`0x9600`** (38400 —
+matches `canbus_bandrate=38400`) and runs **`canbox_rx_uart()`**, *not* `xp_rx_uart_aa55` (`0x9606`):
+
+```
+2E | b1 | len | payload... | checksum
+sync 0x2e, header byte (seeds the running sum), length byte, payload bytes, then one checksum byte
+equal to the complement (~sum & 0xff) of the accumulated bytes.
+On valid frame: DataUtils.onData(1, frame) → CanbusService$3$1.onData:
+  pduses = frame; debug popup mirror; canbusRxCmd()
+```
+
+`canbusRxCmd()` first calls `sendPduses(pduses)` and only then dispatches to the generic decoders
+(Door/Aircon/Key/Radar/…) and the profile method `xpCherokeeDis()`. For `0x1ea3c4`, `xpCherokeeDis`
+only handles data-type `byte[1]` = `"40"` (vehicle settings UI → `XpCherokeeCarset`), `"42"` (CD status →
+`XinpuZygCd`), `"17"` (sound settings → `XpCherokeeSoundSet`). The `CanbusAircon` Cherokee branch
+(`:sswitch_7c`) handles `byte[1]==0x21` AC frames and stores the frame hex in SharedPreferences
+`CanbusAircon` key `aircondata` (prefs file currently absent until a frame arrives). There is **no
+speed/RPM broadcast path in the Cherokee profile** in this ROM.
+
+### 12.3 Read paths — what a plain APK can use (no root)
+
+| # | Path | Mechanism / payload | Status |
+|---|---|---|---|
+| **R1** | **Broadcast `xy.auto.canbus.RX_DATA_CON`** | `sendPduses(pduses)` in `CanbusService` sends an **unprotected** broadcast on **every valid frame**: extra `byte[] KEY_RXDATA` = raw frame (including `0x2e` sync + checksum). Emitted *before* any decoder in `canbusRxCmd()`. | **Primary read path.** Register a runtime `BroadcastReceiver` (Android 8.1 blocks implicit manifest receivers; runtime works). No permission, no root, no switch to flip. |
+| R2 | Decoded broadcasts (brand/profile dependent) | `xy.auto.canbus.RX_AIR_CON` (`byte[] KEY_DATA`, `int KEY_USER`), `xy.auto.canbus.RX_OUTTEMP_CON` (`String KEY_OUTTEMPDATA`), `action.canbus.send.outtemp` (`int temp_val`), `xy.auto.canbus.RX_BACKORBIT_CON` / `RX_BACKRADAR_CON` (`KEY_BACKORBITDATA`/`KEY_BACKRARDATA`), `canbus.intent.action.key` (`byte[] canbus_key`), `canbus.intent.action.cmd` (`byte[] mcu_cmd`), `canbus.intent.action.canbus.info`. All plain `sendBroadcast` (no permission). | Useful supplements (keys, ambient temp, AC if emitted); **not yet proven emitted for 2008004** without a canbox. |
+| R3 | `action.mcukey.set` (`byte[] mcu_key`) | App→MCU key/volume write mirror (e.g. `SendToMcuMute`); observed in logcat `ContextImpl` warnings when volume changes. | Confirms the app's outbound broadcasts are plain and observable; not vehicle data. |
+| R4 | `canbus_service` binder | Normal app **can obtain** `ServiceManager.getService("canbus_service")` via reflection (binder descriptor verified). But the interface only exposes **write/register** calls (`setValue`, `setCanbusInterface`, …); there is no read method. Calling `setCanbusInterface` would replace the host app's callback — do **not** do this in the vehicle module. | Reachable but not a read path. |
+| R5 | Root-only / avoid | `su 0` inspect `/data/data/com.xygala.canbus` (empty `shared_prefs` today), METAZONE partition, or `/dev/ttyMT2|3` (held by `system_server`; opening would compete with the service). | Not needed for reads. |
+| X | Old routes that **do not exist** on 9.13.0 | `com.xygala.canbus.printdata` broadcast and `xy.auto.canbus.rxpduses`/`txpduses` strings are **absent** from CanBus.apk; the earlier `printdata` no-op is explained. `canbus.intent.action.msg` with `byte[] canbus_data` is received (logs `eee: action===canbus.intent.action.msg`) but only calls `canbusRxCmd()` when `Canbus_aidl_flag == false`; on this unit the flag is **true** (AIDL registration succeeded), so broadcast-injected frames are ignored for decode. `canbus.intent.action.send.data` (`canbus_send_data`) is the TX-side fallback only. | Do not rely on these. |
+
+### 12.4 Live demonstration (recorded on device)
+
+A throwaway APK (`com.example.canprobe`, uid 10073, targetSdk 27; not committed, uninstalled after)
+registered a runtime receiver for R1/R2/R3 and exposed test broadcast commands. Output (logcat tag
+`CANPROBE`):
+
+```
+# settings get system canbus_str
+XINPU-Jeep Cherokee--V9.13.0--disconnect          # no canbox frames: logcat has zero sendPduses
+# adb install -r canprobe.apk; am broadcast --include-stopped-packages -a com.example.canprobe.ARM -p com.example.canprobe
+CANPROBE: CMD com.example.canprobe.ARM
+CANPROBE: ARMED actions=15
+# am broadcast -a com.example.canprobe.BINDER -p com.example.canprobe
+CANPROBE: canbus_service binder=android.os.BinderProxy@60bc569 descriptor=android.os.ICanbusService
+# am broadcast -a com.example.canprobe.RAW -p com.example.canprobe --es hex 2e99000000000000
+CANPROBE: sent RX_DATA_CON KEY_RXDATA=2e99000000000000
+CANPROBE: RX action=xy.auto.canbus.RX_DATA_CON KEY_RXDATA=[2e99000000000000]
+# am broadcast -a com.example.canprobe.INJECT -p com.example.canprobe --es hex 2e99000000000000000000000000000000000000
+CANPROBE: injected canbus.intent.action.msg canbus_data=2e99...
+1281 1281 E eee: action===canbus.intent.action.msg     # received, but NO RX_DATA_CON followed
+```
+
+Reads: (a) RX_DATA_CON is receivable by an ordinary app (round-trip via our own broadcast proved the
+receiver + payload type; the canbus app emits the same action from `sendPduses` on every AIDL-delivered
+frame); (b) binder reachable but write-only; (c) injection via `msg` is gated off by the active AIDL
+flag; (d) **no canbox traffic is arriving on the bench right now** (`--disconnect`, no `sendPduses` in
+logcat, pids unchanged 1281/1298, settings untouched). `dumpsys activity broadcasts` showed no stock
+receiver registered for `RX_DATA_CON`/`RX_AIR_CON` etc. while our test app was the only listener.
+
+### 12.5 Design note — the module is a plain, rootless APK
+
+- **Ship a normal APK (no root).** `CanbusSource` = foreground service with a **runtime**
+  `BroadcastReceiver` on `xy.auto.canbus.RX_DATA_CON` (+ `RX_AIR_CON`, `RX_OUTTEMP_CON`,
+  `canbus.intent.action.key`, `canbus.intent.action.cmd`); foreground service keeps the process alive
+  under Android 8 background limits. Parse `KEY_RXDATA` with the `canbox_rx_uart` layout
+  (`2e len … checksum`), then map `byte[1]` data-type → canonical signal (`pduses` already contains the
+  full frame). No `printdata` switch, no binder, no root.
+- **Fallback / write tier:** `ICanbusService.setValue(byte[])` is the real TX path when AIDL is active
+  (confirmed the app uses it: `getAidlEnable()==true`), but registering our own `ICanbusInterface`
+  would displace `com.xygala.canbus`'s callback — keep this behind the arm/confirm Tier-3 gate and
+  only on a bench, never in the read path. `canbus.intent.action.send.data` is only the non-AIDL
+  fallback. `vehicle.pids` becomes a capability map, `vehicle.dtcs` stays `supported:false`.
+- **Channel:** unchanged `/device/next` long-poll with `caps=vehicle` (see §5.2/5.3); each
+  `vehicle.read` row is `{name, ts, value, unit, raw:{type:"0x21", frame_hex}, source:"headunit-canbox"}`.
+  `vehicle.status` reports `app=com.xygala.canbus 9.13.0`, `protocol_id=2008004`, `profile="XINPU-Jeep
+  Cherokee"`, `connected` from `canbus_str` suffix / first frame, `alive` from frame age.
+- **Do not advertise unsupported signals.** The 2008004 profile as decompiled only decodes settings/CD/
+  sound and AC frames; raw-frame capture is what will tell us whether speed/RPM/doors exist at all.
+
+### 12.6 Still unknown / next step
+
+1. **Attach the canbox** (12 V bench or in-car) so `pduses` actually flows: with the radio as-is there
+   are zero frames. Then run the tiny R1 receiver (or the vehicle APK) and log every `KEY_RXDATA` frame
+   + `canbus.intent.action.key`/`RX_*` broadcasts while exercising SWC, AC, lights, ignition.
+2. Map `byte[1]` types of the captured frames to payloads using `xpCherokeeDis` + `CanbusAircon`'s
+   Cherokee case (`byte[1]==0x21`); build the canonical signal table from real captures, not guesses.
+3. Confirm the exact reason no stock UI consumes `RX_DATA_CON` on this ROM (probably legacy); harmless
+   for us — we become the first consumer. Check whether `xpCherokeeDis` or `CanbusAircon` ever populates
+   the `CanbusAircon` SharedPreferences/Settings-derived state we can also read under root.
+4. If a pure-APK read path is ever insufficient (e.g. we need TX), test `ICanbusInterface` registration
+   only on a bench with a way to trigger the host app to re-register (not done in this read-only pass).
+5. Protocol-id byte offsets inside METAZONE (`[1]`, `[0x144]`, `[2]` per `getPvCansetValue`) were read
+   from decompile, not from a live `readreserved` dump — verify if we ever need to parse/metadata-edit
+   the CAN Set state programmatically.
