@@ -19,11 +19,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android platform 34
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null
+      - name: Use Android SDK
+        shell: bash
+        run: |
+          echo "ANDROID_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}" >> "$GITHUB_ENV"
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          echo "$SDK" >> "$GITHUB_PATH"
+          ls "$SDK/platforms" "$SDK/build-tools" || true
+          if [ ! -d "$SDK/platforms/android-34" ] || [ ! -d "$SDK/build-tools/34.0.0" ]; then
+            SM=$(command -v sdkmanager || true)
+            [ -n "$SM" ] || SM=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
+            yes | "$SM" --licenses >/dev/null 2>&1 || true
+            yes | "$SM" "platforms;android-34" "build-tools;34.0.0"
+          fi
 
       - name: Build + unit-test app
         run: ./gradlew :app:assembleDebug :app:testDebugUnitTest --no-daemon
