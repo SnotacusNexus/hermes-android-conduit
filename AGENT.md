@@ -2068,6 +2068,14 @@ Not verified: live canbox traffic, boot persistence (service starts only via app
 BOOT_COMPLETED receiver), battery/reboot behavior. Gateway was NOT restarted (reload needed to expose
 `op: vehicle` in the Hermes tool schema); the new plugin code is locally committed only.
 
+**Live in-car (2026-12-18)**: with the radio back in the Jeep and running, the canbox emits event-driven
+frames on `RX_DATA_CON` (door open/close → `2e 24 02 41 00 98`, closed → `2e 24 02 01 00 d8`). Decoder
+`CanSignals` maps type `0x24` payload[0] → doors (0x40 FL, 0x80 FR, 0x10 RL, 0x20 RR, 0x08 BACK,
+0x04 BACK2) from `CanbusDoor.RxData :sswitch_3c`; `readText()` adds a `doors=` line. `canbox_connected`
+now follows only the `canbus_str` suffix (frames are event-driven). Nothing arrives on ttyMT2/3 while
+parked: the framework's `com.mediatek.server.CanbusMonitor` (`mediatek-services.vdex`) owns the serial
+and hands bytes to the app via `ICanbusInterface.onResult` → `canbusRxCmd()` → `sendPduses()`.
+
 ## Phone sync v1 (Android side of the sealed /phone/* routes)
 
 Implemented the first Android slice of the conduit_push phone-data contract (`docs/PHONE_AGENT_STUDY.md` §2.1/Phase 2; host source of truth `~/.hermes/plugins/conduit_push/phone_store.py` + `dashboard/api/phone_data.py`; iOS reference `~/src/hermes-conduit/Conduit/Phone/`).

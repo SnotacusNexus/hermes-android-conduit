@@ -491,6 +491,41 @@ receiver registered for `RX_DATA_CON`/`RX_AIR_CON` etc. while our test app was t
    the `CanbusAircon` SharedPreferences/Settings-derived state we can also read under root.
 4. If a pure-APK read path is ever insufficient (e.g. we need TX), test `ICanbusInterface` registration
    only on a bench with a way to trigger the host app to re-register (not done in this read-only pass).
+### 12.7 Live in-car frames + door decode (measured 2026-12-18, car running, Jeep Cherokee)
+
+With the radio back in the car the canbox started delivering **event-driven** frames on
+`RX_DATA_CON` (nothing at all on the ttyMT2/3 UARTs while parked — the framework's
+`com.mediatek.server.CanbusMonitor` in `mediatek-services.vdex` owns the serial; the app just gets
+`onResult` → `canbusRxCmd()` → `sendPduses()`). Opening the driver's door produced:
+
+```
+03:07:34  2e 24 02 01 00 d8      doors closed
+03:07:38  2e 24 02 41 00 98      driver door opened  (payload[0] 0x01 -> 0x41)
+03:07:51  2e 24 02 01 00 d8
+03:08:20  2e 24 02 41 00 98
+03:08:30  2e 24 02 01 00 d8
+```
+
+`byte[1]=0x24` = doors, len 2 (`payload[0]`, `payload[1]` unused, checksum). Decode from
+`CanbusDoor.RxData` (sparse-switch `0x1ea3c4 -> :sswitch_3c`) → `CanbusDoor.RxData_Door(int)`:
+
+| frame `payload[0]` bit | `RxData_Door` bit | view field | meaning |
+|---|---|---|---|
+| 0x40 | 0x80 | `v_doorfl` | front-left door |
+| 0x80 | 0x40 | `v_doorfr` | front-right door |
+| 0x10 | 0x20 | `v_doorrl` | rear-left door |
+| 0x20 | 0x10 | `v_doorrr` | rear-right door |
+| 0x08 | 0x08 | `v_doorb`  | back |
+| 0x04 | 0x04 | `v_doofb` | back 2 (`v_doofb` in the vendor layout) |
+
+`payload[0] & 0xfc` is the door nibble; bit 0 (`0x01`) is set in every door frame seen and the
+vendor code ignores it. Driver door open → `0x41` → FL only (`doors=FL`).
+
+Module: `CanSignals` decodes type `0x24` into `doors=<FL,FR,RL,RR,BACK,BACK2|none> (0xNN)`;
+`CanState.readText()` appends a `doors=… (0x41, 12s ago)` line once a door frame is seen;
+`canbox_connected` now follows only the `canbus_str` suffix (frames are event-driven, so frame age
+is reported separately by `last_frame_age_s`). Unit tests: `CanSignalsTest` (closed/FL/all bits).
+
 5. Protocol-id byte offsets inside METAZONE (`[1]`, `[0x144]`, `[2]` per `getPvCansetValue`) were read
    from decompile, not from a live `readreserved` dump — verify if we ever need to parse/metadata-edit
    the CAN Set state programmatically.

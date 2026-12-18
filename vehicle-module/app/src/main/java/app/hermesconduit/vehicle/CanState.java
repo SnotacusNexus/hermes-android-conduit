@@ -51,6 +51,11 @@ public final class CanState {
     private static String gatewayState = "not started";
     private static String deviceId = "q91-headunit";
 
+    // Decoded signal state (see CanSignals): last door mask + when it was seen.
+    private static int doorMask = 0;
+    private static long doorMs = 0;
+    private static int doorPayload = -1;
+
     private CanState() {}
 
     public static synchronized void setService(String state, String gateway, String device) {
@@ -98,6 +103,11 @@ public final class CanState {
         Integer c = TYPE_COUNTS.get(parsed.type);
         TYPE_COUNTS.put(parsed.type, c == null ? 1 : c + 1);
         TYPE_LAST.put(parsed.type, f.hex);
+        if (parsed.type == CanSignals.TYPE_DOOR && parsed.raw.length >= 4) {
+            doorMask = CanSignals.doorsFrom24(parsed.raw[3]);
+            doorPayload = parsed.raw[3] & 0xff;
+            doorMs = parsed.ts;
+        }
         persist(ctx);
         return f.hex;
     }
@@ -134,6 +144,9 @@ public final class CanState {
         framesTotal = 0;
         framesInvalid = 0;
         lastFrameMs = 0;
+        doorMask = 0;
+        doorPayload = -1;
+        doorMs = 0;
         persist(ctx);
     }
 
@@ -158,6 +171,7 @@ public final class CanState {
             }
         }
         addSupplemental(sb);
+        addSignals(sb, System.currentTimeMillis());
         List<Frame> frames = new ArrayList<>(RING);
         int n = Math.min(Math.max(1, limit), frames.size());
         if (n > 0) {
@@ -182,6 +196,14 @@ public final class CanState {
         sb.append('\n');
     }
 
+    private static void addSignals(StringBuilder sb, long now) {
+        if (doorMs == 0) return;
+        sb.append("doors=").append(CanSignals.doorNames(doorMask))
+          .append(String.format(java.util.Locale.US, " (0x%02x, %ds ago)", doorPayload,
+                  Math.max(0, (now - doorMs) / 1000)))
+          .append('\n');
+    }
+
     public static synchronized String canMonitorText(boolean enabled, int limit) {
         StringBuilder sb = new StringBuilder();
         sb.append("monitor=").append(enabled ? "on" : "off").append('\n');
@@ -197,17 +219,10 @@ public final class CanState {
                                                  int pkgVersionCode, String profile, String protocolId) {
         long now = System.currentTimeMillis();
         long ageS = lastFrameMs == 0 ? -1 : (now - lastFrameMs) / 1000;
-        boolean disconnectSuffix = canbusStr != null && canbusStr.trim().endsWith("--disconnect");
-        boolean connected;
-        if (disconnectSuffix) {
-            connected = false;
-        } else if (lastFrameMs > 0 && ageS < 5) {
-            connected = true;
-        } else if (lastFrameMs == 0 && canbusStr != null && !canbusStr.trim().isEmpty()) {
-            connected = true; // attached per the profile string, no frame seen yet
-        } else {
-            connected = false;
-        }
+        // The profile string flips to "...--connect" when the framework's canbus monitor picks
+        // up the canbox; frames themselves are event-driven (doors, AC, …), so freshness lives
+        // in last_frame_age_s instead of gating connected.
+        boolean connected = !(canbusStr != null && canbusStr.trim().endsWith("--disconnect"));
         StringBuilder sb = new StringBuilder();
         sb.append("device=").append(deviceId).append('\n');
         sb.append("monitor=").append(monitorEnabled ? "on" : "off").append('\n');
