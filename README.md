@@ -200,7 +200,23 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
 Gradle 8.9 wrapper, AGP 8.5.2, Kotlin 2.0.21, Compose BOM 2024.10.01, minSdk 26, targetSdk 34.
-Release/update APKs are published through the download portal
+
+### Releases
+
+Signed APKs are published on **GitHub Releases**:
+[`github.com/SnotacusNexus/hermes-android-conduit/releases`](https://github.com/SnotacusNexus/hermes-android-conduit/releases/latest)
+(`hermes-conduit-<ver>.apk` and `hermes-vehicle-module-<ver>.apk`, plus `SHA256SUMS.txt`).
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0     # triggers .github/workflows/release.yml
+# or: Actions → Release → Run workflow, type the tag
+```
+
+The workflow builds both release APKs, signs them with the `KEYSTORE_*` repository secrets, verifies
+the signatures with `apksigner`, and attaches them to the GitHub Release. `ci.yml` builds and
+unit-tests the app and vehicle module on every push to `main` and on PRs. Local `assembleRelease`
+builds without `KEYSTORE_FILE` fall back to the debug key so they stay installable.
+Update APKs are also mirrored through the download portal
 (`https://download.gophernuttz.us`) and the app updates itself from there.
 
 First run: point it at a Hermes dashboard (base URL + username/password or bearer token). Or share a

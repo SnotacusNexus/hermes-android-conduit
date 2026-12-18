@@ -5,6 +5,17 @@ plugins {
     id("org.jetbrains.kotlin.plugin.serialization")
 }
 
+// Version comes from the release workflow (-PversionName=0.2.0 -PversionCode=12); local
+// builds fall back to the defaults below.
+val appVersionName = (findProperty("versionName") as String?) ?: "0.1.0"
+val appVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+
+// Release signing key: the release workflow decodes the CI secret to a temp file and points
+// KEYSTORE_FILE at it (plus KEYSTORE_PASSWORD / KEY_ALIAS / KEY_PASSWORD). With no keystore
+// present the release build falls back to the debug key so a local `assembleRelease` still
+// produces an installable APK.
+val releaseKeystore = System.getenv("KEYSTORE_FILE")?.let { file(it) }
+
 android {
     namespace = "app.hermesconduit"
     compileSdk = 34
@@ -13,13 +24,25 @@ android {
         applicationId = "app.hermesconduit"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
+    }
+
+    signingConfigs {
+        if (releaseKeystore != null && releaseKeystore.exists()) {
+            create("release") {
+                storeFile = releaseKeystore
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("release") ?: signingConfigs.getByName("debug")
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
