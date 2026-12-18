@@ -66,6 +66,11 @@ class ConnectionStore(context: Context) {
         get() = prefs.getBoolean(KEY_DYNAMIC_COLOR, false)
         set(v) = prefs.edit().putBoolean(KEY_DYNAMIC_COLOR, v).apply()
 
+    /** Conduit accent preset key (amber default) from the iOS accent picker (#697). */
+    var accentChoice: String
+        get() = prefs.getString(KEY_ACCENT, "amber") ?: "amber"
+        set(v) = prefs.edit().putString(KEY_ACCENT, v).apply()
+
     /** Start the background connection service after reboot (and keep the watchdog checking). */
     var reconnectOnBoot: Boolean
         get() = prefs.getBoolean(KEY_RECONNECT_BOOT, true)
@@ -231,6 +236,7 @@ class ConnectionStore(context: Context) {
         private const val KEY_APP_LOCK = "app_lock_enabled"
         private const val KEY_THEME = "theme"
         private const val KEY_DYNAMIC_COLOR = "dynamic_color"
+        private const val KEY_ACCENT = "accent_choice"
         private const val KEY_RECONNECT_BOOT = "reconnect_on_boot"
         private const val KEY_LAST_SESSION = "last_session"
         private const val KEY_PINNED = "pinned_sessions"

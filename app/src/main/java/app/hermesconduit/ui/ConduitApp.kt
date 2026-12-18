@@ -170,13 +170,20 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
@@ -200,14 +207,31 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
         "light" -> false
         else -> isSystemInDarkTheme()
     }
-    val scheme = when {
-        Appearance.dynamicColor && Build.VERSION.SDK_INT >= 31 && dark -> dynamicDarkColorScheme(ctx)
-        Appearance.dynamicColor && Build.VERSION.SDK_INT >= 31 -> dynamicLightColorScheme(ctx)
-        dark -> darkColorScheme()
-        else -> lightColorScheme()
+    // Status/nav bar match the iOS backdrop base instead of the platform's light window.
+    val rootView = LocalView.current
+    SideEffect {
+        val window = (ctx as? android.app.Activity)?.window ?: return@SideEffect
+        val base = if (dark) ConduitColors.BackdropDark.toArgb() else ConduitColors.BackdropLight.toArgb()
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = base
+            window.navigationBarColor = base
+        }
+        val bars = WindowCompat.getInsetsController(window, rootView)
+        bars.isAppearanceLightStatusBars = !dark
+        bars.isAppearanceLightNavigationBars = !dark
     }
-    MaterialTheme(colorScheme = scheme) {
-        Surface(modifier = Modifier.fillMaxSize()) {
+    val dynamic = Appearance.dynamicColor && Build.VERSION.SDK_INT >= 31
+    val scheme = when {
+        dynamic && dark -> dynamicDarkColorScheme(ctx)
+        dynamic -> dynamicLightColorScheme(ctx)
+        // iOS Conduit tokens (Theme.swift) — accent choice, amber default, backdrop base, shapes.
+        else -> conduitColorScheme(dark, Appearance.accentChoice)
+    }
+    val accent = if (dynamic) scheme.primary else Appearance.accentChoice.accent(dark)
+    MaterialTheme(colorScheme = scheme, typography = ConduitTypography, shapes = ConduitShapes) {
+        ConduitBackdrop(dark = dark, accent = accent) {
+        Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
             if (locked) {
                 AppLockScreen(onRequestUnlock)
                 return@Surface
@@ -257,6 +281,7 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
                 state.current != null -> ChatScreen(state, vm)
                 else -> SessionsScreen(state, vm)
             }
+        }
         }
     }
 }
@@ -552,7 +577,14 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
             )
         },
         floatingActionButton = {
-            FloatingActionButton(onClick = { vm.newSession() }, modifier = Modifier.navigationBarsPadding()) {
+            // iOS-style accent circle (the gold voice circle in the iOS tab bar).
+            FloatingActionButton(
+                onClick = { vm.newSession() },
+                modifier = Modifier.navigationBarsPadding(),
+                shape = CircleShape,
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary,
+            ) {
                 Icon(Icons.Filled.Add, contentDescription = "New chat")
             }
         },
@@ -3094,6 +3126,48 @@ private fun SettingsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                         Appearance.dynamicColor = it
                     },
                 )
+            }
+            Spacer(Modifier.height(8.dp))
+            // iOS-accent picker (Settings > Appearance > Accent color, #697): six presets, amber
+            // default. Same sRGB literals as ConduitAccentChoice in Theme.swift.
+            val darkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+            Text("Accent colour", style = MaterialTheme.typography.titleSmall)
+            Text(
+                if (dynamicSupported && dynamicColor) "Material You colours are on and override this pick."
+                else "Amber is the iOS default. Used for your messages and Conduit highlights.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                for (choice in ConduitAccentChoice.entries) {
+                    val fill = choice.accent(darkTheme)
+                    val selected = Appearance.accentChoice == choice
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(fill)
+                            .clickable {
+                                Appearance.accentChoice = choice
+                                store.accentChoice = choice.key
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (selected) {
+                            Icon(
+                                Icons.Filled.Check,
+                                contentDescription = "Selected: " + choice.label,
+                                tint = ConduitColors.markColor(fill),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(16.dp))
             Text("Background", style = MaterialTheme.typography.titleMedium)

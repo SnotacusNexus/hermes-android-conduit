@@ -128,6 +128,7 @@ iCloud, App Clips, Shortcuts app, SF Symbols.
 - [x] Extra app shortcuts (Talk / Pulse / Bots / Inbox)
 - [x] Boot auto-reconnect (BootReceiver) + WorkManager watchdog (ConduitWatchdog)
 - [x] Material You dynamic colour toggle (Settings → Appearance)
+- [x] iOS Conduit theme alignment: `ui/ConduitTheme.kt` (`ConduitAccentChoice` six presets amber default, `ConduitColors` attention/success/scheduled/voice/aura/backdrop tokens, `conduitColorScheme()` light+dark, `ConduitTypography`, `ConduitShapes`, `ConduitBackdrop` radial-glow canvas), accent picker in Settings → Appearance (`Appearance.accentChoice`, `ConnectionStore.accentChoice`), status bar follows backdrop; reference `docs/IOS_UI_REFERENCE.md` + real screenshots in `docs/ui-reference/`
 - [x] conduit:// deep links (new?text=…, chat/<id>)
 
 ## Android Auto (plan: docs/CONTRACT_ANDROID_AUTO.md)

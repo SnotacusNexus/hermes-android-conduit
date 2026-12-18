@@ -172,6 +172,7 @@ import app.hermesconduit.net.PluginTerminalSocket
 import app.hermesconduit.net.WorkspacePreviewClient
 import app.hermesconduit.net.ServerRequest
 import app.hermesconduit.ui.Appearance
+import app.hermesconduit.ui.ConduitAccentChoice
 import android.net.Uri
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -854,6 +855,7 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
     init {
         instance = this
         Appearance.dynamicColor = store.dynamicColor
+        Appearance.accentChoice = ConduitAccentChoice.fromKey(store.accentChoice)
         _state.update {
             it.copy(extrasPanels = it.extrasPanels.copy(
                 deviceControlEnabled = store.deviceControlEnabled,
