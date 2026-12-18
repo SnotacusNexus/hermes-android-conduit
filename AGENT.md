@@ -1957,8 +1957,67 @@ Contract: `docs/CONTRACT_ANDROID_AUTO.md` §3.5, §3.8, §4 Phase 2. Builds on P
   without any tap; speech server `192.168.9.104:8765` was down so Error is the expected state)
   while the phone stayed on its launcher (no call screen pulled up,
   `aa_talk_listen_auto.png`, `phone_listen_auto_1.png`). Pref restored to false afterwards.
-- **Not exercised:** Listening / Speaking / Mute / Unmute / Stop / End success paths (speech
-  server unreachable: phone ping to 192.168.9.104 failed and the host relay returned 4502); real
-  in-car audio routing / phone-mic-while-screen-off; audible earcon playback (synth/transition
-  unit-tested only); foreground-service background mic on Android 14. Audio focus request is
-  wired for car calls (not visible in DHU audio).
+- **Not exercised in that run** (speech server unreachable — superseded by the success-path run
+  below for Listening/Speaking/Mute/Unmute/Stop/End): phone ping to 192.168.9.104 failed and the
+  host relay returned 4502. Still untested from that list: real in-car audio routing /
+  phone-mic-while-screen-off; audible earcon playback (synth/transition unit-tested only);
+  foreground-service background mic on Android 14.
+
+### Verified for Phase 2 — success path (2026-12-18 follow-up, speech server up)
+
+Speech server `ws://192.168.9.104:8765/v1/realtime` reachable (`curl /` → 404 = alive; plugin
+status `available:true, speech_server.available:true, drive_turns:true`), echo LLM
+`hermes-echo-llm` (192.168.9.5:8790) active. DHU (AA 18.1, SDL X11, `-a 127.0.0.1:5277`; window
+`[3206,1479] 1267x684`, SDL X11 window 1901x1026; input via `xdotool --window $WID`), phone
+`adb-ZY22KD79MR-mzHGZ2 (2)._adb-tls-connect._tcp`.
+
+- **State progression captured** with a 0.12 s `grim` loop (`~/.hermes/cache/scratch/seq/f00..f25_*.png`)
+  after tapping Voice tab → **Voice controls (Local Live)**:
+  **Thinking… / "Setting up the speech server…"** with Mute/End at +0.31 s (`aa_voice_thinking.png`)
+  → **Listening… / "Speak now — phone mic, audio on the car speakers"** with Mute/End at +0.54 s
+  (`aa_voice_listening.png`) → **Speaking… / "Hermes is answering — tap Stop to interrupt"** with
+  Stop/End at +0.79 s (`aa_voice_speaking.png`) → back to **Listening…** at +1.51 s
+  (`aa_voice_listening_after_speaking.png`). Server side: `Client connected to pipeline 0
+  (session …)` → `Session configuration updated` → LLM dispatch to echo LLM (HTTP 200) →
+  `ASSISTANT: Hi, I'm listening.` TTS 1.32 s → `Response done (status=completed)`.
+- **Controls exercised:**
+  - **Mute** → **Ready (muted) / "Microphone muted — tap Unmute to talk"** with Unmute/End
+    (`aa_voice_muted.png`); **Unmute** → **Listening…** with Mute/End (`aa_voice_unmuted.png`).
+  - **Stop** while **Speaking…** (`aa_voice_stop_before.png`) → state returns to **Listening…**
+    (`aa_voice_after_stop.png`); speech server logged `Response cancelled, listening re-enabled`
+    (16:23:24.042Z); call stays active (`in_call:true`).
+  - **End** → call ends: plugin status `in_call:false`, logcat `abandonAudioFocus()` for app
+    pid 25229, screen pops to the Voice tab (`aa_voice_after_end.png`).
+  - **Ready / Listen / Browse** (`aa_voice_ready.png`): Ready row + Listen + Browse; tapping
+    **Browse** popped back to the Voice tab (`aa_voice_browse.png`).
+- **Real Local Live drive_turns loop:** during the call the phone mic picked up the TTS greeting;
+  the speech server transcribed it (`Transcription completed: chars=14`) and drove a Hermes turn
+  through the plugin: gateway log `inbound message: platform=local … msg="I'm listening."` (11:23:01)
+  → Hermes reply "Standing by, Alpha. …" streamed back and TTS'd (`ASSISTANT: synthesizing...Standing
+  by, Alpha.`), then a second mic turn `In this I` (11:23:12) → "That came through cut off, Alpha —
+  just In this I and nothing after it." Phone chat screenshots show both user/assistant turns
+  (`phone_now.png`, `phone_after_close.png`); plugin status was `in_call:true` while in the call
+  and `false` after End/Browse cleanup (checked at 11:22, 11:23, 11:24).
+- **Audio focus (live logcat):** `requestAudioFocus()` from uid/pid 10754/25229 with
+  `USAGE_MEDIA/CONTENT_TYPE_SPEECH` on each car-initiated start (11:22:00, 11:22:58, 11:23:22),
+  `CAR.AUDIO.FOCUS` sent `AUDIO_FOCUS_GAIN_TRANSIENT` to the HU and got `GAIN_TRANSIENT` back;
+  `abandonAudioFocus()` on End / phone close (11:22:37, 11:23:17, 11:24:06). Playback AudioTrack
+  started `CHANNEL_OUT_MONO`, 24000 Hz, `USAGE_MEDIA/CONTENT_TYPE_SPEECH`.
+- **Earcons:** `CarEarcons` synth + transition remain unit-tested only; **no earcon AudioTrack
+  fired** during this run (logcat shows no app `USAGE_ASSISTANCE_SONIFICATION`/44100 Hz track).
+  Reason from code: `carVoiceStateOf` only yields THINKING when `starting || !ready`, and
+  `ready` is only cleared in `stopLocalLive` (→ READY), so a mid-call turn goes
+  LISTENING → SPEAKING directly and the `LISTENING → THINKING` `SENT` earcon transition is never
+  reached in the current flow. Audible output not verifiable remotely in any case.
+- **Known quirk observed (not fixed here):** opening the phone's Local Live screen while a car
+  call is active (`am start -a app.hermesconduit.OPEN_LOCAL_LIVE`) calls `openLocalLive()`, which
+  resets `localLive` to a fresh `LocalLiveUi(show=true, …)`: the car screen then flips to
+  **Ready / Listen / Browse** while the plugin still reports `in_call:true` (phone screen shows
+  "Another Local Live call is already open on this Hermes profile."). This was the path used to
+  reach the Ready screen on the car; the phone screen's back arrow (`closeLocalLive` →
+  `stopLocalLive`) closed the dangling socket (`in_call:false`) and released audio focus.
+- **Remaining untested:** on-car audio routing (DHU has no car speakers) and real phone-mic
+  speech (turns above came from the phone mic picking up TTS playback); phone-mic while the
+  phone screen is off / Android 14 foreground-service microphone; audible earcons;
+  "Listen on Android Auto" auto-start with the speech server up (the auto-start trigger itself
+  was verified via the Error path in the earlier run); AAXLU/real-car projection.
