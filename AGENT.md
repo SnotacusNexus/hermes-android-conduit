@@ -1785,3 +1785,78 @@ App installed (final build), device channel still ON, AA preflight accepted,
 `car_force_logging` restored to false, head unit server stopped, `adb forward` removed, DHU
 window killed. Test prompts ("Android Auto notification test…", "notification test: reply OK" →
 "OK") were added to the project chat session.
+
+## Vehicle Phase A (Android Auto CarInfo Tier 0, read-only)
+
+Contract: `docs/CONTRACT_VEHICLE_OBD.md` (Tier 0 table §1.1, phone screen §4.2, AA row §4.3,
+permissions §4.6). Shipped in this slice; Tier 1+ (OBD-II/CAN) and the `vehicle.*` device ops are
+not built.
+
+- **`car/CarVehicleTelemetry.kt`** (new): `VehicleTelemetry` snapshot + formatting/status helpers
+  (`modelDisplay`, `speedDisplay`, `fuelBatteryDisplay`, `rangeDisplay`, `odometerDisplay`,
+  `lowEnergyWarning`, `moving`, `carStatusLabel`, `signature`). `CarVehicleTelemetry` resolves
+  `carContext.getCarService(CarHardwareManager::class.java).carInfo`, calls `fetchModel` and
+  registers `addSpeedListener` / `addEnergyLevelListener` / `addMileageListener` on the main
+  executor (`ContextCompat.getMainExecutor`), requests the three GMS car permissions via
+  `carContext.requestPermissions`, keeps each value only when its `CarValue.status == STATUS_SUCCESS`
+  (statuses `UNKNOWN/SUCCESS/UNIMPLEMENTED/UNAVAILABLE` + `VEHICLE_STATUS_NOT_RECEIVED=-1` are all
+  kept so the UI can say "Not available on this car" instead of blank), and `stop()` removes all
+  three listeners. Failures are caught per call and surfaced in `VehicleTelemetry.error`.
+- **`car/CarAutoBridge.kt`**: singleton `vehicleTelemetry: StateFlow<VehicleTelemetry>` (survives
+  while the phone screen is open), `startVehicleTelemetry(carContext)` (idempotent),
+  `stopVehicleTelemetry()`, `refreshVehicleTelemetry()` (re-`fetchModel`), `updateVehicle`,
+  `observeVehicle(screen)` (invalidates only when the snapshot signature changes).
+- **`car/ConduitCarAppService.kt`**: session `onCreateScreen` starts telemetry; service
+  `onDestroy` stops it (unregisters listeners).
+- **`car/CarHomeScreen.kt`**: fifth root row **Vehicle** ("Car telemetry (read-only) — model,
+  speed, fuel, range, odometer") → `CarVehicleScreen`; `carRow` made `internal`.
+- **`car/CarVehicleScreen.kt`** (new): `ListTemplate` "Vehicle" — rows Model, Speed
+  (display + raw/unit), Fuel / Battery %, Range, Odometer, Low energy warning (when
+  `energyIsLowStatus == SUCCESS && energyIsLow`), "Parked tools are available while stopped"
+  note when a known speed is > 0, and Source "Android Auto (CarInfo) — read-only". Each telemetry
+  row shows `—` if not received / "Not available on this car" when `CarValue` status isn't
+  SUCCESS. No click actions, read-only.
+- **`ui/Vehicle.kt`** (new): phone `VehicleScreen` (Chats overflow → **Vehicle**, unconditional);
+  collects `CarAutoBridge.vehicleTelemetry` — with AA active shows "from Android Auto · read-only ·
+  updated HH:mm:ss", Model/Speed/Fuel-Battery/Range/Odometer (with status caption on non-success),
+  low-energy banner; without AA shows the empty state "Connect Android Auto, or an adapter, to see
+  vehicle data"; always shows the disabled **Sources** list ("Android Auto (CarInfo) — read-only",
+  "OBD-II adapter (ELM327) — not set up yet", "Head-unit vehicle module — not set up yet") and a
+  Refresh button. No network calls, nothing persisted.
+- **`ConduitViewModel.kt`**: `ExtrasPanelsUi.showVehicle` (nested — `ConduitUiState` ctor slots
+  unchanged; `javap` measured declared 210 / synthetic 218, ≤255) + `openVehicle()`/`closeVehicle()`
+  (no network, no persistence).
+- **`ui/ConduitApp.kt` / `MainActivity.kt`**: router branch `showVehicle -> VehicleScreen`,
+  Chats-overflow item "Vehicle" before Settings, Esc/Ctrl+W back closes it.
+- **`AndroidManifest.xml`**: `com.google.android.gms.permission.CAR_SPEED`, `CAR_FUEL`,
+  `CAR_MILEAGE` (verified in the built APK with `aapt2 dump permissions`); `app-projected:1.8.0`
+  was already present.
+- **`app/src/test/.../car/CarVehicleTelemetryFormatTest.kt`** (new): 4 JVM tests for model/speed/
+  energy/range/odometer/low-energy/moving formatting and status gating — all pass
+  (`:app:testDebugUnitTest`).
+
+### Verified in this slice
+
+- `:app:assembleDebug` green (2026-12-18); `:app:testDebugUnitTest` 4 tests, 0 failures.
+- `javap` on `ConduitUiState.class`: declared ctor 210 JVM slots, default-args synthetic 218
+  slots (≤255; `ExtrasPanelsUi.showVehicle` added no `ConduitUiState` param).
+- `aapt2 dump permissions` on `app-debug.apk` lists the three `com.google.android.gms.permission.CAR_*`
+  permissions.
+
+### Not verified / deferred (honest state)
+
+- Phone install/launch and the phone Vehicle screenshot (`~/.hermes/cache/scratch/vehicle_screen.png`)
+  were **not** captured: the phone's wireless adb was unreachable (mdns advertised
+  `adb-ZY22KD79MR-mzHGZ2._adb-tls-connect._tcp` at `192.168.10.159:39599`, connection refused;
+  no open TCP port in 30000-45000 on 192.168.10.159; ping alive). No device-UI evidence yet.
+- AA/DHU `Vehicle` template screenshots (`aa_vehicle_*.png`) were **not** captured for the same
+  reason — DHU needs the phone's head-unit server. DHU mock-vs-real CarInfo notes for the next
+  attempt: `~/Android/Sdk/extras/google/auto/config/default_sensors.ini` enables `fuel`,
+  `odometer`, `speed`, `toll_card` sensors (default.ini does not); the DHU binary has console
+  commands `fuel <percent>`, `lowfuel on|off`, `odometer <kms> [trip_kms]`, `range <kms>`,
+  `speed <m/s>` (strings in `desktop-head-unit`; not exercised here).
+- Dependence on the sideload/AAXLU gate is unchanged (`CONTRACT_ANDROID_AUTO.md` spike #1).
+- Not built (later phases): OBD-II ELM327/STN/CAN transports, `vehicle.*` ops on the device
+  channel, `CarSensors` (compass/accel), `fetchEnergyProfile`, Tier 3. The phone screen only sees
+  CarInfo data when an AA session has populated the in-process singleton bridge (known limit:
+  CarInfo is only readable from the car context).

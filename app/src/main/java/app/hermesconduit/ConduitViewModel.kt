@@ -577,6 +577,8 @@ data class ExtrasPanelsUi(
     val deviceChannelStatus: DeviceChannelStatus = DeviceChannelStatus(),
     // Root stealth manager (Magisk) opt-in: channel advertises the device-stealth cap
     val stealthControlEnabled: Boolean = false,
+    // Vehicle screen (Tier 0 CarInfo telemetry from Android Auto; local only, no network)
+    val showVehicle: Boolean = false,
 )
 
 data class ConduitUiState(
@@ -1900,6 +1902,16 @@ class ConduitViewModel(app: Application) : AndroidViewModel(app) {
 
     fun closeEventRoutes() {
         _state.update { it.copy(extrasPanels = it.extrasPanels.copy(showEventRoutes = false)) }
+    }
+
+    // --- vehicle screen (Tier 0 CarInfo telemetry; read-only, local only, no network) ---
+
+    fun openVehicle() {
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(showVehicle = true)) }
+    }
+
+    fun closeVehicle() {
+        _state.update { it.copy(extrasPanels = it.extrasPanels.copy(showVehicle = false)) }
     }
 
     fun loadEventRoutes() {

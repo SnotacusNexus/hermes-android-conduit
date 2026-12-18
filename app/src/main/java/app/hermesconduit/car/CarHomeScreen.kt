@@ -13,7 +13,7 @@ import app.hermesconduit.data.ConnectionStore
 import app.hermesconduit.model.SessionRow
 
 /** Builds a title/status-only row (never reply text — driver-safety rule from the design doc). */
-private fun carRow(title: String, subtitle: String = "", onClick: (() -> Unit)? = null): Row {
+internal fun carRow(title: String, subtitle: String = "", onClick: (() -> Unit)? = null): Row {
     val b = Row.Builder().setTitle(title.take(60))
     if (subtitle.isNotBlank()) b.addText(subtitle.take(120))
     if (onClick != null) b.setOnClickListener { onClick() }
@@ -54,7 +54,12 @@ class CarHomeScreen(carContext: CarContext) : Screen(carContext) {
             "Voice",
             "Mode: " + voiceModeLabel(store.aaVoiceMode) + " · agent mode",
         ) { screenManager.push(CarVoicePickScreen(carContext)) }
-        val items = if (store.aaChooseChatFirst) listOf(chats, talk, jobs, voice) else listOf(talk, chats, jobs, voice)
+        val vehicle = carRow(
+            "Vehicle",
+            "Car telemetry (read-only) — model, speed, fuel, range, odometer",
+        ) { screenManager.push(CarVehicleScreen(carContext)) }
+        val items = if (store.aaChooseChatFirst) listOf(chats, talk, jobs, voice, vehicle)
+        else listOf(talk, chats, jobs, voice, vehicle)
         val list = ItemList.Builder().apply { items.forEach { addItem(it) } }.build()
         return ListTemplate.Builder()
             .setTitle("Hermes")

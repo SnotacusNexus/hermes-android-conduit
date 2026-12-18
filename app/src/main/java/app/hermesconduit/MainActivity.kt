@@ -250,6 +250,7 @@ class MainActivity : FragmentActivity() {
         return when {
             s.extrasPanels.showMemory -> { vm.closeMemoryViewer(); true }
             s.extrasPanels.showEventRoutes -> { vm.closeEventRoutes(); true }
+            s.extrasPanels.showVehicle -> { vm.closeVehicle(); true }
             s.showSettings -> { vm.closeSettings(); true }
             s.showCron -> { vm.closeCron(); true }
             s.showMcp -> { vm.closeMcp(); true }

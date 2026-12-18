@@ -11,8 +11,12 @@ import app.hermesconduit.ConduitViewModel
 import app.hermesconduit.ReplyReceiver
 import app.hermesconduit.data.ConnectionStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -46,6 +50,66 @@ object CarAutoBridge {
         val app = ctx as? Application ?: (ctx.applicationContext as? Application)
             ?: throw IllegalStateException("Hermes Conduit application context unavailable")
         return acquire(app)
+    }
+
+    // ---- Tier 0 vehicle telemetry (Android Auto CarInfo; docs/CONTRACT_VEHICLE_OBD.md §4.1) ----
+
+    private val _vehicleTelemetry = MutableStateFlow(VehicleTelemetry())
+
+    /** Latest CarInfo snapshot; survives while the phone screen is open (this bridge is a singleton). */
+    val vehicleTelemetry: StateFlow<VehicleTelemetry> = _vehicleTelemetry.asStateFlow()
+
+    @Volatile
+    private var telemetryHelper: CarVehicleTelemetry? = null
+
+    /** Registers CarInfo listeners once for the car session (idempotent). */
+    fun startVehicleTelemetry(carContext: CarContext) {
+        synchronized(lock) {
+            if (telemetryHelper != null) return
+            val helper = CarVehicleTelemetry(carContext)
+            telemetryHelper = helper
+            runCatching { helper.start() }
+                .onFailure { e ->
+                    telemetryHelper = null
+                    _vehicleTelemetry.update {
+                        it.copy(active = false, error = "Car telemetry: " + (e.message ?: e.javaClass.simpleName))
+                    }
+                }
+        }
+    }
+
+    /** Removes the CarInfo listeners (CarAppService.onDestroy). */
+    fun stopVehicleTelemetry() {
+        synchronized(lock) {
+            val helper = telemetryHelper
+            telemetryHelper = null
+            runCatching { helper?.stop() }
+            _vehicleTelemetry.update { it.copy(active = false) }
+        }
+    }
+
+    /** Re-fetch the car model profile (listeners are push-based; no network calls). */
+    fun refreshVehicleTelemetry() {
+        val helper = telemetryHelper ?: return
+        runCatching { helper.refresh() }
+    }
+
+    internal fun updateVehicle(transform: (VehicleTelemetry) -> VehicleTelemetry) {
+        _vehicleTelemetry.update(transform)
+    }
+
+    /** Calls [Screen.invalidate] when the CarInfo snapshot visibly changes; dies with the screen. */
+    fun observeVehicle(screen: Screen) {
+        runCatching {
+            screen.lifecycleScope.launch(Dispatchers.Main.immediate) {
+                vehicleTelemetry
+                    .map { runCatching { it.signature() }.getOrDefault("") }
+                    .distinctUntilChanged()
+                    .collect {
+                        runCatching { screen.invalidate() }
+                    }
+            }
+        }
     }
 
     fun store(carContext: CarContext): ConnectionStore =

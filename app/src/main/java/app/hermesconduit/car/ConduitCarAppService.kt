@@ -24,9 +24,19 @@ class ConduitCarAppService : CarAppService() {
         }
 
     override fun onCreateSession(): Session = ConduitCarSession()
+
+    override fun onDestroy() {
+        // Unregister the CarInfo speed/energy/mileage listeners when the car service goes away.
+        CarAutoBridge.stopVehicleTelemetry()
+        super.onDestroy()
+    }
 }
 
-/** One Android Auto session; the root screen is the four-row Hermes home. */
+/** One Android Auto session; the root screen is the five-row Hermes home. */
 class ConduitCarSession : Session() {
-    override fun onCreateScreen(intent: Intent): Screen = CarHomeScreen(carContext)
+    override fun onCreateScreen(intent: Intent): Screen {
+        // Tier 0: CarInfo model/speed/fuel/range/odometer listeners (read-only).
+        CarAutoBridge.startVehicleTelemetry(carContext)
+        return CarHomeScreen(carContext)
+    }
 }

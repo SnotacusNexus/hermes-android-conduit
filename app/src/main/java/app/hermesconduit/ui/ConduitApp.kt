@@ -236,6 +236,7 @@ fun ConduitApp(vm: ConduitViewModel, onRequestUnlock: () -> Unit = {}) {
                 state.extrasPanels.showWaiting -> WaitingScreen(state, vm)
                 state.extrasPanels.showMemory -> MemoryPersonalityScreen(state, vm)
                 state.extrasPanels.showEventRoutes -> EventRoutesScreen(state, vm)
+                state.extrasPanels.showVehicle -> VehicleScreen(state, vm)
                 state.rooms.openRoomId != null -> RoomChatScreen(state, vm)
                 state.rooms.showRooms -> RoomsScreen(state, vm)
                 state.botOverviewName != null -> BotOverviewScreen(state, vm)
@@ -527,6 +528,10 @@ private fun SessionsScreen(state: ConduitUiState, vm: ConduitViewModel) {
                                 onClick = { menu = false; vm.openEventRoutes() },
                             )
                         }
+                        DropdownMenuItem(
+                            text = { Text("Vehicle") },
+                            onClick = { menu = false; vm.openVehicle() },
+                        )
                         DropdownMenuItem(
                             text = { Text("Settings") },
                             onClick = { menu = false; vm.openSettings() },

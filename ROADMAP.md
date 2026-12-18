@@ -147,3 +147,7 @@ Car App Library templates are NOT covered by Unknown sources — gated on the AA
 - [ ] CarVoiceScreen: Ready/Listening/Thinking/Speaking/Error over Local Live (phone mic + phone audio), Listen/Mute/Stop/End, earcons; not `voice.record` (host mic)
 - [x] Settings → Android Auto section: Choose a chat first, Status sounds, Shortcuts (≤8), Listen on Android Auto (no wake phrase), voice mode — section renders; add-shortcut dialog and Choose-first reorder not exercised
 - [ ] Phase 3: Telecom "Call Hermes" connection service (`CALLING` category, beta) + optional media browse tree (`<uses name="media"/>`)
+
+## Vehicle (plan: docs/CONTRACT_VEHICLE_OBD.md)
+
+- [ ] Phase A: Tier 0 Android Auto CarInfo telemetry (model/speed/fuel/battery/range/odometer, statuses preserved) in `CarAutoBridge` + `CarVehicleTelemetry`; AA `Vehicle` home row → `CarVehicleScreen`; phone `Vehicle` screen from the Chats overflow (telemetry / empty state + disabled Sources list); GMS `CAR_SPEED`/`CAR_FUEL`/`CAR_MILEAGE` manifest perms — build green, 4 formatting unit tests pass, `ConduitUiState` ctor 218/255 slots; **phone + DHU verification pending** (wireless adb unreachable 2026-12-18; DHU needs the phone)
